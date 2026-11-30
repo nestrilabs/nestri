@@ -97,6 +97,17 @@ impl KeyframeSender {
     }
 }
 
+/// Chunk size and interval for pacing reliable keyframe stream writes.
+///
+/// The video endpoint disables transport pacing so delta frames leave as
+/// back-to-back trains for path dispersion measurement. Handing a full
+/// keyframe to the stream at once under that controller emits an unpaced GSO
+/// burst at host wire speed, which overflows shallow switch buffers on 100 Mbps
+/// links alongside concurrent delta traffic. Pacing the stream in 4 KiB / 1 ms
+/// steps (~33 Mbps payload) avoids tail-dropping the keyframe and delta trains.
+const KEYFRAME_PACE_CHUNK_BYTES: usize = 4 * 1024;
+const KEYFRAME_PACE_STEP: std::time::Duration = std::time::Duration::from_millis(1);
+
 /// Write one keyframe on a stream of its own and close it.
 ///
 /// The stream carries `[1B STREAM_KEYFRAME] [1B STREAM_VERSION] [frame body]`
@@ -117,10 +128,26 @@ async fn write_keyframe_stream(conn: &Connection, body: &[u8]) -> bool {
         send.reset(0u32.into()).ok();
         return false;
     }
-    if let Err(e) = send.write_all(body).await {
-        debug!("keyframe body write failed: {e}");
-        send.reset(0u32.into()).ok();
-        return false;
+    if body.len() <= KEYFRAME_PACE_CHUNK_BYTES {
+        if let Err(e) = send.write_all(body).await {
+            debug!("keyframe body write failed: {e}");
+            send.reset(0u32.into()).ok();
+            return false;
+        }
+    } else {
+        let mut interval = tokio::time::interval(KEYFRAME_PACE_STEP);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        for (idx, chunk) in body.chunks(KEYFRAME_PACE_CHUNK_BYTES).enumerate() {
+            if idx > 0 {
+                interval.tick().await;
+            }
+            if let Err(e) = send.write_all(chunk).await {
+                debug!("keyframe body write failed: {e}");
+                send.reset(0u32.into()).ok();
+                return false;
+            }
+        }
     }
     if let Err(e) = send.finish() {
         debug!("keyframe finish failed: {e}");
