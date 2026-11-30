@@ -134,11 +134,12 @@ nvgpu_src="${NVGPU_WORK}/driver"
 # node fails with "DRM core is not initialized". Loaded as a module, the order
 # never came up.
 nvgpu_dst="drivers/gpu/drm/nvgpu"
-mkdir -p "${nvgpu_dst}/gen"
-for dst in "${nvgpu_dst}"/*.[ch] "${nvgpu_dst}"/gen/*.h; do
+mkdir -p "${nvgpu_dst}/gen" "${nvgpu_dst}/rmctrl"
+for dst in "${nvgpu_dst}"/*.[ch] "${nvgpu_dst}"/gen/*.h "${nvgpu_dst}"/rmctrl/*.h; do
     [[ -e "${dst}" && ! -e "${nvgpu_src}/${dst#"${nvgpu_dst}"/}" ]] && rm -f "${dst}"
 done
-for src in "${nvgpu_src}"/*.[ch] "${nvgpu_src}"/gen/*.h "${nvgpu_src}/Kconfig"; do
+for src in "${nvgpu_src}"/*.[ch] "${nvgpu_src}"/gen/*.h "${nvgpu_src}"/rmctrl/*.h "${nvgpu_src}/Kconfig"; do
+    [[ -e "${src}" ]] || continue
     dst="${nvgpu_dst}/${src#"${nvgpu_src}"/}"
     cmp -s "${src}" "${dst}" || cp "${src}" "${dst}"
 done
