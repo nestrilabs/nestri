@@ -471,12 +471,19 @@ impl RenderState {
             DecodedFrame::Vulkan(picture) => {
                 self.frame_width = picture.frame.width();
                 self.frame_height = picture.frame.height();
+                let sample_layout = match picture.frame.bit_depth() {
+                    pixelforge::encoder::BitDepth::Eight => crate::SampleLayout::default(),
+                    pixelforge::encoder::BitDepth::Ten => crate::SampleLayout {
+                        bit_depth: 10,
+                        container_bits: 16,
+                    },
+                    other => anyhow::bail!("Vulkan decode path has no layout for {other:?}"),
+                };
                 self.retire_held();
                 self.vulkan_yuv = Some(HeldPicture::Vulkan(picture));
                 self.on_rgba_path = true;
                 self.needs_upload = true;
-                self.yuv_converter
-                    .set_sample_layout(crate::SampleLayout::default());
+                self.yuv_converter.set_sample_layout(sample_layout);
                 Ok(())
             }
             DecodedFrame::PyroWave(picture) => {
