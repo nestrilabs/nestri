@@ -13,7 +13,7 @@ fi
 target/release/nescope \
   --width 1920 --height 1080 --fps 60 \
   --render-device /dev/dri/renderD128 \
-  -- /usr/bin/umu-run "$GAME" \
+  -- /bin/bash scripts/phase0/run-control.sh \
   >target/phase0/nescope.log 2>&1 &
 pid=$!
 echo "$pid" >target/phase0/nescope.pid
