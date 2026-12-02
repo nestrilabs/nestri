@@ -967,9 +967,12 @@ mod tests {
         );
 
         // Replaced, which is what binding a unix socket does: both daemons
-        // here unlink and bind afresh, so the inode is new.
-        std::fs::remove_file(&path).expect("removing the stale file");
-        std::fs::write(&path, b"the new one").expect("the new file");
+        // here unlink and bind afresh, so the inode is new. Rename a freshly
+        // created file over the path: deleting first lets the filesystem reuse
+        // the old inode, which makes this test depend on the allocator.
+        let fresh = dir.join("bus.new");
+        std::fs::write(&fresh, b"the new one").expect("the new file");
+        std::fs::rename(&fresh, &path).expect("replacing the stale file");
         await_path(
             "dbus-session",
             at,
