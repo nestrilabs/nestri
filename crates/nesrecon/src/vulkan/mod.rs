@@ -106,14 +106,22 @@ unsafe fn create_raw_surface(
         (D::Xlib(d), W::Xlib(w)) => {
             let loader = ash::khr::xlib_surface::Instance::load(entry, instance);
             let info = vk::XlibSurfaceCreateInfoKHR::default()
-                .dpy(d.display.map(|p| p.as_ptr()).unwrap_or(std::ptr::null_mut()))
+                .dpy(
+                    d.display
+                        .map(|p| p.as_ptr())
+                        .unwrap_or(std::ptr::null_mut()),
+                )
                 .window(w.window);
             unsafe { loader.create_xlib_surface(&info, None) }
         }
         (D::Xcb(d), W::Xcb(w)) => {
             let loader = ash::khr::xcb_surface::Instance::load(entry, instance);
             let info = vk::XcbSurfaceCreateInfoKHR::default()
-                .connection(d.connection.map(|p| p.as_ptr()).unwrap_or(std::ptr::null_mut()))
+                .connection(
+                    d.connection
+                        .map(|p| p.as_ptr())
+                        .unwrap_or(std::ptr::null_mut()),
+                )
                 .window(w.window.get());
             unsafe { loader.create_xcb_surface(&info, None) }
         }
@@ -288,20 +296,45 @@ impl VkCtx {
         let (pdevice, graphics_family, compute_family) =
             Self::pick_physical_device(&entry, &instance, &surface_loader, surface)?;
 
-        // If the chosen device can decode, gather what pixelforge needs so the
-        // one device we create serves both rendering and decoding. The video
-        // decoder can then adopt it (shared device, zero-copy frames).
-        let decode_reqs = {
-            let builder = pixelforge::vulkan::VideoContextBuilder::new()
-                .require_decode(pixelforge::Codec::H264);
-            pf_device_requirements(&builder, &entry, &instance, pdevice).ok()
+        // Probe every codec pixelforge can decode. A device that handles H.264
+        // is not guaranteed to handle H.265 or AV1, so one successful query is
+        // not evidence for the others.
+        let mut decode_codecs = Vec::new();
+        let mut decode_builder = pixelforge::vulkan::VideoContextBuilder::new();
+        for (codec, pf_codec) in [
+            (
+                crate::decode::video::VideoCodec::H264,
+                pixelforge::Codec::H264,
+            ),
+            (
+                crate::decode::video::VideoCodec::H265,
+                pixelforge::Codec::H265,
+            ),
+            (
+                crate::decode::video::VideoCodec::AV1,
+                pixelforge::Codec::AV1,
+            ),
+        ] {
+            let probe = pixelforge::vulkan::VideoContextBuilder::new().require_decode(pf_codec);
+            if pf_device_requirements(&probe, &entry, &instance, pdevice).is_ok() {
+                decode_codecs.push(codec);
+                decode_builder = decode_builder.require_decode(pf_codec);
+            }
+        }
+        let decode_reqs = if decode_codecs.is_empty() {
+            None
+        } else {
+            pf_device_requirements(&decode_builder, &entry, &instance, pdevice).ok()
         };
         let decode_capable = decode_reqs.is_some();
         let unified_image_layouts = decode_reqs
             .as_ref()
             .is_some_and(|reqs| reqs.unified_image_layouts);
         if decode_capable {
-            tracing::info!("vulkan: physical device supports video decode; sharing device");
+            tracing::info!(
+                "vulkan: physical device decodes {:?}; sharing device",
+                decode_codecs
+            );
             if unified_image_layouts {
                 tracing::info!(
                     "vulkan: unified image layouts available; decoded frames need no copy"
@@ -337,7 +370,9 @@ impl VkCtx {
             nespyro::QueueLock::none()
         };
         crate::decode::video::set_pyrowave_capable(pyro.is_some());
-        crate::decode::video::set_vulkan_decode_capable(decode_capable);
+        let claimed: &[crate::decode::video::VideoCodec] =
+            if decode_capable { &decode_codecs } else { &[] };
+        crate::decode::video::set_vulkan_decode_capable(claimed);
 
         let (device, calibrated_timestamps, present_timing, hdr_metadata, drm_format_modifier) =
             Self::create_device(
@@ -627,9 +662,16 @@ impl VkCtx {
         };
 
         let decodes = |pd: vk::PhysicalDevice| -> bool {
-            let builder = pixelforge::vulkan::VideoContextBuilder::new()
-                .require_decode(pixelforge::Codec::H264);
-            pf_device_requirements(&builder, entry, instance, pd).is_ok()
+            [
+                pixelforge::Codec::H264,
+                pixelforge::Codec::H265,
+                pixelforge::Codec::AV1,
+            ]
+            .into_iter()
+            .any(|codec| {
+                let builder = pixelforge::vulkan::VideoContextBuilder::new().require_decode(codec);
+                pf_device_requirements(&builder, entry, instance, pd).is_ok()
+            })
         };
 
         // Whether `pd` is the GPU VA-API decodes on. A decoded picture then
@@ -649,10 +691,9 @@ impl VkCtx {
         };
 
         // Rendering and decoding on one GPU first: with Vulkan Video and VA-API
-        // both, then with VA-API, which decodes every codec here where the
-        // Vulkan decoder does H.264 alone. Then Vulkan Video on its own, and
-        // last anything that can present -- whose decoder, if any, is on
-        // another GPU.
+        // both, then with VA-API, then Vulkan Video on its own, and last
+        // anything that can present -- whose decoder, if any, is on another
+        // GPU.
         let tiers: [(&str, &dyn Fn(vk::PhysicalDevice) -> bool); 4] = [
             ("decodes with Vulkan Video and VA-API", &|pd| {
                 decodes(pd) && on_vaapi_node(pd)

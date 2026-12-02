@@ -44,6 +44,9 @@ pub(crate) struct VulkanDecoder {
     decoder: Decoder,
     frame_tx: FrameSink,
     views: PlaneViewCache,
+    /// The codec this decoder was built for; needed when a deterministic
+    /// device limitation forces a switch to VA-API mid-session.
+    codec: VideoCodec,
     /// Presentation timestamp handed to `decode`, one per coded frame fed.
     pts: u64,
     /// Whether the source has been closed. `finish` is not idempotent.
@@ -57,14 +60,6 @@ impl VulkanDecoder {
         codec: VideoCodec,
         shared: SharedVulkanDevice,
     ) -> Result<Self> {
-        // pixelforge only implements H.264 decode so far, and `DecodeConfig`
-        // has no constructor for the others. Bail here so the caller falls back
-        // to VA-API instead of feeding an H.265/AV1 stream to an H.264
-        // config on a device that happens to advertise the codec.
-        if codec != VideoCodec::H264 {
-            anyhow::bail!("pixelforge Vulkan decode only supports H.264 (got {codec:?})");
-        }
-
         // Adopt the renderer's device rather than creating our own; the context
         // borrows it and destroys neither device nor instance on drop.
         //
@@ -120,7 +115,9 @@ impl VulkanDecoder {
         // outstanding — the one being sampled, the one waiting to be, and one
         // retired but not yet released. The default leaves enough spare slots
         // for that, and exceeding it costs a copy rather than correctness.
-        let config = DecodeConfig::new(pixelforge::Codec::H264)
+        // pixelforge builds a decoder per codec; the config must name the
+        // stream's codec rather than defaulting to H.264.
+        let config = DecodeConfig::new(pixelforge_codec(codec)?)
             .with_consumer_queue_family(shared.graphics_family);
 
         let decoder = Decoder::new(context, config)?;
@@ -129,6 +126,7 @@ impl VulkanDecoder {
             decoder,
             frame_tx,
             views: PlaneViewCache::new(shared.device),
+            codec,
             pts: 0,
             finished: false,
         })
@@ -143,6 +141,27 @@ impl Drop for VulkanDecoder {
     }
 }
 impl VulkanDecoder {
+    /// The codec this decoder was built for.
+    pub(crate) fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    /// A sender the caller can use to build a replacement decoder.
+    pub(crate) fn frame_tx(&self) -> FrameSink {
+        self.frame_tx.clone()
+    }
+
+    /// Whether pixelforge rejected the device for this stream's parameters
+    /// rather than the frame being bad. AV1 on RADV is the case that matters:
+    /// the device passes the extension/profile probe but cannot supply a
+    /// coincident DPB, and every keyframe then fails the same way.
+    pub(crate) fn is_unsuitable_device(error: &anyhow::Error) -> bool {
+        matches!(
+            error.downcast_ref::<pixelforge::PixelForgeError>(),
+            Some(pixelforge::PixelForgeError::NoSuitableDevice(_))
+        )
+    }
+
     /// Hand a decoded picture to the renderer (newest-wins), views and all.
     ///
     /// No copy: the picture crosses as the decoder's own image, and the frame
@@ -240,5 +259,21 @@ impl VideoDecoderImpl for VulkanDecoder {
             self.publish(frame)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_rejection_is_not_treated_as_a_bad_frame() {
+        let device = anyhow::anyhow!(pixelforge::PixelForgeError::NoSuitableDevice(
+            "needs coincident DPB".into()
+        ));
+        assert!(VulkanDecoder::is_unsuitable_device(&device));
+
+        let frame = anyhow::anyhow!(pixelforge::PixelForgeError::InvalidInput("bad".into()));
+        assert!(!VulkanDecoder::is_unsuitable_device(&frame));
     }
 }

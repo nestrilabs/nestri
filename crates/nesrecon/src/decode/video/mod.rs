@@ -23,15 +23,49 @@ pub(crate) fn set_pyrowave_capable(capable: bool) {
     PYROWAVE_CAPABLE.store(capable, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Set once the renderer's device was created able to decode H.264 with
-/// Vulkan Video.
-static VULKAN_DECODE_CAPABLE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// Codecs the renderer's device was probed for and can decode with Vulkan
+/// Video, one bit per codec. A device that decodes H.264 does not necessarily
+/// decode H.265 or AV1, so this is filled per codec rather than from one
+/// device requirement query.
+static VULKAN_DECODE_CODECS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Record whether the device the renderer created can decode with Vulkan
-/// Video; see [`decodes`].
-pub(crate) fn set_vulkan_decode_capable(capable: bool) {
-    VULKAN_DECODE_CAPABLE.store(capable, std::sync::atomic::Ordering::Relaxed);
+const VULKAN_H264: u8 = 1 << 0;
+const VULKAN_H265: u8 = 1 << 1;
+const VULKAN_AV1: u8 = 1 << 2;
+
+fn vulkan_bit(codec: VideoCodec) -> u8 {
+    match codec {
+        VideoCodec::H264 => VULKAN_H264,
+        VideoCodec::H265 => VULKAN_H265,
+        VideoCodec::AV1 => VULKAN_AV1,
+        VideoCodec::PyroWave => 0,
+    }
+}
+
+/// Record which codecs the renderer's Vulkan device can decode; see
+/// [`decodes`].
+pub(crate) fn set_vulkan_decode_capable(codecs: &[VideoCodec]) {
+    let bits = codecs
+        .iter()
+        .fold(0, |bits, codec| bits | vulkan_bit(*codec));
+    VULKAN_DECODE_CODECS.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the renderer's device can decode `codec` at `depth` with Vulkan
+/// Video. H.264 is eight-bit; H.265 and AV1 are eight- or ten-bit.
+fn vulkan_decodes(codec: VideoCodec, depth: u8) -> bool {
+    let bits = VULKAN_DECODE_CODECS.load(std::sync::atomic::Ordering::Relaxed);
+    match codec {
+        VideoCodec::H264 => depth <= 8 && bits & VULKAN_H264 != 0,
+        VideoCodec::H265 => depth <= 10 && bits & VULKAN_H265 != 0,
+        VideoCodec::AV1 => depth <= 10 && bits & VULKAN_AV1 != 0,
+        VideoCodec::PyroWave => false,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_vulkan_decode_capable() {
+    VULKAN_DECODE_CODECS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Codecs a decoder could not be built for, one bit per codec.
@@ -450,19 +484,15 @@ pub fn decodes(codec: VideoCodec, depth: u8) -> bool {
         .unwrap_or_default()
         .to_lowercase();
 
-    // Being pinned to it is a decision the session has already made, and it
-    // decodes nothing but eight-bit H.264.
+    // Being pinned to it is a decision the session has already made, so answer
+    // from the same per-codec probe the unpinned path uses.
     if forced == "vulkan" {
-        return codec == VideoCodec::H264 && depth <= 8;
+        return vulkan_decodes(codec, depth);
     }
 
     // Tried first when nothing is forced, so what it decodes counts whatever
     // VA-API says.
-    if forced.is_empty()
-        && codec == VideoCodec::H264
-        && depth <= 8
-        && VULKAN_DECODE_CAPABLE.load(std::sync::atomic::Ordering::Relaxed)
-    {
+    if forced.is_empty() && vulkan_decodes(codec, depth) {
         return true;
     }
 
@@ -538,8 +568,38 @@ impl VideoDecoder {
     }
 
     pub fn decode(&mut self, data: &[u8], idr_tx: &mpsc::Sender<()>) -> Result<()> {
+        if let VideoDecoder::Vulkan(d) = self {
+            match d.decode(data, idr_tx) {
+                Ok(()) => return Ok(()),
+                Err(e) if decoder_vulkan::VulkanDecoder::is_unsuitable_device(&e) => {
+                    // The probe said the device supports this codec, but the
+                    // stream's parameters need a capability it does not have.
+                    // AV1 on RADV is the case here: no coincident DPB. Stop
+                    // claiming the codec and use VA-API for the session.
+                    let codec = d.codec();
+                    let frame_tx = d.frame_tx();
+                    refuse(codec);
+                    tracing::warn!(
+                        "Vulkan decoder cannot run {codec:?} on this device ({e}); \
+                         falling back to VA-API and no longer claiming it"
+                    );
+                    #[cfg(target_os = "linux")]
+                    {
+                        *self =
+                            VideoDecoder::Vaapi(decoder_vaapi::VaapiDecoder::new(frame_tx, codec)?);
+                        return self.decode(data, idr_tx);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = frame_tx;
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
         match self {
-            VideoDecoder::Vulkan(d) => d.decode(data, idr_tx),
+            VideoDecoder::Vulkan(_) => unreachable!("handled above"),
             VideoDecoder::PyroWave(d) => d.decode(data, idr_tx),
             #[cfg(target_os = "linux")]
             VideoDecoder::Vaapi(d) => d.decode(data, idr_tx),
@@ -570,16 +630,48 @@ impl VideoDecoder {
 mod capability_tests {
     use super::*;
 
+    /// The capability bitmap is process-wide; tests that write it must not
+    /// interleave.
+    static CAPABILITY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A codec whose decoder failed to build stops being claimed, whatever the
     /// probes say, and only that codec does.
     #[test]
     fn a_refused_codec_is_no_longer_claimed() {
+        let _guard = CAPABILITY_LOCK.lock().unwrap();
         refuse(VideoCodec::AV1);
         assert!(!decodes(VideoCodec::AV1, 8));
         assert!(!decodes(VideoCodec::AV1, 10));
         for other in [VideoCodec::H264, VideoCodec::H265, VideoCodec::PyroWave] {
             assert!(!refused(other), "refusing AV1 refused {other:?}");
         }
+    }
+
+    /// One device requirement query is not evidence for the other codecs: the
+    /// probe answers per codec, and only the codecs it passed are claimed.
+    #[test]
+    fn a_vulkan_decode_device_claims_each_codec_it_probed() {
+        if std::env::var_os("NESTRI_VIDEO_DECODER").is_some() {
+            return;
+        }
+        let _guard = CAPABILITY_LOCK.lock().unwrap();
+        reset_vulkan_decode_capable();
+        set_vulkan_decode_capable(&[VideoCodec::H265, VideoCodec::AV1]);
+
+        assert!(vulkan_decodes(VideoCodec::H265, 8));
+        assert!(vulkan_decodes(VideoCodec::H265, 10));
+        assert!(vulkan_decodes(VideoCodec::AV1, 8));
+        assert!(vulkan_decodes(VideoCodec::AV1, 10));
+        assert!(
+            !vulkan_decodes(VideoCodec::H264, 8),
+            "H.264 was not probed and must not be claimed"
+        );
+        assert!(
+            !vulkan_decodes(VideoCodec::H265, 12),
+            "H.265 above ten bits is not supported"
+        );
+
+        reset_vulkan_decode_capable();
     }
 
     /// Without VA-API, which is every Windows client, the renderer's Vulkan
@@ -590,7 +682,14 @@ mod capability_tests {
         if std::env::var_os("NESTRI_VIDEO_DECODER").is_some() {
             return;
         }
-        set_vulkan_decode_capable(true);
+        let _guard = CAPABILITY_LOCK.lock().unwrap();
+        reset_vulkan_decode_capable();
+        set_vulkan_decode_capable(&[VideoCodec::H264]);
         assert!(decodes(VideoCodec::H264, 8));
+        assert!(
+            !vulkan_decodes(VideoCodec::H265, 8),
+            "H.265 was not probed and must not be claimed"
+        );
+        reset_vulkan_decode_capable();
     }
 }

@@ -44,7 +44,24 @@ The port is in and working.
 - `DecodedFrame` accessors, `DecodeConfig::new`, `build_from_existing`, `device_requirements` and the private-field changes are applied.
 - `ash-window` is gone. Surface creation and the required instance extensions are written against `raw-window-handle`, because `ash-window` is tied to the crates.io `ash` and the client now needs handles from `pixelforge-ash`.
 - `pixelforge-ash` is a separate package even though it is the same ash revision. `nesrecon` converts raw handles at the decode boundary rather than forcing every crate — including host `nescapture` and `nespyro`, which share the device through a different pixelforge fork — onto the new binding.
-- H.265 and AV1 still take VA-API on Linux. The Vulkan path refuses them until the capability probe advertises per-codec decode support; that is the next change, not a regression.
+- The renderer probes H.264, H.265 and AV1 separately and claims only what that device answered for. H.264 and H.265 both decode through Vulkan Video at 60 fps on `nestripc-1`.
+- AV1 on this RADV device is the exception. `vkGetPhysicalDeviceVideoCapabilitiesKHR` returns `decodeFlags=0x2` (DPB and output distinct) and no `DPB_AND_OUTPUT_COINCIDE` bit, so pixelforge v0.14.1's AV1 session refuses the device. The client falls back to VA-API for AV1, refuses the Vulkan decoder for the rest of the process, and continues at 60 fps.
 
 `cargo check --workspace` and `cargo test --workspace` are green.
+
+### AV1 capability probe
+
+`vulkaninfo` on `nestripc-1`:
+
+- driver: RADV, Mesa 27.0.0-devel (git-be9c2e25f1), API 1.4.368
+- device: AMD Radeon RX 9060 XT (RADV GFX1200)
+- extensions include `VK_KHR_video_decode_av1` revision 1 and the AV1 Main 8-bit profile
+
+A direct `vkGetPhysicalDeviceVideoCapabilitiesKHR` query for AV1 Main 8-bit returns:
+
+```text
+AMD Radeon RX 9060 XT (RADV GFX1200): result=0 decodeFlags=0x2 (coincide=0) maxLevel=17
+```
+
+Pixelforge's `decoder/av1/session.rs` requires `plan.coincide` and otherwise returns `NoSuitableDevice("AV1 decode: needs a device whose DPB and output images coincide")`. Its comment says `show_existing_frame` needs the DPB slot handed out directly. Supporting distinct output there is an upstream change; until then AV1 uses VA-API on this device.
 

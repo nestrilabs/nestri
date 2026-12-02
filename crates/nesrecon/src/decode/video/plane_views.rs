@@ -14,8 +14,8 @@
 //! different layers, so the same few keys come back over and over.
 
 use anyhow::{Context, Result};
-use ash::vk::{self, TaggedStructure as _};
 use ash::vk::Handle as _;
+use ash::vk::{self, TaggedStructure as _};
 use pf_ash::vk::Handle as _;
 use pixelforge::decoder::DecodedFrame as PfFrame;
 use pixelforge::encoder::BitDepth;
@@ -64,7 +64,10 @@ impl PlaneViewCache {
             anyhow::bail!("decoded pictures were not created with SAMPLED usage");
         }
 
-        let key = (vk::Handle::as_raw(legacy_image(frame.image())), frame.array_layer());
+        let key = (
+            vk::Handle::as_raw(legacy_image(frame.image())),
+            frame.array_layer(),
+        );
         if let Some(views) = self.views.get(&key) {
             return Ok(*views);
         }

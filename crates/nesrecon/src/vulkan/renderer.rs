@@ -3,8 +3,8 @@ use std::os::fd::IntoRawFd;
 
 use anyhow::{Context, Result};
 use ash::vk;
-use ash::vk::TaggedStructure;
 use ash::vk::Handle as _;
+use ash::vk::TaggedStructure;
 use pf_ash::vk::Handle as _;
 use std::sync::Arc;
 use tokio::sync::Mutex;
