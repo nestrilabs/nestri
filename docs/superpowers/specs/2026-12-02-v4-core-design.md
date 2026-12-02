@@ -96,6 +96,8 @@ Client for this phase: the v2 `nesvideo` binary built from `nescore` at `98e0d4d
 5. A 60-second session record exists with per-second rows: capture fps, encode ms, dropped frames, video goodput, released/incomplete/never_arrived, audio ms/s, RTT, decode hold, render work p50/p95, present interval p50/p95.
 6. The baseline report states the measured stages, marks the host↔client network leg and glass-to-glass as **not yet measurable from one clock**, and states that encode and decode shared one GPU. Phase 1 fixes the clock; a second machine is needed before the stage numbers are clean.
 
+**Result (2026-12-02):** Control Resonant streamed end-to-end at 1920x1080@60, in gameplay, on the v2 stack. Baseline in `docs/phase0/baseline.md`: 60.0 fps, encode 2.95 ms p50, client render interval 17.5 ms p95, audio 999.9 ms/s, no drops. Encode and decode shared the GPU; glass-to-glass was not measured.
+
 ### Phase 0 runbook (to be verified, not assumed)
 
 - Build host from `v4-core`; build client from `/mnt/INSTANCES/DEV/nescore/nescore` at `98e0d4d`.
