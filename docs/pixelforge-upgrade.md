@@ -1,0 +1,37 @@
+# pixelforge upgrade: v0.9.1 to v0.14.1
+
+The imported client pins pixelforge `936d412` (v0.9.1). Upstream is `v0.14.1` (`b5c20ff`), 153 commits and 184 files ahead. This is not a version bump.
+
+## What the upgrade brings
+
+- H.265 and AV1 decoding, including AV1 film grain.
+- A shared Vulkan instance and queue guards; submissions lock the queue they use.
+- Live bitrate changes on a running encoder.
+- B-frames for all three codecs, and an encoder that keeps its DPB within the stream level.
+- Typed decode errors, a `tools/` crate, and a much larger test suite.
+
+## Breaking changes that reach `nesrecon`
+
+- `VideoContextBuilder::build_from_existing_decode` → `build_from_existing`.
+- `DecodeConfig::h264()` → `DecodeConfig::new(Codec::H264)`.
+- `DecodedFrame` fields are private; use `image()`, `image_view()`, `layout()`, `array_layer()`, `width()`, `height()`, `bit_depth()`, `sampleable()`, `plane_views()`.
+- `decode_device_requirements` → `device_requirements`.
+- Rate control is `RateControl`; `Encoder::submit` returns the next packet in decode order.
+
+## Spike result
+
+A scratch copy of `v4-core` with only the pixelforge revision changed (`cargo check -p nesrecon`) produces **18 errors**, all in `nesrecon` and all in the categories above. No type error from the binding change appears yet because the call that would expose it fails first.
+
+The binding change is the real work. pixelforge v0.11+ depends on `pixelforge-ash` 0.38.1, aliased as `ash`. `nesrecon` owns the instance, device, swapchain and renderer through the `ash` git revision, and uses `ash-window` to create the Wayland surface. Once the 18 API errors are fixed, the surface path is where the two `ash` crates meet.
+
+## Options
+
+| Option | What it costs | What it buys |
+|---|---|---|
+| A. Port to v0.14.1 now | Switch `nesrecon`/`nesvideo` to `pixelforge-ash`; replace `ash-window` with a small Wayland-surface helper against the same binding; fix the 18 API sites. Probably a day of mechanical work plus a decode/encode probe. | Current decode path, H.265/AV1 Vulkan decode, queue correctness, live rate changes. |
+| B. Stay on v0.9.1 until after the v4 wire | No work now; the v2 decode path already works through VA-API for H.265/AV1. | Keeps the wire work moving; the port does not block it. |
+| C. Bump to v0.10.x only | Small API delta, but still misses H.265/AV1 decode and the queue work. | Little gain for the churn. |
+
+## Recommendation
+
+A, before the v4 wire, as agreed. The spike says the API delta is bounded; the binding unification is the part to plan for, not discover mid-port. The port should land as its own change with a standalone decode/encode probe on `nestripc-1`, so a wire regression and a codec regression cannot be confused.
