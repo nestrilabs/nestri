@@ -12,7 +12,7 @@ rm -f /tmp/nestri-video.sock /tmp/nestri-audio.sock /tmp/nestri-input.sock \
       /tmp/nestri-stats.sock /tmp/nestri-ticket.sock /tmp/nestri-gamepad.sock \
       /tmp/nestri-screenshot.sock
 
-target/release/neshub --relay none --max-bitrate-kbps 12000 >target/phase0/neshub.log 2>&1 &
+NO_COLOR=1 target/release/neshub --relay none --max-bitrate-kbps 12000 >target/phase0/neshub.log 2>&1 &
 pid=$!
 echo "$pid" >target/phase0/neshub.pid
 

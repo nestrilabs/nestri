@@ -10,7 +10,7 @@ if [ -f target/phase0/nescope.pid ] && kill -0 "$(cat target/phase0/nescope.pid)
   exit 0
 fi
 
-target/release/nescope \
+NO_COLOR=1 target/release/nescope \
   --width 1920 --height 1080 --fps 60 \
   --render-device /dev/dri/renderD128 \
   -- /bin/bash scripts/phase0/run-control.sh \
