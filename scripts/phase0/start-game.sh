@@ -21,7 +21,8 @@ echo "$pid" >target/phase0/nescope.pid
 ready=0
 for _ in $(seq 1 1200); do
   if grep -q 'Wayland socket:' target/phase0/nescope.log 2>/dev/null \
-     && pgrep -f '[C]ONTROLResonant.exe' >/dev/null 2>&1; then
+     && grep -q 'vkCreateDevice OK' target/phase0/nescope.log 2>/dev/null \
+     && grep -q 'pipeline ready' target/phase0/nescope.log 2>/dev/null; then
     ready=1
     break
   fi

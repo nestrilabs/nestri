@@ -4,6 +4,10 @@ cd "$(dirname "$0")/../.."
 mkdir -p target/phase0
 
 if [ -f target/phase0/neshub.pid ] && kill -0 "$(cat target/phase0/neshub.pid)" 2>/dev/null; then
+  if [ ! -s target/phase0/ticket.txt ]; then
+    echo "hub is running but target/phase0/ticket.txt is missing" >&2
+    exit 1
+  fi
   echo "hub already running (pid $(cat target/phase0/neshub.pid))"
   exit 0
 fi
