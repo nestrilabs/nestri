@@ -35,3 +35,16 @@ The binding change is the real work. pixelforge v0.11+ depends on `pixelforge-as
 ## Recommendation
 
 A, before the v4 wire, as agreed. The spike says the API delta is bounded; the binding unification is the part to plan for, not discover mid-port. The port should land as its own change with a standalone decode/encode probe on `nestripc-1`, so a wire regression and a codec regression cannot be confused.
+
+## Result (2026-12-03)
+
+The port is in and working.
+
+- `nesrecon` decodes H.264 with pixelforge v0.14.1 on the renderer's shared device. A 60 fps session with audio was verified after the change.
+- `DecodedFrame` accessors, `DecodeConfig::new`, `build_from_existing`, `device_requirements` and the private-field changes are applied.
+- `ash-window` is gone. Surface creation and the required instance extensions are written against `raw-window-handle`, because `ash-window` is tied to the crates.io `ash` and the client now needs handles from `pixelforge-ash`.
+- `pixelforge-ash` is a separate package even though it is the same ash revision. `nesrecon` converts raw handles at the decode boundary rather than forcing every crate — including host `nescapture` and `nespyro`, which share the device through a different pixelforge fork — onto the new binding.
+- H.265 and AV1 still take VA-API on Linux. The Vulkan path refuses them until the capability probe advertises per-codec decode support; that is the next change, not a regression.
+
+`cargo check --workspace` and `cargo test --workspace` are green.
+

@@ -10,7 +10,7 @@ description = "Client reconstruction SDK: decode, reconstruction and present tim
 pollster.workspace = true
 anyhow.workspace = true
 ash.workspace = true
-ash-window.workspace = true
+pf-ash.workspace = true
 bytemuck = { workspace = true, features = ["derive"] }
 libc.workspace = true
 raw-window-handle.workspace = true

@@ -15,9 +15,17 @@
 
 use anyhow::{Context, Result};
 use ash::vk::{self, TaggedStructure as _};
+use ash::vk::Handle as _;
+use pf_ash::vk::Handle as _;
 use pixelforge::decoder::DecodedFrame as PfFrame;
 use pixelforge::encoder::BitDepth;
 use std::collections::HashMap;
+
+/// pixelforge hands back handles from its own ash snapshot. They are the same
+/// Vulkan object; only the Rust wrapper differs.
+fn legacy_image(image: pf_ash::vk::Image) -> vk::Image {
+    vk::Image::from_raw(image.as_raw())
+}
 
 pub(crate) struct PlaneViewCache {
     device: ash::Device,
@@ -38,25 +46,25 @@ impl PlaneViewCache {
         // The convert shader reads eight-bit luma and chroma. A ten-bit stream
         // would need `R10X6`-family plane formats and a shader that knows about
         // them, so say so rather than viewing P010 as R8 and rendering noise.
-        if frame.bit_depth != BitDepth::Eight {
+        if frame.bit_depth() != BitDepth::Eight {
             anyhow::bail!(
                 "Vulkan decode path handles eight-bit NV12 only (got {:?})",
-                frame.bit_depth
+                frame.bit_depth()
             );
         }
         // Both are pixelforge promises about the image, not about this frame, so
         // a stream that trips either one will trip it on the first picture and
         // fall back to VA-API rather than failing mid-playback.
-        if !frame.plane_views {
+        if !frame.plane_views() {
             anyhow::bail!(
                 "decoded pictures do not support plane views (no MUTABLE_FORMAT on this driver)"
             );
         }
-        if !frame.sampleable {
+        if !frame.sampleable() {
             anyhow::bail!("decoded pictures were not created with SAMPLED usage");
         }
 
-        let key = (vk::Handle::as_raw(frame.image), frame.array_layer);
+        let key = (vk::Handle::as_raw(legacy_image(frame.image())), frame.array_layer());
         if let Some(views) = self.views.get(&key) {
             return Ok(*views);
         }
@@ -82,14 +90,14 @@ impl PlaneViewCache {
                 self.device.create_image_view(
                     &vk::ImageViewCreateInfo::default()
                         .push(&mut view_usage)
-                        .image(frame.image)
+                        .image(legacy_image(frame.image()))
                         .view_type(vk::ImageViewType::TYPE_2D)
                         .format(format)
                         .subresource_range(vk::ImageSubresourceRange {
                             aspect_mask: aspect,
                             base_mip_level: 0,
                             level_count: 1,
-                            base_array_layer: frame.array_layer,
+                            base_array_layer: frame.array_layer(),
                             layer_count: 1,
                         }),
                     None,

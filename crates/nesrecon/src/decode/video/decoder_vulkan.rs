@@ -1,6 +1,8 @@
 use super::plane_views::PlaneViewCache;
 use super::{FrameSink, SharedVulkanDevice, VideoCodec, VideoDecoderImpl, VulkanPicture};
 use anyhow::Result;
+use ash::vk::Handle as _;
+use pf_ash::vk::Handle as _;
 use pixelforge::{
     decoder::{DecodeConfig, DecodeStatus, Decoder, FramePoll},
     vulkan::VideoContextBuilder,
@@ -78,12 +80,23 @@ impl VulkanDecoder {
         if shared.unified_image_layouts {
             builder = builder.declare_unified_image_layouts();
         }
-        let context = builder.build_from_existing_decode(
-            shared.entry,
-            shared.instance,
-            shared.physical_device,
-            shared.device.clone(),
-        )?;
+        let pf_entry = unsafe { pf_ash::Entry::load()? };
+        let pf_instance = unsafe {
+            pf_ash::Instance::load(
+                pf_entry.static_fn(),
+                pf_ash::vk::Instance::from_raw(shared.instance.handle().as_raw()),
+            )
+        };
+        let pf_device = unsafe {
+            pf_ash::Device::load(
+                pf_instance.fp_v1_0(),
+                pf_ash::vk::Device::from_raw(shared.device.handle().as_raw()),
+            )
+        };
+        let pf_pd =
+            unsafe { pf_ash::vk::PhysicalDevice::from_raw(shared.physical_device.as_raw()) };
+
+        let context = builder.build_from_existing(pf_entry, pf_instance, pf_pd, pf_device)?;
 
         tracing::info!(
             "Using Vulkan device for decoding: {}",
@@ -107,7 +120,8 @@ impl VulkanDecoder {
         // outstanding — the one being sampled, the one waiting to be, and one
         // retired but not yet released. The default leaves enough spare slots
         // for that, and exceeding it costs a copy rather than correctness.
-        let config = DecodeConfig::h264().with_consumer_queue_family(shared.graphics_family);
+        let config = DecodeConfig::new(pixelforge::Codec::H264)
+            .with_consumer_queue_family(shared.graphics_family);
 
         let decoder = Decoder::new(context, config)?;
 

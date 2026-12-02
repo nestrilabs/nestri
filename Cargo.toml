@@ -46,7 +46,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # --- client, reconstruction and local transport -------------------------------
 ash = { git = "https://github.com/ash-rs/ash", rev = "f4c2ca3e4f6b998d5254ad101a32f024d87cdec2", features = ["loaded"] }
-ash-window = { git = "https://github.com/ash-rs/ash", rev = "f4c2ca3e4f6b998d5254ad101a32f024d87cdec2" }
+# pixelforge's published snapshot of the same ash revision. It is a separate
+# package, so the decode boundary converts raw handles between the two.
+pf-ash = { package = "pixelforge-ash", version = "0.38.1", features = ["loaded"] }
 raw-window-handle = { version = "0.6", features = ["std"] }
 winit = "0.30"
 gilrs = "0.11"
@@ -60,7 +62,7 @@ mdns-sd = "0.21"
 cpal = "0.18"
 opus-decoder = "0.1"
 bytes = "1"
-pixelforge = { git = "https://github.com/hgaiser/pixelforge.git", rev = "936d412e1a73917e0e108c4ab18bf5208b1681ac" }
+pixelforge = { git = "https://github.com/hgaiser/pixelforge.git", rev = "b5c20ff981a35901bc40b690dd7b570b55a01182" }
 cros-codecs = { git = "https://github.com/nestrilabs/cros-codecs.git", rev = "4fdeeb8a9c8c557d4c030253f6788bff25486473", features = ["vaapi"] }
 nesprotocol = { path = "crates/nesprotocol" }
 nespyro = { path = "crates/nespyro" }

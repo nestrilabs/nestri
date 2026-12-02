@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # Vulkan bindings
-ash = { git = "https://github.com/ash-rs/ash", rev = "f4c2ca3e4f6b998d5254ad101a32f024d87cdec2" }
+ash.workspace = true
 # Shader fingerprinting
 sha2     = "0.10"
 bytemuck = "1"

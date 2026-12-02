@@ -3,8 +3,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use ash::vk;
+use ash::vk::Handle as _;
 use ash::vk::TaggedStructure;
-use raw_window_handle::HasDisplayHandle;
+use pf_ash::vk::Handle as _;
+use raw_window_handle::{HasDisplayHandle, RawDisplayHandle, RawWindowHandle};
 
 pub struct SurfaceFactory {
     surface_loader: ash::khr::surface::Instance,
@@ -38,13 +40,94 @@ impl SurfaceFactory {
         }
         let wh = window.window_handle().unwrap().as_raw();
 
-        let surface_factory =
-            ash_window::SurfaceFactory::new(&entry, &instance, self.display_handle)?;
-
-        let s = unsafe { surface_factory.create_surface(wh, None)? };
+        let s = unsafe { create_raw_surface(entry, instance, self.display_handle, wh)? };
         self.surface = Some(s);
         Ok(s)
     }
+}
+
+/// Ask pixelforge what the caller's device must provide, from the caller's
+/// handles. pixelforge uses its own ash snapshot, so the handles are wrapped
+/// once here rather than converting every field of the answer.
+fn pf_device_requirements(
+    builder: &pixelforge::vulkan::VideoContextBuilder,
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> Result<pixelforge::vulkan::DeviceRequirements> {
+    let pf_entry = unsafe { pf_ash::Entry::load()? };
+    let pf_instance = unsafe {
+        pf_ash::Instance::load(
+            pf_entry.static_fn(),
+            pf_ash::vk::Instance::from_raw(instance.handle().as_raw()),
+        )
+    };
+    let pf_pd = unsafe { pf_ash::vk::PhysicalDevice::from_raw(physical_device.as_raw()) };
+    builder
+        .device_requirements(&pf_entry, &pf_instance, pf_pd)
+        .map_err(Into::into)
+}
+
+/// The instance extensions a surface on this display needs.
+fn required_surface_extensions(display: RawDisplayHandle) -> Result<Vec<&'static std::ffi::CStr>> {
+    use raw_window_handle::RawDisplayHandle as D;
+    Ok(match display {
+        D::Wayland(_) => vec![ash::khr::wayland_surface::NAME],
+        D::Xlib(_) => vec![ash::khr::xlib_surface::NAME],
+        D::Xcb(_) => vec![ash::khr::xcb_surface::NAME],
+        D::Windows(_) => vec![ash::khr::win32_surface::NAME],
+        d => anyhow::bail!("no Vulkan surface extensions for display {d:?}"),
+    })
+}
+
+/// Create a surface from the handles winit gave us.
+///
+/// This used to be `ash-window`, which is tied to the crates.io `ash`. The
+/// client now uses `pixelforge-ash` so its device and queue handles are the
+/// same types pixelforge takes, and a second binding crate would make every
+/// call across that boundary a type error. The surface is the one place the
+/// window system was hiding, so it is written out here.
+unsafe fn create_raw_surface(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    display: RawDisplayHandle,
+    window: RawWindowHandle,
+) -> Result<vk::SurfaceKHR> {
+    use raw_window_handle::{RawDisplayHandle as D, RawWindowHandle as W};
+
+    let result = match (display, window) {
+        (D::Wayland(d), W::Wayland(w)) => {
+            let loader = ash::khr::wayland_surface::Instance::load(entry, instance);
+            let info = vk::WaylandSurfaceCreateInfoKHR::default()
+                .display(d.display.as_ptr())
+                .surface(w.surface.as_ptr());
+            unsafe { loader.create_wayland_surface(&info, None) }
+        }
+        (D::Xlib(d), W::Xlib(w)) => {
+            let loader = ash::khr::xlib_surface::Instance::load(entry, instance);
+            let info = vk::XlibSurfaceCreateInfoKHR::default()
+                .dpy(d.display.map(|p| p.as_ptr()).unwrap_or(std::ptr::null_mut()))
+                .window(w.window);
+            unsafe { loader.create_xlib_surface(&info, None) }
+        }
+        (D::Xcb(d), W::Xcb(w)) => {
+            let loader = ash::khr::xcb_surface::Instance::load(entry, instance);
+            let info = vk::XcbSurfaceCreateInfoKHR::default()
+                .connection(d.connection.map(|p| p.as_ptr()).unwrap_or(std::ptr::null_mut()))
+                .window(w.window.get());
+            unsafe { loader.create_xcb_surface(&info, None) }
+        }
+        (D::Windows(_), W::Win32(w)) => {
+            let loader = ash::khr::win32_surface::Instance::load(entry, instance);
+            let info = vk::Win32SurfaceCreateInfoKHR::default()
+                .hwnd(w.hwnd.get())
+                .hinstance(w.hinstance.map(|h| h.get()).unwrap_or(0));
+            unsafe { loader.create_win32_surface(&info, None) }
+        }
+        (d, w) => anyhow::bail!("no Vulkan surface for display {d:?} and window {w:?}"),
+    };
+
+    result.map_err(Into::into)
 }
 impl Drop for SurfaceFactory {
     fn drop(&mut self) {
@@ -208,10 +291,11 @@ impl VkCtx {
         // If the chosen device can decode, gather what pixelforge needs so the
         // one device we create serves both rendering and decoding. The video
         // decoder can then adopt it (shared device, zero-copy frames).
-        let decode_reqs = pixelforge::vulkan::VideoContextBuilder::new()
-            .require_decode(pixelforge::Codec::H264)
-            .decode_device_requirements(&entry, &instance, pdevice)
-            .ok();
+        let decode_reqs = {
+            let builder = pixelforge::vulkan::VideoContextBuilder::new()
+                .require_decode(pixelforge::Codec::H264);
+            pf_device_requirements(&builder, &entry, &instance, pdevice).ok()
+        };
         let decode_capable = decode_reqs.is_some();
         let unified_image_layouts = decode_reqs
             .as_ref()
@@ -439,8 +523,8 @@ impl VkCtx {
         };
         let debug_layer_ptrs: Vec<*const i8> = debug_layers.iter().map(|s| s.as_ptr()).collect();
 
-        for ext in ash_window::enumerate_required_extensions(dh)? {
-            ext_names_raw.push(*ext);
+        for ext in required_surface_extensions(dh)? {
+            ext_names_raw.push(ext.as_ptr());
         }
 
         // Without this the surface reports `SRGB_NONLINEAR` and nothing else,
@@ -543,10 +627,9 @@ impl VkCtx {
         };
 
         let decodes = |pd: vk::PhysicalDevice| -> bool {
-            pixelforge::vulkan::VideoContextBuilder::new()
-                .require_decode(pixelforge::Codec::H264)
-                .decode_device_requirements(entry, instance, pd)
-                .is_ok()
+            let builder = pixelforge::vulkan::VideoContextBuilder::new()
+                .require_decode(pixelforge::Codec::H264);
+            pf_device_requirements(&builder, entry, instance, pd).is_ok()
         };
 
         // Whether `pd` is the GPU VA-API decodes on. A decoded picture then

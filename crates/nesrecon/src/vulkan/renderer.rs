@@ -4,6 +4,8 @@ use std::os::fd::IntoRawFd;
 use anyhow::{Context, Result};
 use ash::vk;
 use ash::vk::TaggedStructure;
+use ash::vk::Handle as _;
+use pf_ash::vk::Handle as _;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -22,6 +24,15 @@ use crate::decode::video::DecodedFrame;
 /// assumption: raising it changes which value `wait_for_room` waits on and
 /// how long the delete queue holds a resource, and nothing else.
 pub const FRAMES_IN_FLIGHT: u64 = 1;
+
+/// pixelforge returns handles from its own ash snapshot; the object is the same.
+fn legacy_image(image: pf_ash::vk::Image) -> vk::Image {
+    vk::Image::from_raw(image.as_raw())
+}
+
+fn legacy_layout(layout: pf_ash::vk::ImageLayout) -> vk::ImageLayout {
+    vk::ImageLayout::from_raw(layout.as_raw())
+}
 
 pub struct FrameSync {
     pub image_available: vk::Semaphore,
@@ -458,8 +469,8 @@ impl RenderState {
     pub fn import_frame(&mut self, ctx: &VkCtx, frame_data: DecodedFrame) -> Result<()> {
         match frame_data {
             DecodedFrame::Vulkan(picture) => {
-                self.frame_width = picture.frame.width;
-                self.frame_height = picture.frame.height;
+                self.frame_width = picture.frame.width();
+                self.frame_height = picture.frame.height();
                 self.retire_held();
                 self.vulkan_yuv = Some(HeldPicture::Vulkan(picture));
                 self.on_rgba_path = true;
@@ -636,12 +647,12 @@ impl RenderState {
         if let Some((picture_image, y_view, uv_view, src_layout, width, height)) =
             self.vulkan_yuv.as_ref().and_then(|p| match p {
                 HeldPicture::Vulkan(p) => Some((
-                    p.frame.image,
+                    legacy_image(p.frame.image()),
                     p.y_view,
                     p.uv_view,
-                    p.frame.layout,
-                    p.frame.width,
-                    p.frame.height,
+                    legacy_layout(p.frame.layout()),
+                    p.frame.width(),
+                    p.frame.height(),
                 )),
                 HeldPicture::PyroWave(_) => None,
             })
