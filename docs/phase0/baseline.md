@@ -16,7 +16,7 @@ The v2 stack running end-to-end on `nestripc-1`, measured from the v2 client's p
 | Client decode | Vulkan Video H.264, MAILBOX present |
 | Audio | Opus 2ch, 5 ms packets, device period 512 frames (10.7 ms) |
 
-**The game was on its front-end, not in gameplay.** Input was not driven during the recording, so this is a launch-to-stream baseline, not an in-game one. Rerun after the input path is confirmed to get gameplay numbers.
+**Recorded during gameplay.** First-time setup and the graphics menu were completed through the client before this sample; this is an in-game baseline.
 
 **Encode and decode shared one GPU.** Both numbers are contaminated by that contention. A second machine is required before the stage split is clean.
 
@@ -26,16 +26,16 @@ The v2 stack running end-to-end on `nestripc-1`, measured from the v2 client's p
 
 | metric | p50 | p95 | max |
 |---|---:|---:|---:|
-| `video_frames` (fps) | 60.0 | 60.0 | 61.0 |
-| `audio_ms_per_s` | 999.9 | 999.9 | 1005.6 |
-| `arrival_p95_ms` | 2.00 | 3.00 | 3.00 |
-| `render_work_p95_ms` | 0.07 | 0.09 | 0.10 |
-| `render_interval_p95_ms` | 17.4 | 17.7 | 17.8 |
+| `video_frames` (fps) | 60.0 | 60.0 | 60.7 |
+| `audio_ms_per_s` | 999.9 | 999.9 | 1005.0 |
+| `arrival_p95_ms` | 2.00 | 6.80 | 13.0 |
+| `render_work_p95_ms` | 0.15 | 0.18 | 0.20 |
+| `render_interval_p95_ms` | 17.5 | 17.9 | 18.5 |
 | `render_refresh_ms` | 8.33 | 8.33 | 8.33 |
-| `hub_encode_ms` | 3.02 | 3.20 | 3.27 |
+| `hub_encode_ms` | 2.95 | 3.24 | 3.29 |
 | `hub_encode_fps` | 60.0 | 60.0 | 61.0 |
 
-| counter | total over 64 s |
+| counter | total over 65 s |
 |---|---:|
 | `video_dropped` | 0 |
 | `video_incomplete` | 0 |
@@ -49,16 +49,15 @@ The v2 stack running end-to-end on `nestripc-1`, measured from the v2 client's p
 ## Reading
 
 - Video ran at the target rate with no network loss, no reassembly gaps and no decode-channel drops. The loopback path is clean, so nothing in this run exercises loss handling.
-- Encode cost 3.0 ms p50 on the game's device, before the path sees the frame.
-- The client presented every 17.4 ms p95 against an 8.33 ms refresh. That is the 60 fps stream landing on a 120 Hz MAILBOX swapchain; it is not a 60 Hz present interval.
+- Encode cost 2.95 ms p50 on the game's device, before the path sees the frame.
+- The client presented every 17.5 ms p95 against an 8.33 ms refresh. That is the 60 fps stream landing on a 120 Hz MAILBOX swapchain; it is not a 60 Hz present interval.
 - Audio arrived at 999.9 ms of audio per second, with no concealment. The stream is at rate; the playback cushion is not being asked to absorb a drift.
-- Arrival lateness p95 of 2–3 ms is the loopback path plus the sender's own pipeline, not a LAN or WAN measurement.
+- Arrival lateness was 6.8 ms p95 and 13 ms max. That is the loopback path plus the sender's own pipeline, not a LAN or WAN measurement.
 
 ## What this baseline does not answer
 
 - Glass-to-glass latency.
 - Behaviour under loss, queueing or a relay.
-- Gameplay load versus a front-end.
 - Any stage split uncontaminated by shared-GPU contention.
 
 Phase 1 adds the clock probe and the v4 wire; Phase 2 adds the impairment rig and rate/FEC work.
