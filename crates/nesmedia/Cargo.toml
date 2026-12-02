@@ -1,0 +1,13 @@
+[package]
+name = "nesmedia"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "What a client knows about a stream without decoding it: the codec, the colour, the cursor"
+
+[dependencies]
+nesprotocol.workspace = true
+# Only for PyroWave's sequence header. The crate's GPU half is never reached
+# from here; `ash` without a loader is bindings and nothing else.
+nespyro.workspace = true

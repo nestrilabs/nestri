@@ -1,0 +1,251 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use anyhow::{Result, bail};
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+#[command(name = "nesvideo")]
+#[command(about = "The reference client: a window, a transport, and nesrecon")]
+struct Args {
+    /// Connect to a live session.
+    ///
+    /// Mutually exclusive with `--from-file`. With neither, nesvideo opens a
+    /// list of hosts on this network (`neslet agent --lan`) to pick a game
+    /// from.
+    #[arg(long, conflicts_with = "from_file")]
+    ticket: Option<String>,
+
+    /// Replay an Annex-B elementary stream from disk instead of connecting.
+    ///
+    /// This is the deterministic input a measurement needs — a live stream is
+    /// not repeatable, and per decision 0038 a comparison run on unrepeatable
+    /// input cannot gate anything. Produce one with:
+    ///
+    ///   ffmpeg -i in.mp4 -c:v copy -bsf:v h264_mp4toannexb out.h264
+    #[arg(long, value_name = "FILE")]
+    from_file: Option<PathBuf>,
+
+    /// Codec of `--from-file`. AV1 is not supported from file (no Annex-B).
+    #[arg(long, default_value = "h264", value_parser = ["h264", "h265"])]
+    file_codec: String,
+
+    /// Frames per second for `--from-file`. `0` means lockstep: send one access
+    /// unit, wait for it to be rendered, send the next.
+    ///
+    /// **Use 0 for any measurement.** The render loop takes frames newest-wins,
+    /// so a source that runs ahead drops frames silently, and a frame dump with
+    /// holes cannot be aligned against a reference.
+    #[arg(long, default_value_t = 0)]
+    file_fps: u32,
+
+    /// Loop the file instead of stopping at the end. For eyeballing, not for
+    /// measuring.
+    #[arg(long)]
+    file_loop: bool,
+
+    /// Write every reconstructed frame to this directory, plus a `run.json`
+    /// sidecar recording the parameters, the GPU and the per-pass timings.
+    ///
+    /// Requires `--from-file` with `--file-fps 0`. A dump taken at a fixed frame
+    /// rate has holes in it — the render loop takes frames newest-wins — and
+    /// decision 0038's terms need frame `n` of one run to be frame `n` of the
+    /// other, so a dump with holes cannot be compared with anything.
+    #[arg(long, value_name = "DIR")]
+    dump_frames: Option<PathBuf>,
+
+    /// The reconstruction chain to run, in order, e.g. `deblock,easu,cas`.
+    /// Empty (`--passes ""`) runs none. Defaults to the interactive chain.
+    #[arg(long, value_name = "LIST")]
+    passes: Option<String>,
+
+    /// Override one pass parameter, e.g. `--pass-param cas.sharpness=0.4`.
+    /// Repeatable. This is the axis a sweep moves along; whatever is set here
+    /// ends up in `run.json`, so a run always says what produced it.
+    #[arg(long, value_name = "PASS.KEY=VALUE")]
+    pass_param: Vec<String>,
+
+    /// Force an exact output resolution, e.g. `1920x1080`, instead of going
+    /// fullscreen.
+    ///
+    /// Every reconstruction pass writes at surface size, so this is the target
+    /// side of "540p reconstructed to 1080p". Two runs being compared must have
+    /// used the same value.
+    #[arg(long, value_name = "WxH")]
+    output_size: Option<String>,
+
+    /// How to read the stream's YUV samples: `sdr` is full-range BT.709,
+    /// `hdr` is full-range BT.2100 PQ (BT.2020 non-constant-luminance matrix).
+    ///
+    /// Both are full range. Limited range and BT.601 are not options because
+    /// nothing that feeds this produces them.
+    #[arg(long, default_value = "sdr", value_parser = ["sdr", "hdr"])]
+    colour_space: String,
+
+    /// Reordering tolerance in milliseconds.
+    #[arg(long, default_value_t = nesvideo::DEFAULT_REORDER_TOLERANCE)]
+    reorder_tolerance: usize,
+
+    /// Ask the sender for this video bitrate, in kbps, on connect.
+    ///
+    /// The encoder's own default is 10000, which is more than many real paths
+    /// carry. Offering 10 Mbps to a link that sustains 3 does not degrade the
+    /// picture, it removes it: nothing paces the sender down, so most fragments
+    /// are dropped, every multi-fragment frame arrives incomplete, and since a
+    /// keyframe is the largest frame of all it never completes either. The
+    /// result is a permanently black screen that no amount of waiting fixes,
+    /// while audio — small enough to fit one datagram — plays on perfectly.
+    ///
+    /// Until the sender responds to congestion on its own, this is the control
+    /// that makes such a path usable, and it had no way to be set: no flag, no
+    /// environment variable reaching the encoder, only a slider behind an
+    /// undiscoverable keystroke.
+    #[arg(long, value_name = "KBPS")]
+    bitrate: Option<u32>,
+
+    /// Ask the sender for this codec on connect, instead of letting it pick
+    /// the best both ends can do.
+    ///
+    /// For testing one codec's path without going through the overlay. The
+    /// sender still refuses what its hardware cannot encode.
+    ///
+    /// `pyrowave` is the LAN codec: hundreds of Mbit/s, at `--bitrate` or the
+    /// hub's default without one.
+    #[arg(long, value_parser = ["av1", "h265", "h264", "pyrowave"])]
+    codec: Option<String>,
+
+    /// PyroWave's chroma format. Ignored for other codecs.
+    #[arg(long, value_parser = ["420", "444"])]
+    chroma: Option<String>,
+
+    /// Ask the sender for this bit depth on connect.
+    #[arg(long, value_parser = ["8", "10"])]
+    depth: Option<String>,
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = Args::parse();
+
+    let source = match (args.ticket, args.from_file) {
+        (Some(t), None) => match nesclient::NestriTicket::decode(&t) {
+            Some(ticket) => nesvideo::Source::Live { ticket },
+            None => bail!("that is not a Nestri ticket: it should start with \"nestri:\""),
+        },
+        (None, Some(path)) => {
+            if !path.exists() {
+                bail!("{} does not exist", path.display());
+            }
+            nesvideo::Source::File {
+                path,
+                codec: match args.file_codec.as_str() {
+                    "h265" => nesrecon::VideoCodec::H265,
+                    _ => nesrecon::VideoCodec::H264,
+                },
+                pacing: if args.file_fps == 0 {
+                    nesvideo::Pacing::Lockstep
+                } else {
+                    nesvideo::Pacing::Realtime(args.file_fps)
+                },
+                looping: args.file_loop,
+            }
+        }
+        // No source named: open the list of hosts on this network.
+        (None, None) => nesvideo::Source::Lobby,
+        (Some(_), Some(_)) => unreachable!("clap enforces conflicts_with"),
+    };
+
+    // Refuse, rather than warn: a run that cannot be compared looks exactly
+    // like a run that can until someone computes a metric on it.
+    if args.dump_frames.is_some() {
+        if args.file_fps != 0 {
+            bail!(
+                "--dump-frames requires --file-fps 0 (lockstep); at {} fps the render loop drops frames and the dump would have holes",
+                args.file_fps
+            );
+        }
+        if args.file_loop {
+            bail!("--dump-frames cannot be combined with --file-loop");
+        }
+    }
+
+    let output_size = match args.output_size.as_deref() {
+        None => None,
+        Some(spec) => {
+            let (w, h) = spec
+                .split_once(['x', 'X'])
+                .ok_or_else(|| anyhow::anyhow!("--output-size wants WxH, e.g. 1920x1080"))?;
+            Some((w.trim().parse::<u32>()?, h.trim().parse::<u32>()?))
+        }
+    };
+
+    let stop_signal = Arc::new(AtomicBool::new(false));
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let _guard = rt.enter();
+
+    let event_loop = winit::event_loop::EventLoop::with_user_event().build()?;
+    let mut app = nesvideo::NestriApp::new(
+        source,
+        stop_signal,
+        args.reorder_tolerance,
+        nesvideo::EncodeRequest {
+            bitrate_kbps: args.bitrate,
+            codec: args.codec.as_deref().map(nesvideo::codec_id),
+            depth: args.depth.as_deref().map(nesvideo::depth_id),
+            chroma: args.chroma.as_deref().map(|c| {
+                if c == "444" {
+                    nesprotocol::pyrowave::CHROMA_444
+                } else {
+                    nesprotocol::pyrowave::CHROMA_420
+                }
+            }),
+        },
+    )?;
+    if let Some(dir) = args.dump_frames {
+        app.set_dump_dir(dir);
+    }
+    if let Some((w, h)) = output_size {
+        app.set_output_size(w, h);
+    }
+    app.set_colour_space(match args.colour_space.as_str() {
+        "hdr" => nesrecon::ColourSpace::Hdr2100Pq,
+        _ => nesrecon::ColourSpace::Sdr709,
+    });
+
+    if let Some(spec) = args.passes {
+        let mut chain = Vec::new();
+        for name in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match nesrecon::PassType::from_name(name) {
+                Some(pt) => chain.push(pt),
+                None => bail!("unknown pass `{name}`; known: deblock, easu, cas"),
+            }
+        }
+        app.set_passes(chain);
+    }
+    for spec in args.pass_param {
+        let (lhs, value) = spec
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("--pass-param wants PASS.KEY=VALUE, got `{spec}`"))?;
+        let (pass, key) = lhs
+            .split_once('.')
+            .ok_or_else(|| anyhow::anyhow!("--pass-param wants PASS.KEY=VALUE, got `{spec}`"))?;
+        let pt = nesrecon::PassType::from_name(pass.trim())
+            .ok_or_else(|| anyhow::anyhow!("unknown pass `{pass}`"))?;
+        let v: f64 = value.trim().parse()?;
+        app.set_pass_param(pt, key.trim().to_string(), v);
+    }
+    event_loop.run_app(&mut app)?;
+
+    Ok(())
+}

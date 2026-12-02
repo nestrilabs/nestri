@@ -1,0 +1,87 @@
+// Shared by every nespaint shader. The structs mirror `src/scene.rs` field for
+// field; both sides are whole 16-byte slots, so the layout is the same whether
+// the compiler applies std430 or scalar rules.
+
+#include "sdf.slangh"
+
+struct Corners {
+    // top-left, top-right, bottom-right, bottom-left
+    float4 radii;
+    float exponent;
+    float3 _pad;
+};
+
+struct Fill {
+    float4 start;
+    float4 end;
+    float2 from;
+    float2 to;
+};
+
+// Per draw. `scale` turns the scene's points into this target's pixels.
+struct Globals {
+    float2 viewport;
+    float scale;
+    float grayscale_contrast;
+    float4 gamma_ratios;
+    // Atlas widths in texels, for indexing the byte buffers.
+    uint mask_width;
+    uint image_width;
+    uint2 _pad;
+    // The current fade region in pixels, and its bands: top, right, bottom,
+    // left. All-zero bands mean no fade.
+    float4 fade_rect;
+    float4 fade_bands;
+};
+
+[[vk::push_constant]] ConstantBuffer<Globals> globals;
+
+// Every vertex shader takes `SV_VulkanInstanceID`, never `SV_InstanceID`: Slang
+// gives the latter D3D's meaning, which leaves out the draw's first instance,
+// so every batch but the first would read its primitives from index 0.
+
+// The four corners of a unit quad from a vertex index, drawn as a strip.
+float2 unit_vertex(uint vertex_id) {
+    return float2(float(vertex_id & 1u), float((vertex_id >> 1u) & 1u));
+}
+
+// Pixel position to clip space. Vulkan's clip space is +Y down, which is also
+// the scene's, so there is no flip.
+float4 to_clip(float2 pixel) {
+    return float4(pixel / globals.viewport * 2.0 - 1.0, 0.0, 1.0);
+}
+
+Bounds scaled(Bounds b) {
+    Bounds o;
+    o.origin = b.origin * globals.scale;
+    o.size = b.size * globals.scale;
+    return o;
+}
+
+
+// A fill's colour at `p` (pixels) inside `bounds` (pixels). Interpolated in the
+// sRGB encoding the colours are written in; see scene.rs.
+float4 sample_fill(Fill f, float2 p, Bounds bounds) {
+    float2 uv = (p - bounds.origin) / bounds.size;
+    float2 axis = f.to - f.from;
+    float len2 = dot(axis, axis);
+    float t = len2 > 0.0 ? saturate(dot(uv - f.from, axis) / len2) : 0.0;
+    return lerp(f.start, f.end, t);
+}
+
+float4 premultiply(float4 c) {
+    return float4(c.rgb * c.a, c.a);
+}
+
+// How much a point survives the current fade: 0 at a faded edge, 1 a band's
+// width inside it. Every fragment shader multiplies its output by this.
+float edge_fade(float2 p) {
+    float4 band = globals.fade_bands;
+    if (all(band == 0.0)) {
+        return 1.0;
+    }
+    float4 r = globals.fade_rect;
+    float4 d = float4(p.y - r.y, r.x + r.z - p.x, r.y + r.w - p.y, p.x - r.x);
+    float4 k = select(band > 0.0, saturate(d / max(band, 1e-4)), float4(1.0));
+    return k.x * k.y * k.z * k.w;
+}

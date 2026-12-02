@@ -1,0 +1,33 @@
+[package]
+name = "nesvideo"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The reference client: a window, nesclient, and nesrecon"
+
+[dependencies]
+nesclient = { path = "../../crates/nesclient" }
+nesrecon = { path = "../../crates/nesrecon" }
+# The host list: PIN rules shared with the agent.
+neslan = { path = "../../crates/neslan" }
+
+anyhow.workspace = true
+ash.workspace = true
+clap.workspace = true
+nesprotocol.workspace = true
+raw-window-handle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# Windowing
+winit.workspace = true
+
+# Debug overlay: our renderer (0069), not a toolkit
+nespaint = { path = "../../crates/nespaint" }
+
+[dev-dependencies]
+png.workspace = true

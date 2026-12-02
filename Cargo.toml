@@ -19,9 +19,15 @@ members = [
   "apps/nesgamepad",
   "apps/neshub",
   "apps/nesinit",
+  "apps/nesvideo",
   "apps/neswire",
+  "crates/nesclient",
+  "crates/neslan",
+  "crates/nesmedia",
+  "crates/nespaint",
   "crates/nesprotocol",
   "crates/nespyro",
+  "crates/nesrecon",
 ]
 
 # One pin per dependency, here. A member never writes a version — that is what
@@ -37,6 +43,27 @@ tokio = { version = "1", features = ["full"] }
 tokio-vsock = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# --- client, reconstruction and local transport -------------------------------
+ash = { git = "https://github.com/ash-rs/ash", rev = "f4c2ca3e4f6b998d5254ad101a32f024d87cdec2", features = ["loaded"] }
+ash-window = { git = "https://github.com/ash-rs/ash", rev = "f4c2ca3e4f6b998d5254ad101a32f024d87cdec2" }
+raw-window-handle = { version = "0.6", features = ["std"] }
+winit = "0.30"
+gilrs = "0.11"
+bytemuck = "1.25"
+png = "0.18"
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+pollster = "1.0"
+base64 = "0.22"
+iroh = "1.3"
+mdns-sd = "0.21"
+cpal = "0.18"
+opus-decoder = "0.1"
+bytes = "1"
+pixelforge = { git = "https://github.com/hgaiser/pixelforge.git", rev = "936d412e1a73917e0e108c4ab18bf5208b1681ac" }
+cros-codecs = { git = "https://github.com/nestrilabs/cros-codecs.git", rev = "4fdeeb8a9c8c557d4c030253f6788bff25486473", features = ["vaapi"] }
+nesprotocol = { path = "crates/nesprotocol" }
+nespyro = { path = "crates/nespyro" }
 
 # Cargo only reads `[profile.*]` from the workspace root, and warns about a
 # member that writes one. `apps/nescapture` had exactly this block and was
@@ -54,4 +81,5 @@ lto = "thin"
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
+publish = false
 repository = "https://github.com/nestrilabs/nestri"

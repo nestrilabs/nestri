@@ -1,0 +1,31 @@
+[package]
+name = "nesrecon"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Client reconstruction SDK: decode, reconstruction and present timing as one boundary"
+
+[dependencies]
+pollster.workspace = true
+anyhow.workspace = true
+ash.workspace = true
+ash-window.workspace = true
+bytemuck = { workspace = true, features = ["derive"] }
+libc.workspace = true
+raw-window-handle.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+# Vulkan video decode and VA-API
+pixelforge.workspace = true
+nespyro.workspace = true
+nesprotocol.workspace = true
+nesmedia = { path = "../nesmedia" }
+bytes = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Performance"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cros-codecs.workspace = true

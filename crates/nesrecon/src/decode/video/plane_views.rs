@@ -1,0 +1,117 @@
+//! Per-plane views of the decoder's own pictures, cached per image.
+//!
+//! pixelforge hands out one multi-planar NV12 image
+//! (`G8_B8R8_2PLANE_420_UNORM`). The renderer's convert pass wants two ordinary
+//! single-component textures: full-resolution `R8` luma and half-resolution
+//! `R8G8` interleaved chroma. A view with a plane aspect and that plane's
+//! compatible single-plane format bridges the two with no copy, no
+//! `VkSamplerYcbcrConversion` and no shader change — which matters here because
+//! nestri's shaders come from naga, whose IR has no combined-image-sampler type
+//! and so cannot express a ycbcr sampler at all.
+//!
+//! Views are keyed on `(image, array_layer)`: the decoder rotates through a
+//! handful of images, and on a layered DPB several frames share one image at
+//! different layers, so the same few keys come back over and over.
+
+use anyhow::{Context, Result};
+use ash::vk::{self, TaggedStructure as _};
+use pixelforge::decoder::DecodedFrame as PfFrame;
+use pixelforge::encoder::BitDepth;
+use std::collections::HashMap;
+
+pub(crate) struct PlaneViewCache {
+    device: ash::Device,
+    views: HashMap<(u64, u32), [vk::ImageView; 2]>,
+}
+
+impl PlaneViewCache {
+    pub fn new(device: ash::Device) -> Self {
+        Self {
+            device,
+            views: HashMap::new(),
+        }
+    }
+
+    /// The luma and chroma views of `frame`'s picture, created on first sight of
+    /// each image and reused thereafter.
+    pub fn views(&mut self, frame: &PfFrame) -> Result<[vk::ImageView; 2]> {
+        // The convert shader reads eight-bit luma and chroma. A ten-bit stream
+        // would need `R10X6`-family plane formats and a shader that knows about
+        // them, so say so rather than viewing P010 as R8 and rendering noise.
+        if frame.bit_depth != BitDepth::Eight {
+            anyhow::bail!(
+                "Vulkan decode path handles eight-bit NV12 only (got {:?})",
+                frame.bit_depth
+            );
+        }
+        // Both are pixelforge promises about the image, not about this frame, so
+        // a stream that trips either one will trip it on the first picture and
+        // fall back to VA-API rather than failing mid-playback.
+        if !frame.plane_views {
+            anyhow::bail!(
+                "decoded pictures do not support plane views (no MUTABLE_FORMAT on this driver)"
+            );
+        }
+        if !frame.sampleable {
+            anyhow::bail!("decoded pictures were not created with SAMPLED usage");
+        }
+
+        let key = (vk::Handle::as_raw(frame.image), frame.array_layer);
+        if let Some(views) = self.views.get(&key) {
+            return Ok(*views);
+        }
+
+        let mut made = [vk::ImageView::null(); 2];
+        for (i, (aspect, format)) in [
+            (vk::ImageAspectFlags::PLANE_0, vk::Format::R8_UNORM),
+            (vk::ImageAspectFlags::PLANE_1, vk::Format::R8G8_UNORM),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // A view inherits its image's usage unless told otherwise, and a
+            // decoded picture's usage includes `VIDEO_DECODE_DST_KHR`, which
+            // `R8_UNORM` cannot satisfy — it has no `VIDEO_DECODE_OUTPUT` format
+            // feature. Narrowing the view to what it is actually for is what
+            // makes it valid. Leaving this out fails only where the frame really
+            // is the decoder's DPB image, so it passes on hardware that copies
+            // pictures out and then breaks on hardware that does not.
+            let mut view_usage =
+                vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
+            made[i] = unsafe {
+                self.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .push(&mut view_usage)
+                        .image(frame.image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: aspect,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: frame.array_layer,
+                            layer_count: 1,
+                        }),
+                    None,
+                )
+            }
+            .with_context(|| format!("create plane view {i} of decoded picture"))?;
+        }
+
+        self.views.insert(key, made);
+        Ok(made)
+    }
+
+    /// Destroy every cached view. Call before the shared device is destroyed,
+    /// and while every frame that was handed out has already been dropped.
+    pub fn destroy(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            for views in std::mem::take(&mut self.views).into_values() {
+                for view in views {
+                    self.device.destroy_image_view(view, None);
+                }
+            }
+        }
+    }
+}

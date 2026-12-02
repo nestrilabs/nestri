@@ -1,0 +1,22 @@
+// The fullscreen triangle every graphics pass draws, and the varyings it hands
+// the fragment stage. Shared rather than copied: a pass whose `uv` convention
+// drifts from its neighbours' samples the frame off by half a texel, which
+// looks like a soft filter rather than like a bug.
+#ifndef FULLSCREEN_SLANGH
+#define FULLSCREEN_SLANGH
+
+struct VSOut {
+    float4 pos : SV_Position;
+    [[vk::location(0)]] float2 uv : TEXCOORD0;
+};
+
+VSOut fullscreen_triangle(uint i) {
+    VSOut out;
+    float x = float(int(i & 1u)) * 4.0 - 1.0;
+    float y = float(int(i >> 1u)) * 4.0 - 1.0;
+    out.pos = float4(x, y, 0.0, 1.0);
+    out.uv = float2((x + 1.0) * 0.5, 1.0 - (y + 1.0) * 0.5);
+    return out;
+}
+
+#endif

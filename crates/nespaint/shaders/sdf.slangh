@@ -1,0 +1,58 @@
+// Rounded-rectangle signed distances, shared by every shader — including the
+// backdrop passes, which have their own push constants and so cannot include
+// common.slangh. Nothing here reads `globals`.
+
+struct Bounds {
+    float2 origin;
+    float2 size;
+};
+
+float pick_radius(float2 center_to_point, float4 radii) {
+    if (center_to_point.x < 0.0) {
+        return center_to_point.y < 0.0 ? radii.x : radii.w;
+    }
+    return center_to_point.y < 0.0 ? radii.y : radii.z;
+}
+
+// Signed distance from a point to a rounded rectangle whose corners are
+// superellipses: |u/r|^n + |v/r|^n = 1 about each corner's centre. Negative
+// inside. With n == 2 this is gpui's `quad_sdf_impl` exactly.
+//
+// For n != 2 there is no closed-form distance, so the implicit function is
+// divided by its gradient's length — a first-order distance that is exact on
+// the boundary and good to well under a pixel within the antialiasing band,
+// which is the only place it is read.
+float corner_sdf(float2 corner_center_to_point, float radius, float n) {
+    if (radius <= 0.0) {
+        return max(corner_center_to_point.x, corner_center_to_point.y);
+    }
+    float2 q = max(corner_center_to_point, 0.0);
+    float inside = min(0.0, max(corner_center_to_point.x, corner_center_to_point.y));
+    float m = max(q.x, q.y);
+    if (m <= 0.0) {
+        return inside - radius;
+    }
+    if (n == 2.0) {
+        return length(q) + inside - radius;
+    }
+    // Normalised by the larger component so pow() never sees a large base.
+    float2 u = q / m;
+    float s = pow(pow(u.x, n) + pow(u.y, n), 1.0 / n);
+    float norm = m * s;
+    float2 g = pow(u / s, n - 1.0);
+    return (norm - radius) / length(g) + inside;
+}
+
+// `bounds` and `radii` in pixels.
+float rounded_rect_sdf(float2 p, Bounds bounds, float4 radii, float n) {
+    float2 half_size = bounds.size * 0.5;
+    float2 center_to_point = p - (bounds.origin + half_size);
+    float r = min(pick_radius(center_to_point, radii), min(half_size.x, half_size.y));
+    float2 corner_center_to_point = abs(center_to_point) - half_size + r;
+    return corner_sdf(corner_center_to_point, r, n);
+}
+
+// Coverage of a pixel by the shape, from its signed distance in pixels.
+float coverage(float d) {
+    return saturate(0.5 - d);
+}
