@@ -8,6 +8,14 @@
 //! turns them into the control messages to send and the frames and audio to
 //! hand to a decoder.
 //!
+//! # Handshake first
+//!
+//! The core owns the greeting: [`ClientSession::hello`] returns one
+//! [`Hello`](ClientOutput::Hello) the first time it is called and nothing
+//! after, so a retry cannot greet the host twice. The host refuses a
+//! subscription until it has accepted a `Hello`, so a transport calls `hello()`
+//! once and sends the result before the first `select`.
+//!
 //! # Selection and one route table
 //!
 //! The catalog is metadata only: a `WindowOpened` never subscribes by itself.

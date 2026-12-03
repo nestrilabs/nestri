@@ -2,9 +2,9 @@
 //!
 //! Everything that is not media travels here: the handshake's `Hello`, catalog
 //! updates (`WindowOpened`, `WindowChanged`, `WindowClosed`, `PrimaryChanged`),
-//! subscriptions, stream assignments, receiver reports, bitrate requests, clock
-//! probes and typed errors. It is the reliable side of the session; no media
-//! payload belongs in any of it.
+//! subscriptions, stream assignments, receiver reports, bitrate requests,
+//! keyframe requests, clock probes and typed errors. It is the reliable side of
+//! the session; no media payload belongs in any of it.
 //!
 //! # Envelope
 //!

@@ -21,7 +21,7 @@ use nesprotocol::v4::media::{
     decode_media_datagram,
 };
 use nesprotocol::v4::report::{PathKind, ReceiverReport, StreamSample};
-use nesprotocol::v4::wire::{decode_envelope, find_tlv, read_tlvs};
+use nesprotocol::v4::wire::decode_envelope;
 
 use super::catalog::WindowCatalog;
 
@@ -673,22 +673,18 @@ impl ClientSession {
         // the wrong shape around packets that are not all there; drop it
         // instead of allocating a group buffer for it. The check is pure
         // arithmetic on the header and the extension — no group state is
-        // created here.
-        if !datagram.extensions.is_empty() {
-            let Ok(tlvs) = read_tlvs(datagram.extensions) else {
+        // created here. The extension area was already validated as a TLV list
+        // by `decode_media_header`, so this scan only looks for the tag and
+        // collects nothing.
+        if let Some(value) = fec_extension_value(datagram.extensions) {
+            let Ok(fec) = decode_fec_extension(value) else {
                 self.ignored_media_datagrams += 1;
                 return Ok(Vec::new());
             };
-            if let Some(value) = find_tlv(&tlvs, FEC_EXT_TAG) {
-                let Ok(fec) = decode_fec_extension(value) else {
-                    self.ignored_media_datagrams += 1;
-                    return Ok(Vec::new());
-                };
-                let group_packets = u32::from(fec.data_packets) + u32::from(fec.repair_packets);
-                if group_packets > 256 || u32::from(header.packet_count) != group_packets {
-                    self.ignored_media_datagrams += 1;
-                    return Ok(Vec::new());
-                }
+            let group_packets = u32::from(fec.data_packets) + u32::from(fec.repair_packets);
+            if group_packets > 256 || u32::from(header.packet_count) != group_packets {
+                self.ignored_media_datagrams += 1;
+                return Ok(Vec::new());
             }
         }
 
@@ -879,6 +875,30 @@ impl ClientSession {
     pub fn last_status(&self) -> Option<&HostRefusal> {
         self.feedback.last_status.as_ref()
     }
+}
+
+/// The value of the first [`FEC_EXT_TAG`] in a validated extension area.
+///
+/// `decode_media_header` has already refused an area that is not a TLV list, so
+/// this walks the framing without collecting entries: protected datagrams are
+/// the hot path, and one tag lookup does not need a `Vec<Tlv>`. A length that
+/// would run past the area cannot reach here; the guard returns `None` rather
+/// than slicing out of bounds.
+fn fec_extension_value(area: &[u8]) -> Option<&[u8]> {
+    let mut rest = area;
+    while rest.len() >= 4 {
+        let tag = u16::from_le_bytes([rest[0], rest[1]]);
+        let len = u16::from_le_bytes([rest[2], rest[3]]) as usize;
+        let value = &rest[4..];
+        if value.len() < len {
+            return None;
+        }
+        if tag == FEC_EXT_TAG {
+            return Some(&value[..len]);
+        }
+        rest = &value[len..];
+    }
+    None
 }
 
 #[cfg(test)]

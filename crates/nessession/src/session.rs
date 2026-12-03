@@ -30,8 +30,8 @@ pub enum HostError {
     /// The request would change a profile that was already negotiated.
     #[error("the encode profile was already negotiated and cannot change")]
     ProfileLocked,
-    /// The profile describes no picture.
-    #[error("the encode profile has no width, height or frame rate")]
+    /// The profile describes no picture or no picture budget.
+    #[error("the encode profile has no codec, bit depth, picture size, frame rate or bitrate")]
     InvalidProfile,
     /// The client speaks a wire version this host does not.
     #[error("the client speaks wire version {version}, this host speaks {expected}")]
@@ -678,8 +678,13 @@ impl HostSession {
             .encoder
             .request_keyframe();
         if requested.is_err() {
+            // A session that could not be told to key is a refused encoder, not
+            // a failed one: the client retires a subscription on ENCODER_REFUSED
+            // but deliberately keeps it on ENCODE_FAILED (which means a live
+            // session failed). Retiring here and answering ENCODE_FAILED would
+            // leave the subscription waiting for an assignment forever.
             self.remove_session(id);
-            return vec![Self::error_output(client, HostError::EncodeFailed)];
+            return vec![Self::error_output(client, HostError::EncoderRefused)];
         }
 
         let state = self
@@ -904,7 +909,15 @@ impl HostSession {
         } = old;
         drop(encoder);
         match self.factory.create(&profile, window) {
-            Ok(encoder) => {
+            Ok(mut encoder) => {
+                // The replacement resumes a live session, so its first frame
+                // must be independently decodable too. A keyframe refusal makes
+                // it as unusable as a factory refusal.
+                if encoder.request_keyframe().is_err() {
+                    drop(encoder);
+                    self.forget_session(client, window, &profile);
+                    return false;
+                }
                 self.sessions.insert(
                     id,
                     ClientSession {
@@ -1026,9 +1039,19 @@ impl HostSession {
     }
 }
 
-/// A profile with no dimensions or frame rate describes no picture.
+/// A profile must name a codec, a bit depth and a picture budget.
+///
+/// This mirrors the wire's `check_profile`: the host must refuse on its own
+/// even when the same struct arrives from an in-process caller rather than
+/// through the control encoder.
 fn validate_profile(profile: &ClientProfile) -> Result<(), HostError> {
-    if profile.width == 0 || profile.height == 0 || profile.fps == 0 {
+    if profile.codec_id == 0
+        || profile.bit_depth == 0
+        || profile.width == 0
+        || profile.height == 0
+        || profile.fps == 0
+        || profile.initial_bitrate_kbps == 0
+    {
         return Err(HostError::InvalidProfile);
     }
     Ok(())
@@ -1786,11 +1809,22 @@ mod tests {
         host.handle(control(1, hello(&shared)));
         host.handle(control(1, subscribe(7, &shared)));
         let before = host.session(1, 7).expect("a session");
+        assert_eq!(
+            log.borrow().keyframe_requests,
+            vec![1],
+            "the initial session asked for a keyframe"
+        );
+        log.borrow_mut().keyframe_requests.clear();
 
         let outputs = host.handle(HostInput::Frame(frame(7, 1)));
         assert!(
             error_codes(&outputs, 1).is_empty(),
             "the replacement recovered the frame"
+        );
+        assert_eq!(
+            log.borrow().keyframe_requests,
+            vec![1],
+            "the recovered encoder was asked for a keyframe too"
         );
         assert_eq!(
             outputs
@@ -1959,6 +1993,41 @@ mod tests {
     }
 
     #[test]
+    fn a_keyframe_refusal_at_creation_refuses_the_subscription() {
+        let log = Rc::new(RefCell::new(FactoryLog::default()));
+        let active = Rc::new(Cell::new(0));
+        let factory = MockFactory {
+            budget: 4,
+            active: active.clone(),
+            log: log.clone(),
+            frames_per_encode: 1,
+            encode_failures: Rc::new(Cell::new(0)),
+            bitrate_failures: Rc::new(Cell::new(0)),
+            keyframe_failures: Rc::new(Cell::new(1)),
+            create_failures: Rc::new(Cell::new(0)),
+        };
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
+
+        let outputs = host.handle(control(1, subscribe(7, &shared)));
+        assert_eq!(
+            error_codes(&outputs, 1),
+            vec![errors::ENCODER_REFUSED],
+            "a creation-time keyframe refusal is a refused encoder, which the client retires on"
+        );
+        assert_eq!(host.session_count(), 0);
+        assert!(host.session(1, 7).is_none());
+        assert!(
+            host.subscribed_windows(1).is_empty(),
+            "the refused subscription holds no window"
+        );
+        assert_eq!(active.get(), 0, "the refused encoder was released");
+        assert!(log.borrow().keyframe_requests.is_empty());
+    }
+
+    #[test]
     fn a_zero_bitrate_target_is_refused_and_leaves_the_target() {
         let (factory, log, _active) = mock(4);
         let mut host = HostSession::new(factory);
@@ -1976,6 +2045,37 @@ mod tests {
         );
         assert!(log.borrow().bitrates.is_empty());
         assert_eq!(log.borrow().create_codecs, vec![1]);
+    }
+
+    #[test]
+    fn a_profile_with_no_codec_depth_size_fps_or_bitrate_is_refused_by_the_host() {
+        let cases: [fn(&mut ClientProfile); 6] = [
+            |profile| profile.codec_id = 0,
+            |profile| profile.bit_depth = 0,
+            |profile| profile.width = 0,
+            |profile| profile.height = 0,
+            |profile| profile.fps = 0,
+            |profile| profile.initial_bitrate_kbps = 0,
+        ];
+
+        for change in cases {
+            let (factory, log, _active) = mock(4);
+            let mut host = HostSession::new(factory);
+            host.window_opened(window(7));
+            let valid = profile(1, 4_000);
+            host.handle(control(1, hello(&valid)));
+
+            let mut broken = valid;
+            change(&mut broken);
+            let outputs = host.handle(control(1, subscribe(7, &broken)));
+            assert_eq!(
+                error_codes(&outputs, 1),
+                vec![errors::INVALID_PROFILE],
+                "the host mirrors every wire profile check"
+            );
+            assert_eq!(host.session_count(), 0);
+            assert!(log.borrow().create_codecs.is_empty());
+        }
     }
 
     #[test]
