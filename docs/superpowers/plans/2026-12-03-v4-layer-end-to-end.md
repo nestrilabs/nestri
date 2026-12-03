@@ -164,7 +164,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-`EncodedSlotEncoder::encode` clones the slot's `EncodedFrame` and returns it; if empty, return `EncodeError::Failed`. `set_bitrate_kbps` calls the sink and does not mutate the frame. `request_keyframe` calls the sink. Do not block the host loop on the command socket; the sink is a `std::sync::mpsc::Sender` or a non-blocking Unix datagram sender.
+`EncodedSlotEncoder::encode` clones the slot's `EncodedFrame` and returns it; if empty, return `EncodeError::Failed`. `set_bitrate_kbps` calls the sink and does not mutate the frame. `request_keyframe` calls the sink. Do not block the host loop on the command socket; the sink is a `std::sync::mpsc::Sender` or a non-blocking Unix datagram sender. Before this adapter consumes `parse_capture`, tighten the parser: require `datagram.len() == IPC_HEADER_LEN + payload_len`, reject an empty payload and zero width/height, and add tests for a trailing byte and a header-only frame.
 
 - [ ] **Step 4: Run the tests**
 
