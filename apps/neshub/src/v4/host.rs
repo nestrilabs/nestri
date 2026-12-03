@@ -36,7 +36,7 @@ use nesprotocol::v4::wire::{
     CONTROL_FRAME_PREFIX_LEN, FLAG_REQUEST, control_frame_len, decode_envelope,
     encode_control_frame, encode_envelope,
 };
-use nessession::{CapturedFrame, EncodedFrame, HostInput, HostOutput, HostSession};
+use nessession::{CapturedFrame, EncodedFrame, HostError, HostInput, HostOutput, HostSession};
 use tokio::sync::mpsc;
 
 use super::encoded::{EncodedSlot, PreEncodedFactory};
@@ -381,6 +381,20 @@ impl V4Host {
         self.requested.iter().copied().collect()
     }
 
+    /// How many encode sessions exist.
+    #[allow(dead_code)]
+    pub fn session_count(&self) -> usize {
+        self.host.session_count()
+    }
+
+    /// Whether `window` is the 2A layer's own window.
+    ///
+    /// True only while the host has a layer slot: a catalog host has no layer
+    /// window and no id is guarded.
+    fn is_layer_window(&self, window: WindowId) -> bool {
+        self.slot.is_some() && window == self.config.window
+    }
+
     /// Apply one event and return the bytes it produced.
     pub fn handle(&mut self, event: V4Event) -> Vec<V4Output> {
         match event {
@@ -434,13 +448,41 @@ impl V4Host {
     /// message is not a host decision — the compositor only answers requests
     /// this host made — so it is named and dropped rather than changing state.
     fn on_window(&mut self, message: WindowIpc) -> Vec<V4Output> {
+        // Plan 2A's layer window and nescope's first window are both id 1.
+        // While a layer slot exists, the compositor must not replace, close or
+        // re-point that entry: it is the window the layer encodes, and the
+        // synthetic catalog record is what the 2A client subscribes to.
+        //
+        // `new_with_catalog` has no slot, so this guard disappears there: in a
+        // catalog-only host every id belongs to the compositor.
+        let named = match &message {
+            WindowIpc::Opened(info) | WindowIpc::Changed(info) => Some(info.id),
+            WindowIpc::Closed(window) => Some(*window),
+            WindowIpc::Primary(Some(window)) => Some(*window),
+            _ => None,
+        };
+        if let Some(window) = named
+            && self.is_layer_window(window)
+        {
+            tracing::warn!(
+                kind = message.kind(),
+                window,
+                "ignoring a compositor catalog message for the 2A layer window"
+            );
+            return Vec::new();
+        }
+
         let outputs: Vec<HostOutput> = match message {
             WindowIpc::Opened(info) => {
-                // A fresh entry is a fresh request opportunity. The compositor
-                // may have just reconnected, in which case a subscription that
-                // predates it must ask again; an entry with no session is not
-                // requested by `reconcile_requests`.
-                self.requested.remove(&info.id);
+                // A fresh entry is a fresh request opportunity: the compositor
+                // may have just reconnected and a subscription that predates it
+                // must ask again. A repeated `Opened` for an entry already in
+                // the catalog is not new, and re-requesting it would duplicate
+                // the request the first open produced.
+                let is_new = self.host.window(info.id).is_none();
+                if is_new {
+                    self.requested.remove(&info.id);
+                }
                 self.compositor_windows.insert(info.id);
                 self.host.window_opened(info)
             }
@@ -544,6 +586,25 @@ impl V4Host {
         outputs
     }
 
+    /// Record that one window IPC message did not reach the compositor.
+    ///
+    /// The request set is the host's statement about what the compositor has
+    /// been asked for, so a request that never left must not stay in it: the
+    /// next reconcile, on the next host event, asks again. A cancel that did
+    /// not leave stays in the set for the same reason, so the next reconcile
+    /// sends it again. Idempotent on both sides, so a duplicate is harmless.
+    fn window_message_undelivered(&mut self, message: &WindowIpc) {
+        match message {
+            WindowIpc::BufferRequest(window) => {
+                self.requested.remove(window);
+            }
+            WindowIpc::BufferCancel(window) => {
+                self.requested.insert(*window);
+            }
+            _ => {}
+        }
+    }
+
     /// One client's control envelope.
     ///
     /// A kind this build does not define is ignored, as the wire requires: it
@@ -615,6 +676,24 @@ impl V4Host {
             );
             return Vec::new();
         };
+        // A subscription to a window no source can supply is refused here,
+        // before `HostSession` creates a session: a session with no producer
+        // would be assigned a stream and then never carry a frame.
+        if let ControlMessage::Subscribe { window, .. } = &message
+            && let Some(refusal) = self.subscribe_refusal(client, *window)
+        {
+            tracing::warn!(
+                %client,
+                window,
+                "refusing a subscription no capture source can serve"
+            );
+            return encode_output(HostOutput::Control {
+                client,
+                message: refusal.into_message(),
+            })
+            .into_iter()
+            .collect();
+        }
         let mut outputs: Vec<V4Output> = self
             .host
             .handle(HostInput::Control { client, message })
@@ -626,6 +705,28 @@ impl V4Host {
         // told once, after the session set has changed.
         outputs.extend(self.reconcile_requests());
         outputs
+    }
+
+    /// Why this host must refuse a subscription before a session is created.
+    ///
+    /// `None` means the target is a source this host can encode, and the
+    /// decision belongs to [`HostSession`] (unknown window, profile, budget).
+    /// A client that has not completed its handshake is left to the session
+    /// layer as well, so `HANDSHAKE_REQUIRED` keeps its precedence.
+    fn subscribe_refusal(&self, client: ClientId, window: WindowId) -> Option<HostError> {
+        if !self.host.handshake_accepted(client) {
+            return None;
+        }
+        match &self.slot {
+            // A 2A host has exactly one source: the layer slot's window.
+            Some(_) => (window != self.config.window).then_some(HostError::CaptureUnavailable),
+            // A catalog host encodes only a window the compositor can supply.
+            None => {
+                let info = self.host.window(window)?;
+                (!info.sources.contains(CaptureSources::COMPOSITOR))
+                    .then_some(HostError::CaptureUnavailable)
+            }
+        }
     }
 
     /// One capture event and the bytes it was encoded into.
@@ -757,32 +858,34 @@ enum SessionEnd {
         /// Why, for the peer's log.
         reason: &'static str,
     },
-    /// The capture side is gone; no later session can be served.
-    CaptureGone,
     /// The endpoint closed while this session was active.
     EndpointClosed,
 }
 
 /// Write one message to the compositor, bounded and non-fatal.
 ///
-/// A missing socket or a peer that stopped reading drops this one message and
-/// logs it: the request is a control-plane hint, not client media, and the
-/// client session must not stall behind a wedged compositor.
-async fn send_to_compositor(window: Option<&WindowIpcServer>, message: &WindowIpc) {
+/// Returns whether it was delivered. A missing socket, an error or a peer that
+/// stopped reading reports `false`; the caller then leaves the window out of
+/// the requested set so the next reconcile tries again. There is no ack for a
+/// request on this wire, so a request that was queued to a peer that died
+/// without reading it is indistinguishable from one that arrived; this only
+/// recovers the send failures the kernel reports.
+async fn send_to_compositor(window: Option<&WindowIpcServer>, message: &WindowIpc) -> bool {
     let Some(window) = window else {
         tracing::warn!(
             kind = message.kind(),
             "dropping a window IPC message: no compositor socket is bound"
         );
-        return;
+        return false;
     };
     match tokio::time::timeout(WINDOW_IPC_SEND_TIMEOUT, window.send(message)).await {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => true,
         Ok(Err(error)) => {
             tracing::warn!(
                 kind = message.kind(),
                 "dropping a window IPC message: {error}"
             );
+            false
         }
         Err(_) => {
             tracing::warn!(
@@ -790,6 +893,7 @@ async fn send_to_compositor(window: Option<&WindowIpcServer>, message: &WindowIp
                 timeout_ms = WINDOW_IPC_SEND_TIMEOUT.as_millis(),
                 "dropping a window IPC message: the compositor did not read it"
             );
+            false
         }
     }
 }
@@ -804,6 +908,7 @@ async fn write_outputs(
     connection: &Connection,
     send: &mut SendStream,
     window: Option<&WindowIpcServer>,
+    host: &mut V4Host,
     outputs: Vec<V4Output>,
 ) -> Option<SessionEnd> {
     for output in outputs {
@@ -853,7 +958,11 @@ async fn write_outputs(
             // A request or cancel for the compositor. It is not client traffic
             // and does not affect this connection: a compositor that is gone
             // drops the message, and the catalog-clearing path has already run.
-            V4Output::Window(message) => send_to_compositor(window, &message).await,
+            V4Output::Window(message) => {
+                if !send_to_compositor(window, &message).await {
+                    host.window_message_undelivered(&message);
+                }
+            }
         }
     }
     None
@@ -958,12 +1067,15 @@ async fn serve(
         tokio::select! {
             event = events.recv() => {
                 let Some(event) = event else {
-                    // The capture side is gone; no new media can arrive, and
-                    // nothing this session does can change that.
-                    break SessionEnd::CaptureGone;
+                    // Unreachable in practice: the window IPC reader holds a
+                    // sender for the life of the process, so the channel only
+                    // closes if that reader is gone. Ending this client session
+                    // (rather than the host) is the safe reading of a vanished
+                    // event source.
+                    break SessionEnd::Normal;
                 };
-                if let Some(end) =
-                    write_outputs(connection, &mut send, window, host.handle(event)).await
+                let outputs = host.handle(event);
+                if let Some(end) = write_outputs(connection, &mut send, window, host, outputs).await
                 {
                     break end;
                 }
@@ -978,11 +1090,13 @@ async fn serve(
                     tracing::warn!("v4 control stream ended; ending the session");
                     break SessionEnd::Normal;
                 };
+                let outputs = host.handle(V4Event::Control { client, bytes });
                 if let Some(end) = write_outputs(
                     connection,
                     &mut send,
                     window,
-                    host.handle(V4Event::Control { client, bytes }),
+                    host,
+                    outputs,
                 )
                 .await
                 {
@@ -1011,13 +1125,8 @@ async fn serve(
     // The client leaving ends its subscriptions, so the compositor is told to
     // cancel each window that no longer has one. This is the last chance: the
     // connection is closed immediately below.
-    let _ = write_outputs(
-        connection,
-        &mut send,
-        window,
-        host.handle(V4Event::ClientGone(client)),
-    )
-    .await;
+    let outputs = host.handle(V4Event::ClientGone(client));
+    let _ = write_outputs(connection, &mut send, window, host, outputs).await;
     let _ = send.finish();
     match end {
         SessionEnd::Unreadable { code, reason } => {
@@ -1091,9 +1200,12 @@ impl V4Server {
                 },
                 event = events.recv() => match event {
                     Some(event) => {
-                        for output in host.handle(event) {
-                            if let V4Output::Window(message) = output {
-                                send_to_compositor(window.as_deref(), &message).await;
+                        let outputs = host.handle(event);
+                        for output in outputs {
+                            if let V4Output::Window(message) = output
+                                && !send_to_compositor(window.as_deref(), &message).await
+                            {
+                                host.window_message_undelivered(&message);
                             }
                             // With no client connected, control and media
                             // outputs have nobody to reach. Catalog state has
@@ -1101,7 +1213,9 @@ impl V4Server {
                         }
                         continue;
                     }
-                    // The capture side is gone; there is no media to serve.
+                    // The window IPC reader holds a sender for the life of the
+                    // process; a closed channel means the host has no event
+                    // source left, so there is nothing to serve.
                     None => break,
                 },
             };
@@ -1120,9 +1234,11 @@ impl V4Server {
                 ?end,
                 "v4 client gone; accepting the next connection"
             );
-            if matches!(end, SessionEnd::CaptureGone | SessionEnd::EndpointClosed) {
-                // Either there is no capture to serve or no endpoint to accept
-                // on; both are the end of the host, not of one session.
+            if matches!(end, SessionEnd::EndpointClosed) {
+                // No endpoint to accept on: the end of the host, not of one
+                // session. A capture task that ends is observed by `run_v4`'s
+                // own select; the event channel itself cannot close while the
+                // window IPC reader holds a sender.
                 break;
             }
         }

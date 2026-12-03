@@ -60,6 +60,14 @@ pub struct WindowIpcServer {
     /// owning it. A `std::sync::Mutex` is enough because no lock is held across
     /// an await: the guard is dropped after cloning the `Arc`.
     peer: Mutex<Option<Arc<AsyncFd<UnixDatagram>>>>,
+    /// Which peer uids this server serves.
+    ///
+    /// Production binds `peer_is_trusted(uid, geteuid())`. The indirection is
+    /// the seam a unit test uses to refuse one connection and accept the next
+    /// without a second user account: the refusal-and-continue loop is the
+    /// property that needs proving, and `uid == euid` alone cannot exercise it
+    /// in a single-uid test process.
+    trust: Box<dyn Fn(u32) -> bool + Send + Sync>,
 }
 
 impl WindowIpcServer {
@@ -70,6 +78,14 @@ impl WindowIpcServer {
     /// on. Must be called from a tokio runtime, because the listener is
     /// registered with the reactor here.
     pub fn bind(path: &Path) -> io::Result<Self> {
+        // SAFETY: `geteuid` has no preconditions. Read once: the uid of a
+        // process does not change while it runs.
+        let euid = unsafe { libc::geteuid() };
+        Self::bind_with(path, Box::new(move |uid| peer_is_trusted(uid, euid)))
+    }
+
+    /// Bind with an explicit trust rule, for the refusal-and-continue test.
+    fn bind_with(path: &Path, trust: Box<dyn Fn(u32) -> bool + Send + Sync>) -> io::Result<Self> {
         let _ = std::fs::remove_file(path);
         // `SOCK_SEQPACKET` for message boundaries and `SCM_RIGHTS` delivered
         // with the message; non-blocking so the reactor owns the wait and a
@@ -115,6 +131,7 @@ impl WindowIpcServer {
             path: path.to_owned(),
             listener,
             peer: Mutex::new(None),
+            trust,
         })
     }
 
@@ -122,21 +139,42 @@ impl WindowIpcServer {
     ///
     /// Accepts a compositor if none is connected. A datagram longer than `buf`
     /// is refused, not truncated; a descriptor count that disagrees with the
-    /// message is refused and the descriptors are closed.
+    /// message is refused and the descriptors are closed. A zero-length
+    /// datagram from a live peer is refused without dropping the peer; the same
+    /// zero-length read with the socket read-closed is a disconnect and is
+    /// reported as `UnexpectedEof` after forgetting the peer.
     pub async fn recv(&self, buf: &mut [u8]) -> io::Result<(WindowIpc, Vec<OwnedFd>)> {
         loop {
             let peer = self.connected_peer().await?;
             let mut ready = peer.readable().await?;
             match recv_window_ipc(peer.get_ref(), buf) {
                 Ok(message) => {
-                    // Force the next call to ask the reactor again; a level
-                    // trigger would otherwise stay readable for a message this
-                    // call already consumed.
-                    ready.clear_ready();
+                    // Do not clear readiness: a successful read does not mean
+                    // the socket is empty, and the reactor is edge-triggered.
+                    // Readiness is cleared only when the kernel says there is
+                    // nothing left to read.
                     return Ok(message);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     ready.clear_ready();
+                }
+                Err(error) if is_empty_datagram(&error) && peer_closed(peer.get_ref()) => {
+                    // Zero bytes plus a hung-up socket is EOF. Linux does not
+                    // set `MSG_EOR` for an empty AF_UNIX datagram, so the codec
+                    // alone cannot tell these apart; `poll` can (`POLLHUP`).
+                    // The peer is gone, so the catalog it published is stale
+                    // and the caller is told so.
+                    self.drop_peer(&peer);
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "window IPC peer closed the connection",
+                    ));
+                }
+                Err(error) if is_empty_datagram(&error) => {
+                    // A live peer sent a zero-length message: malformed, not a
+                    // disconnect. Keep the peer and its catalog; the next call
+                    // reads on.
+                    return Err(error);
                 }
                 Err(error) => {
                     if peer_lost(&error) {
@@ -172,7 +210,8 @@ impl WindowIpcServer {
             let mut ready = peer.writable().await?;
             match send_window_ipc(peer.get_ref(), message, &[]) {
                 Ok(()) => {
-                    ready.clear_ready();
+                    // Readiness stays set: the socket may still accept more,
+                    // and only a `WouldBlock` proves it does not.
                     return Ok(());
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -237,11 +276,11 @@ impl WindowIpcServer {
         }
     }
 
-    /// Accept the next compositor whose uid is this process's euid.
+    /// Accept the next compositor whose credentials this server trusts.
     ///
-    /// A peer from another uid is closed without reading a byte from it, and
-    /// its connection never reaches the catalog. Loop rather than return: a
-    /// refused peer must not stop the legitimate compositor behind it.
+    /// A refused peer is closed without reading a byte from it, and its
+    /// connection never reaches the catalog. Loop rather than return: a refused
+    /// peer must not stop the legitimate compositor behind it.
     async fn accept(&self) -> io::Result<Arc<AsyncFd<UnixDatagram>>> {
         loop {
             let mut ready = self.listener.readable().await?;
@@ -263,18 +302,17 @@ impl WindowIpcServer {
                     _ => return Err(error),
                 }
             }
-            ready.clear_ready();
+            // A successful accept leaves readiness alone: more connections may
+            // already be queued, and the reactor is edge-triggered.
             // SAFETY: `fd` was just accepted and nothing else owns it.
             let socket = unsafe { UnixDatagram::from_raw_fd(fd) };
-            // SAFETY: `geteuid` has no preconditions.
-            let euid = unsafe { libc::geteuid() };
             match peer_uid(socket.as_raw_fd()) {
-                Ok(uid) if peer_is_trusted(uid, euid) => {
+                Ok(uid) if (self.trust)(uid) => {
                     tracing::info!(uid, "compositor connected to the window IPC");
                     return AsyncFd::new(socket).map(Arc::new);
                 }
                 Ok(uid) => {
-                    tracing::warn!(uid, euid, "refusing a window IPC peer from another uid");
+                    tracing::warn!(uid, "refusing a window IPC peer this server does not trust");
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -355,33 +393,53 @@ fn socket_address(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t
     Ok((address, length))
 }
 
+/// Whether an error is the codec's refusal of a zero-length datagram.
+///
+/// A closed `SOCK_SEQPACKET` peer produces the same refusal: Linux sets no
+/// `MSG_EOR` for an empty `AF_UNIX` datagram, so zero bytes look identical in
+/// `recvmsg`. [`WindowIpcServer::recv`] resolves the two with [`peer_closed`],
+/// because `poll` does report the hang-up.
+fn is_empty_datagram(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<WindowIpcError>())
+        .is_some_and(|refusal| matches!(refusal, WindowIpcError::TruncatedHeader { got: 0, .. }))
+}
+
+/// Whether the peer at the far end of `socket` has hung up.
+///
+/// `poll` is the only reliable oracle here: `recvmsg` reports a zero-length
+/// datagram and EOF identically (`0` bytes, no `MSG_EOR`), while `poll` sets
+/// `POLLHUP`/`POLLERR` only for the closed case and leaves `POLLIN` alone for a
+/// queued zero-length message. A zero-timeout poll touches nothing.
+fn peer_closed(socket: &UnixDatagram) -> bool {
+    let mut descriptor = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: one `pollfd` is passed for a zero-timeout poll; both the pointer
+    // and the count describe that single live record.
+    let ready = unsafe { libc::poll(&mut descriptor, 1, 0) };
+    ready > 0 && descriptor.revents & (libc::POLLHUP | libc::POLLERR) != 0
+}
+
 /// Whether an error means the connected compositor left, as opposed to one
 /// malformed message from a peer that is still there.
 ///
-/// A `SOCK_SEQPACKET` receive on a closed peer returns zero bytes, which the
-/// codec reports as a truncated header of length zero; that is EOF wearing an
-/// error's clothes and must be treated as a disconnect, not as a message this
-/// build refused to read.
+/// A malformed message (including a live peer's empty datagram) is
+/// `InvalidData`, and the server's EOF path synthesizes `UnexpectedEof` once
+/// readiness says the peer closed. An empty datagram therefore keeps the peer
+/// and its catalog in place; only a real disconnect is in this list.
 pub(crate) fn peer_lost(error: &io::Error) -> bool {
     use io::ErrorKind::{
         BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, UnexpectedEof,
     };
 
-    if matches!(
+    matches!(
         error.kind(),
         ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected | UnexpectedEof
-    ) {
-        return true;
-    }
-    error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<nesprotocol::v4::window_ipc::WindowIpcError>())
-        .is_some_and(|refusal| {
-            matches!(
-                refusal,
-                nesprotocol::v4::window_ipc::WindowIpcError::TruncatedHeader { got: 0, .. }
-            )
-        })
+    )
 }
 
 #[cfg(test)]
@@ -397,11 +455,13 @@ mod tests {
         AUDIO_LAYOUT_STEREO, CaptureSources, ClientProfile, ControlMessage, DecodedControl,
         WindowInfo, WindowRole, decode_control_message, encode_control_message,
     };
+    use nesprotocol::v4::errors;
     use nesprotocol::v4::ids::{ClientId, WIRE_VERSION, WindowId};
     use nesprotocol::v4::window_ipc::{MAX_WINDOW_IPC, send_window_ipc};
     use nesprotocol::v4::wire::{decode_envelope, encode_envelope};
     use nessession::{EncodeError, EncodedFrame, EncoderFactory, FrameEncoder};
 
+    use crate::v4::encoded::{CaptureCommands, CaptureFormat, PreEncodedFactory};
     use crate::v4::host::{V4Event, V4Host, V4HostConfig, V4Output};
 
     const CLIENT: ClientId = 1;
@@ -466,6 +526,36 @@ mod tests {
 
     fn catalog_host() -> V4Host {
         V4Host::new_with_catalog(AnyWindowFactory, config())
+    }
+
+    /// A command sink that pretends the layer is listening.
+    struct NoopCommands;
+
+    impl CaptureCommands for NoopCommands {
+        fn request_keyframe(&self) -> Result<(), EncodeError> {
+            Ok(())
+        }
+
+        fn set_bitrate_kbps(&self, _kbps: u32) -> Result<(), EncodeError> {
+            Ok(())
+        }
+    }
+
+    /// A Plan 2A host: one synthetic layer window, no compositor catalog.
+    fn layer_host() -> V4Host {
+        let factory = PreEncodedFactory::new(
+            1,
+            CODEC_ID_H264,
+            CaptureFormat {
+                width: 1280,
+                height: 720,
+                fps: 60,
+                bit_depth: 8,
+                chroma: 0,
+            },
+            NoopCommands,
+        );
+        V4Host::new(factory, config())
     }
 
     fn profile() -> ClientProfile {
@@ -535,6 +625,29 @@ mod tests {
             .iter()
             .filter_map(|output| match output {
                 V4Output::Window(message) => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The stream one event assigned to `window`, if it assigned one.
+    fn assigned_stream(outputs: &[V4Output], window: WindowId) -> Option<u16> {
+        controls(outputs).iter().find_map(|message| match message {
+            ControlMessage::StreamAssigned {
+                window: assigned,
+                stream,
+                ..
+            } if *assigned == window => Some(*stream),
+            _ => None,
+        })
+    }
+
+    /// Every refusal code one event produced.
+    fn error_codes(outputs: &[V4Output]) -> Vec<u16> {
+        controls(outputs)
+            .iter()
+            .filter_map(|message| match message {
+                ControlMessage::Error { code, .. } => Some(*code),
                 _ => None,
             })
             .collect()
@@ -610,6 +723,65 @@ mod tests {
         );
     }
 
+    /// Plan 2A's layer window and nescope's first window are both id 1. While
+    /// a layer slot exists, no compositor message may replace, re-point or
+    /// close that entry; the 2A session must survive a compositor disconnect.
+    #[test]
+    fn a_compositor_id_one_cannot_touch_the_2a_layer_window() {
+        let mut host = layer_host();
+        assert_eq!(host.window_count(), 1, "the synthetic layer window");
+        host.handle(control(CLIENT, &hello()));
+        let stream = assigned_stream(&host.handle(control(CLIENT, &subscribe(1))), 1)
+            .expect("the 2A layer window is subscribable");
+        assert_eq!(host.session_count(), 1);
+
+        // A compositor that starts at id 1 opens and then changes "its" window.
+        let opened_one = host.handle(V4Event::Window(WindowIpc::Opened(window(1))));
+        assert!(
+            opened_one.is_empty(),
+            "no compositor record for the layer id reaches a client"
+        );
+        let changed_one = host.handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
+            sources: CaptureSources::COMPOSITOR,
+            ..window(1)
+        })));
+        assert!(
+            changed_one.is_empty(),
+            "a Changed for the layer id is ignored, not broadcast"
+        );
+
+        assert_eq!(host.window_count(), 1);
+        assert_eq!(
+            host.window(1).map(|info| info.title.as_str()),
+            Some("Layer capture"),
+            "the catalog record is still the layer's"
+        );
+        assert_eq!(
+            host.window(1).map(|info| info.sources),
+            Some(CaptureSources::LAYER),
+            "the compositor did not re-point the layer window at itself"
+        );
+        assert!(
+            host.requested_windows().is_empty(),
+            "the layer window is never requested from the compositor"
+        );
+
+        // The compositor going away must not close the layer window or retire
+        // its session.
+        let gone = host.handle(V4Event::CompositorGone);
+        assert!(
+            gone.is_empty(),
+            "no WindowClosed for a window it never owned"
+        );
+        assert_eq!(host.window_count(), 1);
+        assert_eq!(host.session_count(), 1, "the 2A session is still alive");
+
+        // And a later 2A subscription is answered by the same session.
+        let again = host.handle(control(CLIENT, &subscribe(1)));
+        assert_eq!(assigned_stream(&again, 1), Some(stream));
+        assert!(host.requested_windows().is_empty());
+    }
+
     #[test]
     fn only_a_subscribed_window_is_requested() {
         let mut host = catalog_host();
@@ -644,25 +816,35 @@ mod tests {
         assert!(window_messages(&outputs).is_empty());
         assert_eq!(host.requested_windows(), vec![7]);
 
+        // A repeated `Opened` is not a new entry: it must not duplicate the
+        // request the first open's subscription produced.
+        let reopened = host.handle(V4Event::Window(WindowIpc::Opened(window(7))));
+        assert!(
+            window_messages(&reopened).is_empty(),
+            "a repeated Opened does not re-request an already-requested window"
+        );
+        assert_eq!(host.requested_windows(), vec![7]);
+
         // A second window is requested when it, and only it, is subscribed.
         let outputs = host.handle(control(CLIENT, &subscribe(8)));
         assert_eq!(window_messages(&outputs), vec![WindowIpc::BufferRequest(8)]);
         assert_eq!(host.requested_windows(), vec![7, 8]);
 
-        // A layer-sourced window is subscribable but is not the compositor's
-        // to export. Requesting it would collide with the compositor's own
-        // window ids; Plan 2A's synthetic window is exactly this case.
+        // A layer-sourced catalog window is not a compositor source: the
+        // subscription is refused with the typed code before a session exists,
+        // and it is never requested from the compositor (whose ids would
+        // otherwise collide with Plan 2A's layer window).
         host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
             sources: CaptureSources::LAYER,
             ..window(9)
         })));
         let outputs = host.handle(control(CLIENT, &subscribe(9)));
-        assert!(
-            controls(&outputs)
-                .iter()
-                .any(|message| matches!(message, ControlMessage::StreamAssigned { window: 9, .. })),
-            "the layer window is served by the layer, not refused"
+        assert_eq!(
+            error_codes(&outputs),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "a layer-sourced window has no compositor capture to offer"
         );
+        assert_eq!(assigned_stream(&outputs, 9), None, "no session was created");
         assert!(
             window_messages(&outputs).is_empty(),
             "a layer-sourced window is never requested from the compositor"
@@ -689,6 +871,44 @@ mod tests {
         })));
         assert_eq!(window_messages(&outputs), vec![WindowIpc::BufferRequest(8)]);
         assert_eq!(host.requested_windows(), vec![7, 8]);
+    }
+
+    #[test]
+    fn a_source_less_subscribe_is_refused_with_capture_unavailable() {
+        let mut host = catalog_host();
+        host.handle(control(CLIENT, &hello()));
+        host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+            sources: CaptureSources::NONE,
+            ..window(9)
+        })));
+
+        let outputs = host.handle(control(CLIENT, &subscribe(9)));
+        assert_eq!(
+            error_codes(&outputs),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "the client is told why nothing will be encoded"
+        );
+        assert_eq!(assigned_stream(&outputs, 9), None, "no stream was assigned");
+        assert_eq!(
+            host.session_count(),
+            0,
+            "the refusal happens before a session is created"
+        );
+        assert!(
+            host.requested_windows().is_empty(),
+            "a window with no source is not requested"
+        );
+
+        // The refusal is a property of the source, not of the id: once the
+        // compositor can supply it, the same request is accepted.
+        host.handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
+            sources: CaptureSources::COMPOSITOR,
+            ..window(9)
+        })));
+        let outputs = host.handle(control(CLIENT, &subscribe(9)));
+        assert!(assigned_stream(&outputs, 9).is_some());
+        assert_eq!(host.session_count(), 1);
+        assert_eq!(host.requested_windows(), vec![9]);
     }
 
     #[test]
@@ -886,6 +1106,41 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// An empty datagram is a malformed message, not the end of the
+    /// connection: the peer and the catalog it published must survive it.
+    #[tokio::test]
+    async fn an_empty_datagram_keeps_the_peer_and_its_catalog() {
+        let path = scratch_path();
+        let server = WindowIpcServer::bind(&path).expect("the hub binds its window IPC");
+        let client = connect(&path).expect("the compositor dials");
+        let mut buf = vec![0u8; MAX_WINDOW_IPC];
+
+        client.send(&[]).expect("a zero-length datagram");
+        let error = tokio::time::timeout(Duration::from_secs(5), server.recv(&mut buf))
+            .await
+            .expect("the empty datagram is read")
+            .expect_err("an empty message has no header");
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::InvalidData,
+            "a live peer's empty message is malformed, not a disconnect"
+        );
+        assert!(
+            server.is_connected(),
+            "the peer that sent it is still connected"
+        );
+
+        // The connection and its catalog are still usable.
+        send_window_ipc(&client, &WindowIpc::Closed(7), &[]).expect("one message");
+        let (message, _) = tokio::time::timeout(Duration::from_secs(5), server.recv(&mut buf))
+            .await
+            .expect("the next message arrives")
+            .expect("one message");
+        assert_eq!(message, WindowIpc::Closed(7));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[tokio::test]
     async fn a_disconnected_compositor_is_replaced_by_the_next_one() {
         let path = scratch_path();
@@ -923,6 +1178,53 @@ mod tests {
             .expect("the reconnect's message arrives")
             .expect("one message");
         assert_eq!(message, WindowIpc::Opened(window(11)));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A peer the server refuses is closed and never enters the catalog; the
+    /// accept loop must keep going so the next peer is served. A real second
+    /// uid would need an account this test cannot create portably, so the trust
+    /// rule is injected: the first accept is refused, every later one is not.
+    #[tokio::test]
+    async fn a_refused_peer_is_closed_and_the_next_one_is_accepted() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let path = scratch_path();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepts);
+        let server = WindowIpcServer::bind_with(
+            &path,
+            Box::new(move |_uid| counter.fetch_add(1, Ordering::SeqCst) > 0),
+        )
+        .expect("the hub binds its window IPC");
+        let mut buf = vec![0u8; MAX_WINDOW_IPC];
+
+        let refused = connect(&path).expect("the refused peer dials");
+        let accepted = connect(&path).expect("the accepted peer dials");
+        send_window_ipc(&accepted, &WindowIpc::Closed(7), &[]).expect("one message");
+
+        let (message, _) = tokio::time::timeout(Duration::from_secs(5), server.recv(&mut buf))
+            .await
+            .expect("a message arrives")
+            .expect("the trusted peer is served");
+        assert_eq!(
+            message,
+            WindowIpc::Closed(7),
+            "the refused connection did not consume the next peer's turn"
+        );
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+        // The refused connection was closed without reading from it. Its own
+        // end sees the zero-byte read that a closed seqpacket peer produces.
+        let mut small = [0u8; 32];
+        let error = recv_window_ipc(&refused, &mut small)
+            .expect_err("the refused connection was closed by the server");
+        assert!(
+            is_empty_datagram(&error),
+            "the refused peer observes a closed connection: {error}"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

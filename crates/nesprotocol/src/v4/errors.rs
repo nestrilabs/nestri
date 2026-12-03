@@ -46,6 +46,14 @@ pub const INVALID_BITRATE: u16 = 0x0309;
 /// `StreamAssigned` that will never come would hang instead of retrying.
 pub const MALFORMED_MESSAGE: u16 = 0x030A;
 
+/// A subscription named a window no capture source can supply.
+///
+/// The window may still be catalogued: a compositor-only build lists every
+/// window it knows, but only one with a complete, fenced compositor buffer can
+/// be encoded. Refusing at subscribe time, before a session exists, keeps the
+/// client from holding a stream that will never start.
+pub const CAPTURE_UNAVAILABLE: u16 = 0x030B;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,6 +74,7 @@ mod tests {
             HANDSHAKE_REQUIRED,
             INVALID_BITRATE,
             MALFORMED_MESSAGE,
+            CAPTURE_UNAVAILABLE,
         ];
         for (index, code) in codes.iter().enumerate() {
             assert!(

@@ -814,6 +814,12 @@ pub fn send_window_ipc(
 /// or ancillary buffer, an undefined control message, and a descriptor count
 /// that is not the message's `fd_count`, and whatever the socket reports.
 ///
+/// A zero-length datagram and a closed peer both arrive as zero bytes and are
+/// both `InvalidData` here: Linux sets no `MSG_EOR` for an empty `AF_UNIX`
+/// datagram, so this codec cannot tell them apart. A caller that needs the
+/// difference (a server deciding whether to keep the peer's catalog) inspects
+/// its own socket readiness: `POLLHUP`/read-closed distinguishes EOF.
+///
 /// Every descriptor the kernel installed is owned by this function before any
 /// flag or field is examined, so a refusal closes them instead of leaking them.
 pub fn recv_window_ipc(

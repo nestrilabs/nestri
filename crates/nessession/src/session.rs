@@ -63,6 +63,14 @@ pub enum HostError {
     /// A session's encoder failed and no replacement could be made.
     #[error("the encode session failed")]
     EncodeFailed,
+    /// The window is catalogued, but no capture source can supply its pixels.
+    ///
+    /// A compositor-only window without a complete, fenced buffer and a 2A
+    /// layer host asked for a window that is not its layer surface share this
+    /// refusal, because the client's remedy is the same: nothing will ever be
+    /// encoded for this window as it stands.
+    #[error("the window has no capture source available")]
+    CaptureUnavailable,
 }
 
 impl HostError {
@@ -78,6 +86,7 @@ impl HostError {
             Self::EncoderBudgetExhausted { .. } => errors::ENCODER_BUDGET_EXHAUSTED,
             Self::EncoderRefused => errors::ENCODER_REFUSED,
             Self::EncodeFailed => errors::ENCODE_FAILED,
+            Self::CaptureUnavailable => errors::CAPTURE_UNAVAILABLE,
         }
     }
 
@@ -530,6 +539,16 @@ impl HostSession {
     /// How many clients the host has seen.
     pub fn client_count(&self) -> usize {
         self.clients.len()
+    }
+
+    /// Whether a `Hello` has been accepted for this client.
+    ///
+    /// A caller that refuses a request itself, before handing it to
+    /// [`Self::handle`], uses this to keep the handshake's precedence: an
+    /// unhandshaken client must be told `HANDSHAKE_REQUIRED`, not whatever the
+    /// caller's own check would say about the request's target.
+    pub fn handshake_accepted(&self, client: ClientId) -> bool {
+        self.clients.get(&client).is_some_and(|state| state.hello)
     }
 
     /// The windows one client currently holds a session for.
