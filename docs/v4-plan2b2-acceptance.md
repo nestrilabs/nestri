@@ -6,9 +6,11 @@ buffer, neshub selects one producer per window, and a change of producer under
 a live session is a `WindowChanged` → one re-subscribe → one keyframe → frames
 from the new source.
 
-- nescope / neshub / nescapture commit: `e914b1f` (the only uncommitted change
-  at run time was the Task 8 unit test inside `host.rs`'s `#[cfg(test)]`, which
-  is not in the running binaries; this record is the commit that adds this file)
+- acceptance binaries: `e914b1f` — the nescope / neshub / nescapture build the
+  run exercised; the only uncommitted change at run time was the Task 8 unit
+  test inside `host.rs`'s `#[cfg(test)]`, which is not in those binaries
+- record commit: `186928d` added this file (and that test); `f991973` corrected
+  its wording. Neither commit changes the acceptance binaries.
 - window id / pid / surface key: `4` / `1371489` / X11 `6291456` (`0x600000`)
 - sources before / after switch: `0x03` (`COMPOSITOR|LAYER`) / `0x02` (`LAYER`);
   back to `0x03` after the window is mapped again
@@ -22,7 +24,8 @@ from the new source.
   client negotiated H.264, 8-bit 4:2:0, 1920×1080@60, initial 4000 kbps
 - CPU copy: no readback; layer path is encoded by nescapture
 - limitations: one layer surface per process; layer frames shared by sessions
-  on that window
+  on that window; X11 surfaces are matched by XID alone within the same-uid
+  registry trust, so the X11 match is not a cross-pid proof
 
 ## Environment
 

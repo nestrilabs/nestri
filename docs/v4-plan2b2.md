@@ -24,9 +24,14 @@ The acceptance run and its exact numbers are in
 - **nescope** maps `(pid, surface key)` onto the catalogued `WindowId` — by
   `(pid, protocol id)` for Wayland and by X11 window id for X11 — and composes
   each window's `sources` with one rule: the compositor's answer plus `LAYER`
-  when a layer names the window and the window has no overlays. It publishes a
-  `LayerStream` pid binding when the layer bit turns on and re-sends it on a
-  hub re-subscribe, so a lost binding datagram self-heals. An unmapped X11
+  when a layer names the window and the window has no overlays. An X11 surface
+  carries no pid, so an X11 window is matched by its XID alone; that is
+  same-uid trust in the registry socket, not proof that the announcing process
+  is the window's client, and it must not be read as cross-pid attribution. It
+  publishes a `LayerStream` pid binding when the layer bit turns on and
+  re-sends it on a hub re-subscribe, so a lost binding datagram self-heals —
+  including for an unmapped window, where the catalog identity is the only one
+  left. An unmapped X11
   window keeps its catalog entry and its id, loses `COMPOSITOR`, and keeps
   `LAYER` while its swapchain exists.
 - **neshub** reads the layer's already-encoded datagrams from its video socket,
@@ -83,7 +88,8 @@ The switch sequence, in wire order:
 
 The layer registry is `0600` and reads every message with `SO_PASSCRED`; a
 message without `SCM_CREDENTIALS`, or from another uid, is dropped, never
-attributed. The layer's video socket is bound `0600` and read with
+attributed. The layer's video socket is bound `0600` on the pid-attributed path and
+`0666` on the synthetic 2A path, and the attributed path is read with
 `SO_PASSCRED` + `recvmsg`; the pid is taken from the credential record, never
 from the datagram. nescapture refuses a registry socket owned by another uid
 (`SO_PEERCRED` at connect). A missing registry or video socket disables the
