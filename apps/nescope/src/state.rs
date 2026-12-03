@@ -136,6 +136,19 @@ pub struct X11InputConnection {
 // NescopeState — central compositor state
 // ---------------------------------------------------------------------------
 
+/// What one source write produced: the record, and whether the question behind
+/// it could be asked.
+struct SourcesWritten {
+    /// The sources written to the catalog.
+    sources: CaptureSources,
+    /// The readiness probe failed, so nothing about the buffer was learned and
+    /// the compositor component is the one the record already advertised.
+    ///
+    /// A commit must not export on this: the same ioctl fails again and the
+    /// refusal would cancel the hub's request and drop the source.
+    probe_failed: bool,
+}
+
 pub struct NescopeState {
     // ── Wayland server ────────────────────────────────────────────────────
     pub display_handle: DisplayHandle,
@@ -232,6 +245,13 @@ pub struct NescopeState {
     /// is where the ordering is absorbed: the announcement waits here until
     /// `publish_opened` consumes it.
     pub layer_map: LayerMap,
+    /// The windows whose `LayerStream` binding the hub has been told about.
+    ///
+    /// A binding is only sent when the `LAYER` bit turns on, and a window can
+    /// hold a layer surface while an overlay keeps the bit off. A retraction
+    /// must not announce the end of a binding that was never announced, so the
+    /// set records what was actually sent; it is cleared when the window closes.
+    pub layer_binding: HashSet<WindowIdentity>,
     /// The xdg popups a client has created, tracked by Smithay so a mapped one
     /// can be seen as an overlay of its toplevel.
     ///
@@ -371,6 +391,7 @@ impl NescopeState {
             catalog,
             window_export: WindowExportState::new(),
             layer_map: LayerMap::new(),
+            layer_binding: HashSet::new(),
             popups: PopupManager::default(),
         };
 
@@ -592,6 +613,7 @@ impl NescopeState {
         // `Closed` below retires the id, and a message about a window the hub
         // has been told is gone would name an id nothing answers to.
         self.layer_map.forget_window(identity);
+        self.layer_binding.remove(identity);
         self.catalog.close(identity);
     }
 
@@ -671,6 +693,7 @@ impl NescopeState {
         };
         if let Some(pid) = self.layer_map.pid_of(&identity) {
             self.catalog.announce_layer(&identity, pid);
+            self.layer_binding.insert(identity);
         }
     }
 
@@ -701,6 +724,11 @@ impl NescopeState {
     /// the one the record already advertises — but the layer bit is recomposed
     /// regardless, because a retraction must never be skipped by a probe error.
     ///
+    /// The failure is reported to the caller as well as absorbed here. A commit
+    /// that could not ask the question must not then try to *export*: the same
+    /// ioctl fails again, and the export path's refusal drops the hub's request
+    /// and the source, turning a transient `EIO` into a lost session.
+    ///
     /// `LayerStream` is a pid binding, not a source claim: it is sent here
     /// whenever the layer bit turns on (a surface appearing, a popup closing),
     /// so the hub learns whose frames carry the window at the moment the
@@ -709,20 +737,36 @@ impl NescopeState {
         &mut self,
         window: &Window,
         buffer: Option<&smithay::backend::renderer::utils::Buffer>,
-    ) -> Option<CaptureSources> {
+    ) -> Option<SourcesWritten> {
         let identity = identity_of(window)?;
-        let id = self.catalog.window_id(&identity)?;
+        self.write_record(
+            &identity,
+            buffer,
+            window_has_overlays(window),
+            window_has_subsurface_overlays(window),
+        )
+    }
+
+    /// [`Self::write_sources`] with the window's facts already read.
+    ///
+    /// Split out so the commit policy — probe, compose, bind — can be driven
+    /// without a live `Window`; a `Window` only exists once a client has mapped
+    /// something, and the policy is what must not regress.
+    fn write_record(
+        &mut self,
+        identity: &WindowIdentity,
+        buffer: Option<&smithay::backend::renderer::utils::Buffer>,
+        has_overlays: bool,
+        composite_overlays: bool,
+    ) -> Option<SourcesWritten> {
+        let id = self.catalog.window_id(identity)?;
         let current = self
             .catalog
-            .sources(&identity)
+            .sources(identity)
             .unwrap_or(CaptureSources::NONE);
-        let has_layer = self.layer_map.has_layer(&identity);
-        let has_overlays = window_has_overlays(window);
-        // A popup is not painted into the window's buffer, so only a mapped
-        // subsurface makes that buffer incomplete. `has_overlays` (above) also
-        // covers popups, and it is what suppresses `LAYER`.
-        let composite_overlays = window_has_subsurface_overlays(window);
+        let has_layer = self.layer_map.has_layer(identity);
 
+        let mut probe_failed = false;
         let compositor = match self
             .window_export
             .sources_for(id, buffer, composite_overlays)
@@ -734,6 +778,7 @@ impl NescopeState {
                     %error,
                     "readiness probe failed; keeping the compositor source for now"
                 );
+                probe_failed = true;
                 current.without(CaptureSources::LAYER)
             }
             Err(refusal) => {
@@ -751,17 +796,23 @@ impl NescopeState {
         let sources = layer_map::compose_sources(compositor, has_layer, has_overlays);
         let layer_turned_on =
             sources.contains(CaptureSources::LAYER) && !current.contains(CaptureSources::LAYER);
-        self.catalog.set_sources(&identity, sources);
-        if layer_turned_on && let Some(pid) = self.layer_map.pid_of(&identity) {
+        self.catalog.set_sources(identity, sources);
+        if layer_turned_on && let Some(pid) = self.layer_map.pid_of(identity) {
             tracing::debug!(
                 window = id,
                 pid,
                 ?sources,
                 "the layer bit is on; binding the window to the layer's process"
             );
-            self.catalog.announce_layer(&identity, pid);
+            self.catalog.announce_layer(identity, pid);
+            // Remembered so a retraction only sends `LayerGone` to a hub that
+            // was actually told about this window's binding.
+            self.layer_binding.insert(identity.clone());
         }
-        Some(sources)
+        Some(SourcesWritten {
+            sources,
+            probe_failed,
+        })
     }
 
     /// Re-publish a window's metadata and sources without exporting a frame.
@@ -803,18 +854,48 @@ impl NescopeState {
         let Some(identity) = identity_of(window) else {
             return;
         };
-        let Some(id) = self.catalog.window_id(&identity) else {
+        let buffer = window_export::committed_buffer(window);
+        self.publish_commit(
+            &identity,
+            buffer.as_ref(),
+            window_has_overlays(window),
+            window_has_subsurface_overlays(window),
+        );
+    }
+
+    /// The commit path with the window's facts already read.
+    ///
+    /// Split from [`Self::publish_committed_buffer`] so the export policy can be
+    /// driven without a live `Window` — the one thing a test cannot build, and
+    /// the place a transient probe failure must not turn into a lost stream.
+    fn publish_commit(
+        &mut self,
+        identity: &WindowIdentity,
+        buffer: Option<&smithay::backend::renderer::utils::Buffer>,
+        has_overlays: bool,
+        composite_overlays: bool,
+    ) {
+        let Some(id) = self.catalog.window_id(identity) else {
+            return;
+        };
+        let Some(written) = self.write_record(identity, buffer, has_overlays, composite_overlays)
+        else {
             return;
         };
 
-        let buffer = window_export::committed_buffer(window);
-        let Some(sources) = self.write_sources(window, buffer.as_ref()) else {
+        // The readiness question could not be asked, so it must not be answered
+        // by *doing* the export: the same fence ioctl would fail, and the
+        // export path's refusal cancels the hub's request and drops the source
+        // — a transient `EIO` turning into a lost stream, which is the one
+        // thing `ProbeFailed` exists to prevent. The record is written; the
+        // next commit asks again.
+        if written.probe_failed {
             return;
-        };
+        }
 
         // Only a compositor buffer can be exported here. A layer-only window
         // has no frame this path may read; its pixels arrive on the layer IPC.
-        if !sources.contains(CaptureSources::COMPOSITOR) {
+        if !written.sources.contains(CaptureSources::COMPOSITOR) {
             return;
         }
 
@@ -838,7 +919,7 @@ impl NescopeState {
             return;
         };
 
-        match window_export::export_buffer(id, seq, &buffer) {
+        match window_export::export_buffer(id, seq, buffer) {
             Ok((frame, fds)) => {
                 let raw: Vec<std::os::fd::RawFd> = fds.iter().map(|fd| fd.as_raw_fd()).collect();
                 if !self.catalog.send_frame(frame, &raw) {
@@ -858,7 +939,7 @@ impl NescopeState {
                     planes = raw.len() - 1,
                     "exported a window buffer"
                 );
-                self.window_export.hold(id, seq, buffer);
+                self.window_export.hold(id, seq, buffer.clone());
             }
             Err(error) => {
                 // The availability probe passed and the export still failed:
@@ -870,7 +951,7 @@ impl NescopeState {
                     "window buffer export refused — the window is not a compositor source"
                 );
                 self.window_export.cancel(id);
-                self.publish_export_refusal(&identity, window_has_overlays(window));
+                self.publish_export_refusal(identity, has_overlays);
             }
         }
     }
@@ -969,14 +1050,26 @@ impl NescopeState {
     /// Recompute a window's record and retract the binding if the last key went.
     ///
     /// The record is written before `LayerGone` so a hub that acts on the
-    /// message cannot see a catalog that still advertises `LAYER`.
+    /// message cannot see a catalog that still advertises `LAYER`. The binding
+    /// is retracted only if it was announced: a window whose layer surface was
+    /// suppressed by an overlay never produced a `LayerStream`, and a
+    /// `LayerGone` for it would name a binding the hub never had.
     fn publish_layer_retraction(&mut self, identity: &WindowIdentity) {
         self.publish_layer_sources(identity);
-        if !self.layer_map.has_layer(identity) {
+        if !self.layer_map.has_layer(identity) && self.take_layer_binding(identity) {
             // The window stays catalogued; only the layer attribution ends. A
             // close needs no such message — `Closed` already retires the id.
             self.catalog.announce_layer_gone(identity);
         }
+    }
+
+    /// Take the window's announced layer binding, if there is one.
+    ///
+    /// `LayerGone` is only honest for a binding the hub was told about: a
+    /// window whose layer bit an overlay suppressed never had a `LayerStream`
+    /// sent, and retracting it would name a binding that never existed.
+    fn take_layer_binding(&mut self, identity: &WindowIdentity) -> bool {
+        self.layer_binding.remove(identity)
     }
 
     /// Recompute a window's sources after its layer mapping moved.
@@ -995,10 +1088,10 @@ impl NescopeState {
         match self.window_by_identity(identity) {
             Some(window) => {
                 let buffer = window_export::committed_buffer(&window);
-                if let Some(sources) = self.write_sources(&window, buffer.as_ref()) {
+                if let Some(written) = self.write_sources(&window, buffer.as_ref()) {
                     tracing::debug!(
                         ?identity,
-                        ?sources,
+                        sources = ?written.sources,
                         "a window's layer sources were recomputed"
                     );
                 }
@@ -1599,6 +1692,51 @@ mod tests {
     use super::*;
     use crate::catalog::WindowMeta;
     use calloop::EventLoop;
+    use smithay::backend::renderer::utils::Buffer;
+    use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+    use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, Resource};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    /// A dispatch for the client-owned `wl_buffer` a test hands the export path.
+    struct BufferDispatch;
+
+    impl Dispatch<WlBuffer, ()> for BufferDispatch {
+        fn request(
+            _: &mut Self,
+            _: &Client,
+            _: &WlBuffer,
+            _: <WlBuffer as Resource>::Request,
+            _: &(),
+            _: &smithay::reexports::wayland_server::DisplayHandle,
+            _: &mut DataInit<'_, Self>,
+        ) {
+        }
+    }
+
+    #[derive(Debug)]
+    struct BufferClient;
+
+    impl ClientData for BufferClient {}
+
+    /// A real renderer `Buffer`, as `committed_buffer` returns for a client that
+    /// has one.
+    ///
+    /// A `wl_buffer` with no DMA-BUF behind it is exactly what the export path
+    /// refuses, so a commit that reaches the export produces the failure a
+    /// probe error must not reach.
+    fn renderer_buffer() -> (Display<BufferDispatch>, Buffer) {
+        let display = Display::<BufferDispatch>::new().expect("a display");
+        let (client_socket, _peer) = UnixStream::pair().expect("a socketpair");
+        let client = display
+            .handle()
+            .insert_client(client_socket, Arc::new(BufferClient))
+            .expect("a client");
+        let wl_buffer = client
+            .create_resource::<WlBuffer, (), BufferDispatch>(&display.handle(), 1, ())
+            .expect("a server-side wl_buffer");
+        (display, Buffer::with_implicit(wl_buffer))
+    }
 
     /// A headless compositor state with a live `Display` behind it.
     ///
@@ -1709,6 +1847,104 @@ mod tests {
             state.catalog.sources(&identity),
             Some(CaptureSources::NONE),
             "an overlay suppresses the layer even after an export failure"
+        );
+    }
+
+    /// A probe that fails is a question that could not be asked. A commit must
+    /// keep the source and the hub's request, and export nothing: attempting the
+    /// export would fail on the same ioctl and the refusal would cancel the
+    /// request and publish `NONE`, turning a transient error into a lost stream.
+    #[test]
+    fn a_failed_probe_does_not_export_or_drop_the_source() {
+        let (_display, mut state) = headless();
+        // A real buffer, so the export path would run if the guard did not stop
+        // it — and would refuse it.
+        let (_buffer_display, buffer) = renderer_buffer();
+        let identity = WindowIdentity::X11(0x2e);
+
+        let id = state
+            .catalog
+            .open(&identity, WindowMeta::default(), false)
+            .expect("catalogued");
+        state
+            .catalog
+            .set_sources(&identity, CaptureSources::COMPOSITOR);
+        state.record_buffer_request(id);
+
+        state
+            .window_export
+            .fail_probe_once(std::io::ErrorKind::Other);
+        state.publish_commit(&identity, Some(&buffer), false, false);
+
+        assert_eq!(
+            state.catalog.sources(&identity),
+            Some(CaptureSources::COMPOSITOR),
+            "a source the probe could not re-confirm is kept, not retracted"
+        );
+        assert!(
+            state.window_export.is_requested(id),
+            "the hub's request survives a transient probe failure"
+        );
+        assert_eq!(
+            state.window_export.held_seq(id),
+            None,
+            "no frame was exported, so nothing is held"
+        );
+
+        // The next commit asks again and answers for real: the injected
+        // failure is one shot, and the record is unchanged by the retry.
+        state.publish_commit(&identity, Some(&buffer), false, false);
+        assert_eq!(
+            state.catalog.sources(&identity),
+            Some(CaptureSources::NONE),
+            "the same buffer really is not exportable, and the second commit says so"
+        );
+    }
+
+    /// A window whose layer bit was suppressed by an overlay never got a
+    /// `LayerStream`; retracting its surface must not announce the end of a
+    /// binding the hub never had.
+    #[test]
+    fn a_retraction_without_a_binding_sends_no_layer_gone() {
+        let (_display, mut state) = headless();
+        let identity = WindowIdentity::X11(0x2f);
+
+        state.catalog.open(&identity, WindowMeta::default(), false);
+        state.catalog.set_sources(
+            &identity,
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+        );
+        state.layer_map.note(4242, layer_key(0x2f));
+        assert!(
+            state
+                .layer_map
+                .resolve(4242, layer_key(0x2f), &identity)
+                .is_some()
+        );
+
+        // No `LayerStream` was ever sent for this window (an overlay kept the
+        // bit off), so there is no binding to retract.
+        assert!(
+            !state.take_layer_binding(&identity),
+            "a retraction must not announce a binding that was never sent"
+        );
+        state.layer_map.forget(4242, layer_key(0x2f));
+        state.publish_layer_retraction(&identity);
+        assert_eq!(
+            state.catalog.sources(&identity),
+            Some(CaptureSources::NONE),
+            "the record still loses the layer bit"
+        );
+
+        // A binding that was announced is retracted exactly once.
+        state.layer_binding.insert(identity.clone());
+        assert!(
+            state.take_layer_binding(&identity),
+            "an announced binding is what LayerGone retracts"
+        );
+        assert!(
+            !state.take_layer_binding(&identity),
+            "and it is retracted only once"
         );
     }
 

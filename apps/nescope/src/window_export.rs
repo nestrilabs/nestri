@@ -80,6 +80,14 @@ pub struct WindowExportState {
     /// export state: it must be dropped when the window hides or closes, and
     /// when the hub goes away, exactly like a request or a hold.
     probed: HashMap<WindowId, (WlBuffer, CaptureSources)>,
+    /// A probe failure the next [`WindowExportState::sources_for`] reports.
+    ///
+    /// A real `EIO`/`ENOMEM` out of the fence ioctl cannot be produced on
+    /// demand, and the policy that depends on it — keep the source, keep the
+    /// request, export nothing — is worth a test of its own. One shot: the
+    /// answer after the injected failure is the real one.
+    #[cfg(test)]
+    probe_failure: Option<io::ErrorKind>,
 }
 
 /// One window's export bookkeeping.
@@ -117,6 +125,17 @@ impl WindowExportState {
     /// No requests, no holds.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Make the next [`Self::sources_for`] report a transient probe failure.
+    ///
+    /// Test-only: a real `EIO`/`ENOMEM` from the fence ioctl is not something a
+    /// test can arrange, and the commit path's behaviour under one — keep the
+    /// source, keep the request, export nothing — is exactly what must not
+    /// regress.
+    #[cfg(test)]
+    pub fn fail_probe_once(&mut self, kind: io::ErrorKind) {
+        self.probe_failure = Some(kind);
     }
 
     /// Start exporting `window`'s committed buffers.
@@ -711,6 +730,15 @@ impl WindowExportState {
         buffer: Option<&Buffer>,
         has_overlays: bool,
     ) -> Result<CaptureSources, SourceRefusal> {
+        // The next question answers `ProbeFailed`, as a transient kernel error
+        // would. A test-only seam: see the field's comment.
+        #[cfg(test)]
+        if let Some(kind) = self.probe_failure.take() {
+            return Err(SourceRefusal::ProbeFailed(io::Error::new(
+                kind,
+                "injected probe failure",
+            )));
+        }
         // Overlays are not part of the buffer, so they bypass the cache: a
         // subsurface can map or unmap while the same buffer stays attached, and
         // that changes the answer. Checking them costs no ioctl.
