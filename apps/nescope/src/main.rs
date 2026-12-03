@@ -19,6 +19,7 @@
 //!   --frame-callback-hz <N>  wl_surface.frame cadence [default: 1000]
 //!   --hdr            Enable HDR colour management (wp_color_manager_v1)
 //!   --socket <NAME>  Wayland socket name [default: nescope-0]
+//!   --window-ipc <PATH>  Hub window IPC socket [default: /tmp/nestri-window.sock]
 //! ```
 //!
 //! # Environment variables
@@ -30,6 +31,7 @@
 //! | `PROTON_ENABLE_WAYLAND` | Set to `1` always, so Proton renders through Wayland |
 //! | `XCURSOR_THEME`   | XCursor theme name for the software cursor   |
 //! | `XCURSOR_SIZE`    | XCursor size in pixels                       |
+//! | `NESCOPE_WINDOW_IPC` | Window IPC socket for catalog publishing  |
 //! | `RUST_LOG`        | Tracing filter (e.g. `nescope=debug`)        |
 //!
 //! # Ctrl+C / shutdown
@@ -60,8 +62,7 @@ use clap::Parser;
 use smithay::reexports::wayland_server::Display;
 use smithay::wayland::socket::ListeningSocketSource;
 
-// The catalog is state only; the IPC that publishes it lands in the next 2B1
-// task, so nothing in the binary reads it yet.
+// The catalog is the pure state; `window_ipc` publishes it to the hub.
 #[allow(dead_code)]
 mod catalog;
 mod focus;
@@ -74,9 +75,11 @@ mod libinput_backend;
 //mod screenshot_ipc;
 //mod screenshot_wire;
 mod state;
+mod window_ipc;
 mod xwm;
 
 use crate::input::{decode_wire_event, process_input};
+use crate::window_ipc::{CatalogPublisher, WindowIpcClient};
 use state::{CalloopData, ClientState, NescopeState};
 
 // ---------------------------------------------------------------------------
@@ -158,6 +161,19 @@ struct Args {
         default_value = "/tmp/nestri-input.sock"
     )]
     input_ipc: String,
+
+    /// Path to the hub's window IPC socket (nescope connects as client).
+    ///
+    /// The window catalog is metadata only — titles, sizes, focus — and is
+    /// published here for `neshub`. Nothing listens until the hub is up, and
+    /// that is not an error: one warning is logged and the compositor runs
+    /// with catalog publishing off.
+    #[arg(
+        long,
+        env = "NESCOPE_WINDOW_IPC",
+        default_value = "/tmp/nestri-window.sock"
+    )]
+    window_ipc: String,
 
     // There is no `--screenshot-ipc`. The path it named is commented out below,
     // and an option that is accepted and does nothing is worse than one that is
@@ -316,6 +332,24 @@ fn main() {
             .expect("Failed to register socket source");
     }
 
+    // ── Window catalog publisher ──────────────────────────────────────────
+    // Dial out, like the input IPC: the hub is the listener, so there is no
+    // race against a socket that does not exist yet and no listening socket to
+    // leak. Absent means catalog publishing is off, not that nescope fails.
+    let catalog = match WindowIpcClient::connect(std::path::Path::new(&args.window_ipc)) {
+        Ok(client) => {
+            tracing::info!("Connected to window IPC socket: {}", args.window_ipc);
+            CatalogPublisher::with_sink(Some(client))
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Window IPC socket {} unavailable ({e}) — catalog publishing disabled",
+                args.window_ipc
+            );
+            CatalogPublisher::disabled()
+        }
+    };
+
     // ── Compositor state ──────────────────────────────────────────────────
     let (mut state, _input_tx) = NescopeState::new(
         display_handle.clone(),
@@ -325,6 +359,7 @@ fn main() {
         args.fps,
         args.hdr,
         args.render_device.clone(),
+        catalog,
     );
     if args.xwayland {
         state.init_xwayland(&loop_handle, Some(args.x_display));

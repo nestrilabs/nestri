@@ -54,6 +54,7 @@ use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use crate::focus::KeyboardFocusTarget;
 use crate::hdr::HdrState;
 use crate::input::InputEvent;
+use crate::window_ipc::{CatalogPublisher, WindowIdentity, identity_of, meta_from_window};
 
 // ---------------------------------------------------------------------------
 // CalloopData — threaded through the event loop
@@ -203,6 +204,14 @@ pub struct NescopeState {
     pub game_launched: bool,
     /// Time since all mapped windows disappeared (for auto-exit).
     pub no_clients_since: Option<std::time::Instant>,
+
+    // ── Window catalog ────────────────────────────────────────────────────
+    /// The catalog and the connection that publishes it to neshub.
+    ///
+    /// The catalog is metadata only: no buffer and no pixel passes through
+    /// here. With no hub connected this still tracks windows, so the
+    /// compositor's behaviour does not depend on one being present.
+    pub catalog: CatalogPublisher,
 }
 
 // ---------------------------------------------------------------------------
@@ -222,6 +231,7 @@ impl NescopeState {
         fps: u32,
         hdr: bool,
         render_device: Option<String>,
+        catalog: CatalogPublisher,
     ) -> (Self, Sender<InputEvent>) {
         let compositor_state = CompositorState::new::<Self>(&display_handle);
         let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
@@ -332,6 +342,7 @@ impl NescopeState {
             loop_handle,
             game_launched: false,
             no_clients_since: None,
+            catalog,
         };
 
         (state, input_tx)
@@ -489,6 +500,84 @@ impl NescopeState {
                     tracing::warn!("Failed to reconfigure X11 window on resize: {e}");
                 }
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Window catalog
+    // -----------------------------------------------------------------------
+
+    /// Catalogue a window on its first map.
+    ///
+    /// `primary` is both the catalog's focus hint and the window's `focused`
+    /// flag. The caller reads it from the seat rather than assuming a map took
+    /// focus: for X11 the new window may lose focus determination to a game
+    /// window that was already mapped.
+    pub(crate) fn publish_opened(&mut self, window: &Window, primary: bool) {
+        let Some(identity) = identity_of(window) else {
+            return;
+        };
+        let meta = meta_from_window(window, (self.width, self.height), primary);
+        self.catalog.open(&identity, meta, primary);
+    }
+
+    /// Re-read a window's metadata and publish it if a field changed.
+    ///
+    /// `focused` comes from the caller because a focus change is not a commit
+    /// and a commit is not a focus change; the caller knows which event it is
+    /// handling.
+    pub(crate) fn publish_changed(&mut self, window: &Window, focused: bool) {
+        let Some(identity) = identity_of(window) else {
+            return;
+        };
+        let meta = meta_from_window(window, (self.width, self.height), focused);
+        self.catalog.refresh(&identity, meta, false);
+    }
+
+    /// Remove a window from the catalog. Safe to call more than once.
+    pub(crate) fn publish_closed(&mut self, window: &Window) {
+        if let Some(identity) = identity_of(window) {
+            self.catalog.close(&identity);
+        }
+    }
+
+    /// Remove a window the caller only has an identity for.
+    pub(crate) fn publish_closed_identity(&mut self, identity: &WindowIdentity) {
+        self.catalog.close(identity);
+    }
+
+    /// Make a window the catalog's primary hint, when it is catalogued.
+    pub(crate) fn publish_primary(&mut self, window: &Window) {
+        if let Some(identity) = identity_of(window) {
+            self.catalog.set_primary(Some(&identity));
+        }
+    }
+
+    /// True when the seat's keyboard focus is this window.
+    pub(crate) fn window_has_keyboard_focus(&self, window: &Window) -> bool {
+        match self.seat.get_keyboard().and_then(|kb| kb.current_focus()) {
+            Some(KeyboardFocusTarget::Window(focused)) => &focused == window,
+            Some(KeyboardFocusTarget::ProxiedX11 {
+                window: focused, ..
+            }) => &focused == window,
+            None => false,
+        }
+    }
+
+    /// Publish the focus-derived metadata of every mapped window.
+    ///
+    /// The catalog emits `Changed` only for windows whose record actually
+    /// differs, so refreshing the whole set on a focus move costs one
+    /// comparison per window and never repeats a record. Doing all of them is
+    /// what clears `focused` on the window that lost focus: the handler is told
+    /// who gained it, not who lost it.
+    pub(crate) fn publish_focus_change(&mut self, focused: Option<&Window>) {
+        let windows: Vec<Window> = self.space.elements().cloned().collect();
+        for window in &windows {
+            self.publish_changed(window, focused == Some(window));
+        }
+        if let Some(window) = focused {
+            self.publish_primary(window);
         }
     }
 

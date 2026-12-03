@@ -1,0 +1,789 @@
+//! Publishing the window catalog to neshub over the compositor window IPC.
+//!
+//! [`crate::catalog`] is pure state; this module is the adapter that turns a
+//! Smithay [`Window`] into [`WindowMeta`] and the [`CatalogChange`]s into
+//! [`WindowIpc`] datagrams. It is the only place in nescope that knows both
+//! worlds.
+//!
+//! # Direction and lifetime
+//!
+//! nescope dials out to the hub (`neshub` listens), exactly as it does for the
+//! input IPC. A hub that is not there at startup is not an error: the client is
+//! disabled, one warning is logged, and the compositor runs unchanged. A send
+//! that fails later is logged and the client is dropped; the catalog keeps its
+//! state, so nothing the compositor does depends on the hub still listening.
+//! Sends happen on the event-loop thread, from the same calls that map, commit
+//! and unmap a window, so a catalog change and the Wayland event that caused it
+//! are never reordered.
+//!
+//! # Identity
+//!
+//! A [`WindowKey`] is process-local and never leaves nescope. This module mints
+//! one per [`WindowIdentity`] from a monotonic counter, hands it to the catalog,
+//! and drops the mapping when the window closes. The [`WindowId`] the catalog
+//! allocates is the only identity on the wire, and it is never reused.
+
+use std::collections::HashMap;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixDatagram;
+use std::path::Path;
+
+use nesprotocol::v4::control::WindowRole;
+use nesprotocol::v4::ids::WindowId;
+use nesprotocol::v4::window_ipc::{WindowIpc, send_window_ipc};
+use smithay::desktop::Window;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Rectangle};
+use smithay::wayland::compositor::{get_children, with_states};
+use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
+
+use crate::catalog::{CatalogChange, WindowCatalogState, WindowKey, WindowMeta};
+
+// ── The socket ─────────────────────────────────────────────────
+
+/// A connected `SOCK_SEQPACKET` socket to the hub's window IPC.
+///
+/// The socket is non-blocking: a hub that stops reading must not stall the
+/// compositor's event loop. A send that cannot complete is treated as a failed
+/// send — the client is dropped, the catalog is not.
+#[derive(Debug)]
+pub struct WindowIpcClient {
+    socket: UnixDatagram,
+}
+
+impl WindowIpcClient {
+    /// Dial the hub's window IPC socket.
+    pub fn connect(path: &Path) -> io::Result<Self> {
+        // `SOCK_SEQPACKET`, not `SOCK_DGRAM`: std's `UnixDatagram` is a DGRAM
+        // socket, which does not deliver a message's `SCM_RIGHTS` descriptors
+        // with that message. Non-blocking so a hub that stops reading drops the
+        // client instead of stalling the event loop.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a fresh descriptor owned by this process and nothing
+        // else holds it; `UnixDatagram` closes it on drop.
+        let socket = unsafe { UnixDatagram::from_raw_fd(fd) };
+
+        let (address, length) = socket_address(path)?;
+        // SAFETY: `address` is a `sockaddr_un` initialised for `length` bytes
+        // and the socket is a live AF_UNIX descriptor.
+        let connected = unsafe {
+            libc::connect(
+                socket.as_raw_fd(),
+                &address as *const libc::sockaddr_un as *const libc::sockaddr,
+                length,
+            )
+        };
+        if connected != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { socket })
+    }
+
+    /// Send one catalog message. Catalog messages carry no descriptors.
+    pub fn send(&self, message: &WindowIpc, fds: &[RawFd]) -> io::Result<()> {
+        send_window_ipc(&self.socket, message, fds)
+    }
+}
+
+/// Anything the publisher can send a catalog message to.
+///
+/// A trait rather than a concrete socket so the adapter's bookkeeping can be
+/// tested without a hub: the tests hand it a recorder.
+pub trait CatalogSink {
+    /// Send one message. An error means the sink is gone.
+    fn send_message(&mut self, message: &WindowIpc) -> io::Result<()>;
+}
+
+impl CatalogSink for WindowIpcClient {
+    fn send_message(&mut self, message: &WindowIpc) -> io::Result<()> {
+        self.send(message, &[])
+    }
+}
+
+// ── Window identity ────────────────────────────────────────────
+
+/// What names a window inside nescope before the catalog gives it an id.
+///
+/// A Wayland toplevel is its root `wl_surface`; an X11 window is the X11
+/// window id. Both survive re-mapping and metadata changes, which is what makes
+/// the key stable for the window's whole time in the catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum WindowIdentity {
+    /// An xdg toplevel, named by the root surface's object id.
+    Wayland(ObjectId),
+    /// An X11 window, named by its X11 window id.
+    X11(u32),
+}
+
+impl WindowIdentity {
+    /// The identity of a Wayland toplevel surface.
+    pub fn wayland(surface: &WlSurface) -> Self {
+        Self::Wayland(surface.id())
+    }
+
+    /// The identity of an X11 window.
+    pub fn x11(window: u32) -> Self {
+        Self::X11(window)
+    }
+}
+
+/// The identity of a mapped [`Window`], if it has one this build can name.
+///
+/// A window always has either a toplevel or an X11 surface; `None` would be a
+/// Smithay surface kind this build does not create.
+pub fn identity_of(window: &Window) -> Option<WindowIdentity> {
+    if let Some(toplevel) = window.toplevel() {
+        Some(WindowIdentity::wayland(toplevel.wl_surface()))
+    } else {
+        window
+            .x11_surface()
+            .map(|x11| WindowIdentity::x11(x11.window_id()))
+    }
+}
+
+// ── Metadata ───────────────────────────────────────────────────
+
+/// The Smithay-described inputs [`meta_from_window`] maps to [`WindowMeta`].
+///
+/// Split from the [`Window`] so the mapping is testable without a live Wayland
+/// socket: the tests build these by hand, and only `window_facts` touches
+/// Smithay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowFacts {
+    /// The title the client set, when it has set one.
+    pub title: Option<String>,
+    /// The application id, when the window supplies one.
+    pub app_id: Option<String>,
+    /// The window's role.
+    pub role: nesprotocol::v4::control::WindowRole,
+    /// Whether the window is fullscreen in its committed state.
+    pub fullscreen: bool,
+    /// How many subsurfaces hang below the window's root surface.
+    pub subsurface_count: usize,
+    /// The window's own bounding box.
+    pub bbox: Rectangle<i32, Logical>,
+    /// The bounding box including tracked popups.
+    pub bbox_with_popups: Rectangle<i32, Logical>,
+}
+
+impl Default for WindowFacts {
+    fn default() -> Self {
+        Self {
+            title: None,
+            app_id: None,
+            role: nesprotocol::v4::control::WindowRole::Regular,
+            fullscreen: false,
+            subsurface_count: 0,
+            bbox: Rectangle::default(),
+            bbox_with_popups: Rectangle::default(),
+        }
+    }
+}
+
+/// The window's metadata for the catalog.
+///
+/// `output` is the logical output size: every nescope window is configured to
+/// it, and it is the size a client should present. `primary` is the focus
+/// signal the catalog records as `focused`; whether the window is the primary
+/// hint is decided by the catalog, not here.
+pub fn meta_from_window(window: &Window, output: (u32, u32), primary: bool) -> WindowMeta {
+    meta_from_facts(&window_facts(window), output, primary)
+}
+
+/// Map gathered facts to catalog metadata.
+pub(crate) fn meta_from_facts(
+    facts: &WindowFacts,
+    output: (u32, u32),
+    focused: bool,
+) -> WindowMeta {
+    WindowMeta {
+        // An absent title is an empty one on the wire: the record exists as
+        // soon as the window does, and a client must not have to treat "not
+        // set yet" and "set to nothing" differently.
+        title: facts.title.clone().unwrap_or_default(),
+        app_id: facts.app_id.clone(),
+        role: facts.role,
+        // Every nescope window is configured to the output, so that is the
+        // logical size a client should present.
+        width: output.0,
+        height: output.1,
+        focused,
+        fullscreen: facts.fullscreen,
+        // A subsurface or a popup is a second surface tree the compositor
+        // buffer cannot contain. Subsurfaces are counted explicitly because
+        // they are already inside `bbox`, so the boxes alone would miss them.
+        has_overlays: facts.subsurface_count > 0 || facts.bbox_with_popups != facts.bbox,
+    }
+}
+
+/// Read the facts [`meta_from_facts`] needs from a mapped window.
+fn window_facts(window: &Window) -> WindowFacts {
+    let bbox = window.bbox();
+    let bbox_with_popups = window.bbox_with_popups();
+
+    if let Some(toplevel) = window.toplevel() {
+        let surface = toplevel.wl_surface();
+        let (title, app_id) = xdg_title_and_app_id(surface);
+        // A toplevel with a parent is a dialog owned by that window; a plain
+        // xdg toplevel is a regular window.
+        let role = if toplevel.parent().is_some() {
+            WindowRole::Dialog
+        } else {
+            WindowRole::Regular
+        };
+        WindowFacts {
+            title,
+            app_id,
+            role,
+            fullscreen: toplevel
+                .current_state()
+                .states
+                .contains(xdg_toplevel::State::Fullscreen),
+            // Popups are not subsurface children, so a popup-only overlay is
+            // caught by the bounding box instead.
+            subsurface_count: get_children(surface).len(),
+            bbox,
+            bbox_with_popups,
+        }
+    } else if let Some(x11) = window.x11_surface() {
+        let class = x11.class();
+        WindowFacts {
+            title: Some(x11.title()),
+            // X11 has no app id; the WM_CLASS class is the nearest stable
+            // application name and is what the rest of nescope already groups
+            // windows by.
+            app_id: (!class.is_empty()).then_some(class),
+            role: x11_role(x11),
+            fullscreen: x11.is_fullscreen(),
+            subsurface_count: x11
+                .wl_surface()
+                .map(|surface| get_children(&surface).len())
+                .unwrap_or(0),
+            bbox,
+            bbox_with_popups,
+        }
+    } else {
+        // A window with neither surface kind is a Smithay shape this build
+        // does not create. The catalog still gets an honest empty record.
+        WindowFacts {
+            bbox,
+            bbox_with_popups,
+            ..WindowFacts::default()
+        }
+    }
+}
+
+/// The title and app id an xdg toplevel has committed.
+fn xdg_title_and_app_id(surface: &WlSurface) -> (Option<String>, Option<String>) {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .and_then(|data| data.lock().ok())
+            .map(|attributes| (attributes.title.clone(), attributes.app_id.clone()))
+            .unwrap_or((None, None))
+    })
+}
+
+/// The role an X11 window's properties describe.
+fn x11_role(window: &smithay::xwayland::X11Surface) -> WindowRole {
+    if window.is_popup() {
+        WindowRole::Popup
+    } else if window.is_transient_for().is_some() {
+        WindowRole::Dialog
+    } else {
+        WindowRole::Regular
+    }
+}
+
+/// The `sockaddr_un` for `path`, and the length `connect` must be given.
+///
+/// A unix socket path is bytes, not UTF-8: `sun_path` is copied verbatim from
+/// the `OsStr` so a non-UTF-8 path still works, and a path that does not fit is
+/// refused rather than truncated into a different socket's name.
+fn socket_address(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
+    let bytes = path.as_os_str().as_bytes();
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if bytes.is_empty() || bytes.len() >= address.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "window IPC path {path:?} is not a unix socket path (1..{} bytes)",
+                address.sun_path.len() - 1
+            ),
+        ));
+    }
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    let offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let length = (offset + bytes.len() + 1) as libc::socklen_t;
+    Ok((address, length))
+}
+
+// ── Publisher ──────────────────────────────────────────────────
+
+/// The catalog plus the one connection that publishes it.
+///
+/// Every mutating method sends the [`CatalogChange`]s the catalog produced and
+/// nothing else. With no sink the catalog still tracks windows: a hub that
+/// connects later (2B1 has no reconnect, but a later task does) must not need
+/// the compositor to replay its history from the windows themselves.
+#[derive(Debug)]
+pub struct CatalogPublisher<S: CatalogSink = WindowIpcClient> {
+    sink: Option<S>,
+    catalog: WindowCatalogState,
+    next_key: WindowKey,
+    keys: HashMap<WindowIdentity, WindowKey>,
+}
+
+impl<S: CatalogSink> CatalogPublisher<S> {
+    /// A publisher that sends to `sink`, or tracks the catalog without one.
+    pub fn with_sink(sink: Option<S>) -> Self {
+        Self {
+            sink,
+            catalog: WindowCatalogState::new(),
+            next_key: 0,
+            keys: HashMap::new(),
+        }
+    }
+
+    /// Catalogue a window on its first map.
+    ///
+    /// A window already catalogued keeps its id: mapping the same window twice
+    /// is not a second window. Returns the id the catalog gave it.
+    pub fn open(
+        &mut self,
+        identity: &WindowIdentity,
+        meta: WindowMeta,
+        primary: bool,
+    ) -> Option<WindowId> {
+        if let Some(id) = self.window_id(identity) {
+            // A second map of the same window is not a second window. The
+            // catalog would ignore the duplicate anyway; returning the id here
+            // keeps the caller from believing it failed.
+            return Some(id);
+        }
+
+        let key = self.next_key;
+        // Keys are process-local and monotonic; wrapping would alias two live
+        // windows, so the same hard stop the catalog uses applies here.
+        self.next_key = key
+            .checked_add(1)
+            .expect("window key space exhausted: keys cannot be reused");
+        self.keys.insert(identity.clone(), key);
+
+        let changes = self.catalog.opened(key, meta, primary);
+        let id = self.catalog.window(key);
+        self.dispatch(changes);
+        id
+    }
+
+    /// Re-read a catalogued window's metadata.
+    ///
+    /// The catalog emits `Changed` only if a field differs, so calling this on
+    /// every commit is cheap and never repeats a record.
+    pub fn refresh(&mut self, identity: &WindowIdentity, meta: WindowMeta, primary: bool) {
+        let Some(&key) = self.keys.get(identity) else {
+            // A window that is not catalogued has nothing to update; a commit
+            // that wins the race against a close must not resurrect it.
+            return;
+        };
+        let changes = self.catalog.changed(key, meta, primary);
+        self.dispatch(changes);
+    }
+
+    /// Remove a window from the catalog and release its key.
+    ///
+    /// Returns whether the window was catalogued. A second close is a no-op:
+    /// the toplevel or X11 window may report its end twice.
+    pub fn close(&mut self, identity: &WindowIdentity) -> bool {
+        let Some(key) = self.keys.remove(identity) else {
+            return false;
+        };
+        let changes = self.catalog.closed(key);
+        self.dispatch(changes);
+        true
+    }
+
+    /// Move the primary hint, or clear it with `None`.
+    pub fn set_primary(&mut self, identity: Option<&WindowIdentity>) {
+        let key = match identity {
+            None => None,
+            Some(identity) => match self.keys.get(identity) {
+                Some(&key) => Some(key),
+                // A window that is not catalogued cannot be primary. Saying so
+                // is a no-op, not a clear: the caller's intent was this window.
+                None => return,
+            },
+        };
+        let changes = self.catalog.set_primary(key);
+        self.dispatch(changes);
+    }
+
+    /// The id a catalogued window was given.
+    pub fn window_id(&self, identity: &WindowIdentity) -> Option<WindowId> {
+        self.catalog.window(self.keys.get(identity).copied()?)
+    }
+
+    /// The process-local key a catalogued window holds.
+    ///
+    /// Read by the tests; a later task that keys buffer state by window wants
+    /// the key rather than the id, so the accessor stays.
+    #[allow(dead_code)]
+    pub fn key(&self, identity: &WindowIdentity) -> Option<WindowKey> {
+        self.keys.get(identity).copied()
+    }
+
+    /// Whether there is still a connection to publish on.
+    ///
+    /// The tests assert that a failed send drops the client; production code
+    /// does not branch on it, because the catalog works either way.
+    #[allow(dead_code)]
+    pub fn is_connected(&self) -> bool {
+        self.sink.is_some()
+    }
+
+    /// Send each change in order; a failed send drops the sink, not the state.
+    fn dispatch(&mut self, changes: Vec<CatalogChange>) {
+        for change in changes {
+            let message = match change {
+                CatalogChange::Opened(info) => WindowIpc::Opened(info),
+                CatalogChange::Changed(info) => WindowIpc::Changed(info),
+                CatalogChange::Closed(window) => WindowIpc::Closed(window),
+                CatalogChange::PrimaryChanged(window) => WindowIpc::Primary(window),
+            };
+            let Some(sink) = self.sink.as_mut() else {
+                return;
+            };
+            if let Err(error) = sink.send_message(&message) {
+                // The hub is gone. Dropping the client keeps the send path
+                // from retrying a dead socket on every commit; the catalog
+                // keeps its state so the compositor is unaffected.
+                tracing::warn!(
+                    %error,
+                    "window IPC send failed — catalog publishing disabled for this session"
+                );
+                self.sink = None;
+                return;
+            }
+        }
+    }
+}
+
+impl CatalogPublisher<WindowIpcClient> {
+    /// A publisher with no hub: every catalog call still works, nothing is sent.
+    pub fn disabled() -> Self {
+        Self::with_sink(None)
+    }
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use nesprotocol::v4::control::{CaptureSources, WindowInfo};
+    use nesprotocol::v4::window_ipc::{MAX_WINDOW_IPC, decode_window_ipc};
+
+    use super::*;
+
+    /// A sink that records what it was given, or refuses everything.
+    struct RecordingSink {
+        sent: Rc<RefCell<Vec<WindowIpc>>>,
+        fail: bool,
+    }
+
+    impl CatalogSink for RecordingSink {
+        fn send_message(&mut self, message: &WindowIpc) -> io::Result<()> {
+            if self.fail {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "hub went away"));
+            }
+            self.sent.borrow_mut().push(message.clone());
+            Ok(())
+        }
+    }
+
+    fn recorder() -> (RecordingSink, Rc<RefCell<Vec<WindowIpc>>>) {
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        (
+            RecordingSink {
+                sent: sent.clone(),
+                fail: false,
+            },
+            sent,
+        )
+    }
+
+    fn meta(title: &str, width: u32, height: u32) -> WindowMeta {
+        WindowMeta {
+            title: title.to_owned(),
+            width,
+            height,
+            ..WindowMeta::default()
+        }
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn a_named_key_becomes_a_nonzero_window_id() {
+        let (sink, sent) = recorder();
+        let mut publisher = CatalogPublisher::with_sink(Some(sink));
+        let identity = WindowIdentity::x11(0x2a);
+
+        let id = publisher
+            .open(&identity, meta("Game", 1280, 720), false)
+            .expect("a mapped window is catalogued");
+        assert_ne!(id, 0, "zero is not a window id");
+        assert_eq!(publisher.window_id(&identity), Some(id));
+        assert!(
+            publisher.key(&identity).is_some(),
+            "the named key stays with the window"
+        );
+
+        match sent.borrow().as_slice() {
+            [WindowIpc::Opened(info)] => {
+                assert_eq!(info.id, id);
+                assert_eq!(info.title, "Game");
+                assert_eq!((info.width, info.height), (1280, 720));
+            }
+            other => panic!("expected one Opened, got {other:?}"),
+        }
+
+        // Cataloguing the same window again must not mint a second identity.
+        assert_eq!(
+            publisher.open(&identity, meta("Game", 1280, 720), false),
+            Some(id)
+        );
+        assert_eq!(sent.borrow().len(), 1, "a repeat map is not a second open");
+    }
+
+    #[test]
+    fn an_overlay_surface_is_marked_has_overlays() {
+        let plain = WindowFacts {
+            bbox: rect(0, 0, 1280, 720),
+            bbox_with_popups: rect(0, 0, 1280, 720),
+            ..WindowFacts::default()
+        };
+        let plain_meta = meta_from_facts(&plain, (1280, 720), false);
+        assert!(!plain_meta.has_overlays, "one surface is not an overlay");
+        assert_eq!((plain_meta.width, plain_meta.height), (1280, 720));
+
+        let popup = WindowFacts {
+            bbox_with_popups: rect(0, 0, 1280, 900),
+            ..plain.clone()
+        };
+        assert!(
+            meta_from_facts(&popup, (1280, 720), false).has_overlays,
+            "popups grow the bounding box past the window"
+        );
+
+        let subsurface = WindowFacts {
+            subsurface_count: 1,
+            ..plain
+        };
+        assert!(
+            meta_from_facts(&subsurface, (1280, 720), false).has_overlays,
+            "a subsurface is an overlay even when the boxes agree"
+        );
+    }
+
+    #[test]
+    fn metadata_change_sends_changed_once() {
+        let (sink, sent) = recorder();
+        let mut publisher = CatalogPublisher::with_sink(Some(sink));
+        let identity = WindowIdentity::x11(7);
+
+        let id = publisher
+            .open(&identity, meta("Game", 1280, 720), false)
+            .expect("catalogued");
+        assert_eq!(sent.borrow().len(), 1, "the open is the first message");
+
+        publisher.refresh(&identity, meta("Game", 1280, 720), false);
+        assert_eq!(
+            sent.borrow().len(),
+            1,
+            "an identical record must not send Changed"
+        );
+
+        publisher.refresh(&identity, meta("Game — paused", 1280, 720), false);
+        match sent.borrow().last() {
+            Some(WindowIpc::Changed(info)) => {
+                assert_eq!(info.id, id, "a metadata change must not mint an id");
+                assert_eq!(info.title, "Game — paused");
+            }
+            other => panic!("expected one Changed, got {other:?}"),
+        }
+        assert_eq!(sent.borrow().len(), 2, "exactly one Changed");
+
+        publisher.refresh(&identity, meta("Game — paused", 1280, 720), false);
+        assert_eq!(
+            sent.borrow().len(),
+            2,
+            "repeating the same record must not send again"
+        );
+    }
+
+    #[test]
+    fn unmap_sends_closed_and_releases_the_key() {
+        let (sink, sent) = recorder();
+        let mut publisher = CatalogPublisher::with_sink(Some(sink));
+        let identity = WindowIdentity::x11(9);
+
+        let id = publisher
+            .open(&identity, meta("Doomed", 640, 480), false)
+            .expect("catalogued");
+        let key = publisher.key(&identity).expect("a key was assigned");
+
+        assert!(publisher.close(&identity));
+        assert_eq!(sent.borrow().last(), Some(&WindowIpc::Closed(id)));
+        assert_eq!(publisher.window_id(&identity), None);
+        assert_eq!(
+            publisher.key(&identity),
+            None,
+            "the key mapping is released"
+        );
+
+        assert!(!publisher.close(&identity), "a second close is a no-op");
+        assert_eq!(sent.borrow().len(), 2, "no second Closed");
+
+        let reopened = publisher
+            .open(&identity, meta("Doomed again", 640, 480), false)
+            .expect("the window may come back");
+        assert_ne!(reopened, id, "a retired id is never reused");
+        assert_ne!(
+            publisher.key(&identity).expect("a new key"),
+            key,
+            "a released key is not reused either"
+        );
+    }
+
+    #[test]
+    fn a_failed_send_drops_the_client_and_keeps_the_catalog() {
+        let sink = RecordingSink {
+            sent: Rc::new(RefCell::new(Vec::new())),
+            fail: true,
+        };
+        let mut publisher = CatalogPublisher::with_sink(Some(sink));
+        let identity = WindowIdentity::x11(11);
+
+        let id = publisher
+            .open(&identity, meta("Game", 1280, 720), false)
+            .expect("the catalog still records the window");
+        assert!(!publisher.is_connected(), "a failed send drops the client");
+        assert_eq!(
+            publisher.window_id(&identity),
+            Some(id),
+            "the catalog does not depend on the hub"
+        );
+
+        // Nothing after the failure panics or retries the dropped client.
+        publisher.refresh(&identity, meta("Game", 1280, 720), true);
+        assert!(publisher.close(&identity));
+    }
+
+    /// A listening `SOCK_SEQPACKET` socket at `path`, so a test can be the hub.
+    fn listening_hub(path: &Path) -> UnixDatagram {
+        let fd =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
+        // SAFETY: `fd` is a fresh descriptor owned here.
+        let socket = unsafe { UnixDatagram::from_raw_fd(fd) };
+        let (address, length) = socket_address(path).expect("a test socket path");
+        // SAFETY: `address`/`length` name the socket this test just created.
+        let bound = unsafe {
+            libc::bind(
+                socket.as_raw_fd(),
+                &address as *const libc::sockaddr_un as *const libc::sockaddr,
+                length,
+            )
+        };
+        assert_eq!(bound, 0, "bind: {}", io::Error::last_os_error());
+        assert_eq!(
+            unsafe { libc::listen(socket.as_raw_fd(), 1) },
+            0,
+            "listen: {}",
+            io::Error::last_os_error()
+        );
+        socket
+    }
+
+    #[test]
+    fn a_client_sends_one_datagram_to_a_listening_hub() {
+        let path = std::env::temp_dir().join(format!(
+            "nescope-window-ipc-{}-listen.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = listening_hub(&path);
+
+        let client = WindowIpcClient::connect(&path).expect("the advertised hub is listening");
+        let info = WindowInfo {
+            id: 1,
+            title: "Game".to_owned(),
+            app_id: Some("org.example.Game".to_owned()),
+            role: WindowRole::Regular,
+            width: 1280,
+            height: 720,
+            focused: true,
+            fullscreen: false,
+            primary: true,
+            sources: CaptureSources::NONE,
+            has_overlays: false,
+        };
+        let message = WindowIpc::Opened(info);
+        client.send(&message, &[]).expect("sends one datagram");
+
+        // SAFETY: no address is wanted; the listener is blocking and one
+        // connection is queued.
+        let accepted = unsafe {
+            libc::accept(
+                listener.as_raw_fd(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(accepted >= 0, "accept: {}", io::Error::last_os_error());
+        // SAFETY: `accepted` is a new descriptor owned here.
+        let accepted = unsafe { UnixDatagram::from_raw_fd(accepted) };
+        let mut buf = vec![0u8; MAX_WINDOW_IPC];
+        let got = accepted.recv(&mut buf).expect("the hub receives");
+        assert_eq!(
+            decode_window_ipc(&buf[..got]).expect("the datagram is the window IPC message"),
+            message,
+            "a real SOCK_SEQPACKET hub sees exactly the message that was sent"
+        );
+
+        drop(accepted);
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_missing_hub_is_an_error_not_a_panic() {
+        let path = std::env::temp_dir().join("nescope-window-ipc-missing-hub.sock");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            WindowIpcClient::connect(&path).is_err(),
+            "a hub that is not listening must be a plain error"
+        );
+    }
+}

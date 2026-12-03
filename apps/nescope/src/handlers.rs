@@ -41,6 +41,7 @@ use smithay::xwayland::{X11Surface, X11Wm, XWaylandClientData, XwmHandler};
 
 use crate::focus::KeyboardFocusTarget;
 use crate::state::{CalloopData, ClientState, NescopeState};
+use crate::window_ipc::WindowIdentity;
 
 // ===========================================================================
 // BufferHandler / ShmHandler
@@ -116,6 +117,12 @@ impl CompositorHandler for NescopeState {
         window.on_commit();
         self.game_frame_count += 1;
         self.present_now(&root, &window);
+
+        // A commit is where title, app id, fullscreen and the surface tree
+        // become current, so it is also where the catalog re-reads them. The
+        // catalog sends `Changed` only if a field actually differs.
+        let focused = self.window_has_keyboard_focus(&window);
+        self.publish_changed(&window, focused);
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
@@ -163,6 +170,11 @@ impl XdgShellHandler for NescopeState {
         let window = Window::new_wayland_window(surface);
         self.space.map_element(window.clone(), (0, 0), false);
         self.set_keyboard_focus_to_window(&window);
+        // Map is the moment the window becomes selectable. `focused` is read
+        // back from the seat rather than assumed: it is the same fact the
+        // catalog will report on the next commit.
+        let focused = self.window_has_keyboard_focus(&window);
+        self.publish_opened(&window, focused);
         tracing::debug!("New XDG toplevel");
     }
 
@@ -179,6 +191,9 @@ impl XdgShellHandler for NescopeState {
             .cloned();
 
         if let Some(elem) = elem {
+            // Before the element leaves the space: the catalog is keyed by the
+            // window's surface, which is still readable here.
+            self.publish_closed(&elem);
             self.space.unmap_elem(&elem);
             tracing::debug!("Unmapped destroyed XDG toplevel");
         }
@@ -236,6 +251,15 @@ impl SeatHandler for NescopeState {
             })
             .unwrap_or("none");
         tracing::debug!("keyboard focus changed to {kind}");
+
+        // The catalog's `focused` flag and primary hint follow keyboard focus.
+        // `focused` names the window that gained it; the sweep clears the flag
+        // on every window that did not.
+        let focused_window = focused.map(|target| match target {
+            KeyboardFocusTarget::Window(window) => window.clone(),
+            KeyboardFocusTarget::ProxiedX11 { window, .. } => window.clone(),
+        });
+        self.publish_focus_change(focused_window.as_ref());
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
@@ -462,8 +486,13 @@ impl XwmHandler for CalloopData {
             return;
         }
         let win = Window::new_x11_window(window);
-        self.state.space.map_element(win, (0, 0), true);
+        self.state.space.map_element(win.clone(), (0, 0), true);
         self.state.determine_and_apply_focus();
+        // After focus: `determine_and_apply_focus` picks the game window, and
+        // it may not be this one. Reading the seat back keeps the catalog's
+        // primary hint from disagreeing with the keyboard.
+        let focused = self.state.window_has_keyboard_focus(&win);
+        self.state.publish_opened(&win, focused);
     }
 
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -473,6 +502,12 @@ impl XwmHandler for CalloopData {
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        // An unmapped X11 window is no longer presentable. Closing by identity
+        // also covers an override-redirect window that was never catalogued:
+        // that close is a no-op.
+        self.state
+            .publish_closed_identity(&WindowIdentity::x11(window.window_id()));
+
         let was_focused = Some(window.window_id()) == self.state.focused_x11_window;
 
         let elem = self
@@ -496,7 +531,12 @@ impl XwmHandler for CalloopData {
         }
     }
 
-    fn destroyed_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
+    fn destroyed_window(&mut self, _xwm: XwmId, window: X11Surface) {
+        // A destroyed window is not always unmapped first, so this is the
+        // second place a catalog entry can end. Closing twice is harmless.
+        self.state
+            .publish_closed_identity(&WindowIdentity::x11(window.window_id()));
+    }
 
     fn configure_request(
         &mut self,
@@ -538,10 +578,31 @@ impl XwmHandler for CalloopData {
         }
     }
 
-    fn property_notify(&mut self, _xwm: XwmId, _window: X11Surface, property: WmWindowProperty) {
+    fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
         // Only recalculate focus when the window class changes (steam_app_* detection).
         if matches!(property, WmWindowProperty::Class) {
             self.state.determine_and_apply_focus();
+        }
+
+        // Properties that feed the catalog's record. A title or class change
+        // is metadata, not a remap, so it refreshes in place and keeps the id.
+        if matches!(
+            property,
+            WmWindowProperty::Title
+                | WmWindowProperty::Class
+                | WmWindowProperty::TransientFor
+                | WmWindowProperty::WindowType
+        ) {
+            let element = self
+                .state
+                .space
+                .elements()
+                .find(|e| e.x11_surface().map(|x| x == &window).unwrap_or(false))
+                .cloned();
+            if let Some(element) = element {
+                let focused = self.state.window_has_keyboard_focus(&element);
+                self.state.publish_changed(&element, focused);
+            }
         }
     }
 
