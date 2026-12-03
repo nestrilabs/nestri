@@ -55,6 +55,7 @@ use tokio::sync::mpsc;
 use super::compositor_import::{DRM_FORMAT_MOD_LINEAR, ImportError, wait_for_fence};
 use super::frame_store::{CompositorFrameStore, StoredFrame};
 use super::host::{FrameImporter, V4Host, V4HostConfig, V4Server};
+use super::hybrid_factory::SourceMap;
 use super::window_ipc::{WindowIpcServer, window_ipc_loop_tapped};
 
 /// How long a catalog burst may take to finish arriving.
@@ -987,6 +988,7 @@ async fn two_windows_are_catalogued_and_one_is_subscribed() {
                     waiting,
                     fence_passed,
                 )),
+                Arc::new(SourceMap::new()),
                 host_config(),
             )
         }
@@ -1213,6 +1215,7 @@ async fn an_unsignalled_fence_delays_the_frame_until_it_signals() {
                     waiting,
                     fence_passed,
                 )),
+                Arc::new(SourceMap::new()),
                 host_config(),
             )
         }

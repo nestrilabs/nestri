@@ -295,13 +295,17 @@ mod tests {
     }
 
     fn profile(codec_id: u16) -> ClientProfile {
+        profile_at(codec_id, 1920, 1080, 60)
+    }
+
+    fn profile_at(codec_id: u16, width: u32, height: u32, fps: u16) -> ClientProfile {
         ClientProfile {
             codec_id,
             bit_depth: 8,
             chroma: 0,
-            width: 1920,
-            height: 1080,
-            fps: 60,
+            width,
+            height,
+            fps,
             initial_bitrate_kbps: 8_000,
             audio_layouts: AUDIO_LAYOUT_STEREO,
         }
@@ -310,10 +314,14 @@ mod tests {
     /// The picture the layer is configured to produce: the same 1080p60 8-bit
     /// chroma-0 picture `profile()` asks for.
     fn layer_format() -> CaptureFormat {
+        format_at(1920, 1080, 60)
+    }
+
+    fn format_at(width: u32, height: u32, fps: u16) -> CaptureFormat {
         CaptureFormat {
-            width: 1920,
-            height: 1080,
-            fps: 60,
+            width,
+            height,
+            fps,
             bit_depth: 8,
             chroma: 0,
         }
@@ -588,9 +596,11 @@ mod tests {
     #[test]
     fn two_layer_windows_have_separate_encoded_slots() {
         let store = Arc::new(CompositorFrameStore::<TestImage>::new());
+        // Different codecs and pictures: the point is that each window's entry
+        // is looked up on its own, not that one slot map is per window.
         let layer = layer_factory(vec![
-            (LAYER_WINDOW, CODEC_ID_H264, layer_format()),
-            (OTHER_LAYER_WINDOW, CODEC_ID_H264, layer_format()),
+            (LAYER_WINDOW, CODEC_ID_H264, format_at(1920, 1080, 60)),
+            (OTHER_LAYER_WINDOW, CODEC_ID_H265, format_at(1280, 720, 30)),
         ]);
         let first_slot = layer.slot(LAYER_WINDOW).expect("the layer captures it");
         let second_slot = layer
@@ -606,11 +616,38 @@ mod tests {
         );
 
         let mut first = hybrid
-            .create(&profile(CODEC_ID_H264), LAYER_WINDOW)
+            .create(&profile_at(CODEC_ID_H264, 1920, 1080, 60), LAYER_WINDOW)
             .expect("the first layer window has an encoder");
         let mut second = hybrid
-            .create(&profile(CODEC_ID_H264), OTHER_LAYER_WINDOW)
+            .create(
+                &profile_at(CODEC_ID_H265, 1280, 720, 30),
+                OTHER_LAYER_WINDOW,
+            )
             .expect("the second layer window has an encoder");
+
+        // Each window's entry alone decides: neither the other codec nor the
+        // other picture is accepted on the wrong window.
+        assert!(
+            hybrid
+                .create(&profile_at(CODEC_ID_H265, 1280, 720, 30), LAYER_WINDOW)
+                .is_err(),
+            "the H.264 window must not accept the H.265 window's profile"
+        );
+        assert!(
+            hybrid
+                .create(
+                    &profile_at(CODEC_ID_H264, 1920, 1080, 60),
+                    OTHER_LAYER_WINDOW
+                )
+                .is_err(),
+            "the H.265 window must not accept the H.264 window's profile"
+        );
+        assert!(
+            hybrid
+                .create(&profile_at(CODEC_ID_H264, 1280, 720, 30), LAYER_WINDOW)
+                .is_err(),
+            "a codec match is not enough when the picture disagrees"
+        );
 
         first_slot.publish(SEQ, layer_frame(b"first window"));
         second_slot.publish(SEQ, layer_frame(b"second window"));

@@ -27,6 +27,7 @@ use crate::v4::compositor_import::CompositorImporter;
 use crate::v4::encoded::{CaptureFormat, PreEncodedFactory};
 use crate::v4::frame_store::CompositorFrameStore;
 use crate::v4::host::{V4Event, V4Host, V4HostConfig, V4Server};
+use crate::v4::hybrid_factory::SourceMap;
 use crate::v4::pixelforge_encoder::PixelforgeFactory;
 use crate::v4::window_ipc::{WindowIpcServer, window_ipc_loop};
 use nesprotocol::v4::codec::CODEC_ID_H264;
@@ -409,12 +410,17 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
     let factory = PixelforgeFactory::new(context.clone(), Arc::clone(&store), max_encoders)
         .with_bitrate_ceiling_kbps(max_bitrate_kbps);
     let importer = CompositorImporter::new(context);
+    // The source map the factory reads. The compositor host does not yet route
+    // layer frames, but the map is still what the host writes, so it is built
+    // here and handed to both sides once the hybrid factory lands.
+    let sources = Arc::new(SourceMap::new());
     // A catalog host's window and picture come from the compositor's records;
     // only the pinned codec describes this host, and the factory enforces it.
     let host = V4Host::new_with_catalog(
         factory,
         Arc::clone(&store),
         Box::new(importer),
+        Arc::clone(&sources),
         V4HostConfig {
             window: 0,
             width: 0,

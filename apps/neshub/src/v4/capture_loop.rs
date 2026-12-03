@@ -1632,6 +1632,7 @@ mod tests {
             factory,
             store,
             Box::new(NoImport),
+            Arc::new(crate::v4::hybrid_factory::SourceMap::new()),
             V4HostConfig {
                 window: 0,
                 width: 0,

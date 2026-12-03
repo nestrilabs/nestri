@@ -389,6 +389,14 @@ pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     /// to remove a binding the compositor did not retract, so a lost message is
     /// visible rather than leaving a pid pointed at a window nothing supplies.
     healed_layer_bindings: u64,
+    /// Layer windows a `LayerGone` retired because the layer was their selected
+    /// source.
+    ///
+    /// This is the lost-`Changed` backstop: when the catalog never said the
+    /// layer left, the binding retraction is the only signal that a layer
+    /// session has no publisher. Counted so the backstop firing is visible
+    /// rather than indistinguishable from a quiet retraction.
+    retired_layer_windows: u64,
 }
 
 impl V4Host<ImportedWindow> {
@@ -473,6 +481,7 @@ impl V4Host<ImportedWindow> {
             layer_windows: BTreeMap::new(),
             dropped_unknown_layer_pid: 0,
             healed_layer_bindings: 0,
+            retired_layer_windows: 0,
         }
     }
 }
@@ -500,6 +509,13 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     /// the 2A layer slot and are unused here, because the compositor's records
     /// are the authority for every catalog field.
     ///
+    /// `sources` is the map this host writes and the encoder factory chooses
+    /// from. It is an explicit argument rather than a fresh map because a
+    /// hybrid factory holds the same `Arc`: a host that made its own would
+    /// leave that factory reading an empty map and refusing every subscription.
+    /// A caller with no source-selecting factory still passes a map; it costs
+    /// one allocation and keeps the constructor's contract single.
+    ///
     /// # Panics
     ///
     /// When `config.codec_id` is zero. That is a construction bug: every frame
@@ -508,27 +524,8 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         factory: impl nessession::EncoderFactory + 'static,
         store: Arc<CompositorFrameStore<F>>,
         importer: Box<dyn FrameImporter<F>>,
-        config: V4HostConfig,
-    ) -> Self {
-        Self::new_with_catalog_sources(factory, store, importer, config, Arc::new(SourceMap::new()))
-    }
-
-    /// [`Self::new_with_catalog`], writing into the source map `sources`.
-    ///
-    /// A hybrid host passes the same `Arc` its encoder factory reads, so the
-    /// factory's next subscription sees exactly the sources this host wrote.
-    /// A host whose factory does not read the map may keep the default.
-    ///
-    /// # Panics
-    ///
-    /// When `config.codec_id` is zero. That is a construction bug: every frame
-    /// would be dropped as a codec mismatch.
-    pub fn new_with_catalog_sources(
-        factory: impl nessession::EncoderFactory + 'static,
-        store: Arc<CompositorFrameStore<F>>,
-        importer: Box<dyn FrameImporter<F>>,
-        config: V4HostConfig,
         sources: Arc<SourceMap>,
+        config: V4HostConfig,
     ) -> Self {
         assert_ne!(config.codec_id, 0, "codec id 0 names no codec");
         let host = HostSession::new(factory);
@@ -554,6 +551,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             layer_windows: BTreeMap::new(),
             dropped_unknown_layer_pid: 0,
             healed_layer_bindings: 0,
+            retired_layer_windows: 0,
         }
     }
 
@@ -624,6 +622,31 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         self.layer_windows.get(&pid).copied()
     }
 
+    /// The sources this host can actually produce for `window`, after its own
+    /// import verdict.
+    ///
+    /// A window whose compositor buffers cannot be imported loses
+    /// `COMPOSITOR`, but not a layer source: a bound layer pid is a producer
+    /// the compositor's failure says nothing about. Only a window with no layer
+    /// left becomes `NONE`. Dropping `LAYER` here would strand a usable layer
+    /// fallback permanently, because `unimportable` is sticky until the
+    /// compositor restarts and every later catalog message would drop it again.
+    fn sources_after_import_verdict(
+        &self,
+        window: WindowId,
+        advertised: CaptureSources,
+    ) -> CaptureSources {
+        if !self.unimportable.contains(&window) {
+            return advertised;
+        }
+        let layer_bound = self.layer_windows.values().any(|mapped| *mapped == window);
+        if layer_bound {
+            advertised.without(CaptureSources::COMPOSITOR)
+        } else {
+            CaptureSources::NONE
+        }
+    }
+
     /// Layer frames dropped because their sender had no window binding.
     #[allow(dead_code)] // Read by the attribution tests; the count is logged there.
     pub fn dropped_unknown_layer_pid(&self) -> u64 {
@@ -634,6 +657,13 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     #[allow(dead_code)] // Read by the binding tests; the heal is logged where it happens.
     pub fn healed_layer_bindings(&self) -> u64 {
         self.healed_layer_bindings
+    }
+
+    /// Layer windows a `LayerGone` retired because the layer was their selected
+    /// source, with or without a live session.
+    #[allow(dead_code)] // Read by the layer retraction test; the count is logged too.
+    pub fn retired_layer_windows(&self) -> u64 {
+        self.retired_layer_windows
     }
 
     /// Apply one event and return the bytes it produced.
@@ -912,10 +942,11 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                     // client is told CAPTURE_UNAVAILABLE while the catalog
                     // still offers the window, and its next catalog-driven
                     // re-subscribe fails the same way. `unimportable` keeps a
-                    // later `Changed` from restoring it.
+                    // later `Changed` from restoring it. A bound layer is a
+                    // different producer: only the compositor bit goes.
                     self.unimportable.insert(window);
                     if let Some(mut info) = self.host.window(window).cloned() {
-                        info.sources = CaptureSources::NONE;
+                        info.sources = self.sources_after_import_verdict(window, info.sources);
                         // The factory's next subscription must refuse too, or
                         // it would create an encoder over a store this host
                         // can no longer fill.
@@ -1031,8 +1062,9 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 if self.unimportable.contains(&info.id) {
                     // This host already proved it cannot import this window's
                     // buffers; a compositor that still says COMPOSITOR does not
-                    // change that until the compositor session restarts.
-                    info.sources = CaptureSources::NONE;
+                    // change that until the compositor session restarts. A
+                    // bound layer survives: its producer is unaffected.
+                    info.sources = self.sources_after_import_verdict(info.id, info.sources);
                 }
                 self.source_map
                     .set(info.id, info.sources, info.has_overlays);
@@ -1064,8 +1096,8 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 if self.unimportable.contains(&info.id) {
                     // See `Opened`: the importer's refusal outlives a
                     // compositor `Changed`; only a new compositor session can
-                    // clear it.
-                    info.sources = CaptureSources::NONE;
+                    // clear it. The layer bit is preserved when a pid is bound.
+                    info.sources = self.sources_after_import_verdict(info.id, info.sources);
                 }
                 // The factory's next subscription reads this, not the catalog
                 // directly: the catalog and the layer binding are two writers
@@ -1155,8 +1187,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 return Vec::new();
             }
             WindowIpc::LayerGone { window } => {
-                self.unbind_layer_window(window);
-                return Vec::new();
+                return self.on_layer_gone(window);
             }
             other => {
                 tracing::warn!(
@@ -1291,12 +1322,76 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         }
     }
 
+    /// End a layer session's wait when its binding is retracted.
+    ///
+    /// The binding is the producer. A session created on the `LAYER` branch
+    /// cannot receive another frame once the pid is gone, so it is retired and
+    /// its clients are told `CAPTURE_UNAVAILABLE`. When the catalog `Changed`
+    /// that says the layer left was lost, the entry still advertises `LAYER`;
+    /// a synthetic `WindowChanged` without it is emitted so a client does not
+    /// re-subscribe into the same refusal.
+    ///
+    /// A window with a live `COMPOSITOR` source is left alone: its sessions
+    /// were created on the compositor branch, which the layer retraction does
+    /// not affect. A duplicate `LayerGone` removed no binding and changes
+    /// nothing.
+    fn on_layer_gone(&mut self, window: WindowId) -> Vec<V4Output> {
+        let selected_layer = self.source_map.get(window).is_some_and(|entry| {
+            !entry.sources.contains(CaptureSources::COMPOSITOR)
+                && entry.sources.intersects(CaptureSources::LAYER)
+                && !entry.has_overlays
+        });
+        if !self.unbind_layer_window(window) {
+            return Vec::new();
+        }
+        if !selected_layer {
+            return Vec::new();
+        }
+
+        let clients = self.clients_watching(window);
+        let retired = self.host.retire_window(window);
+        self.retired_layer_windows += 1;
+        if let Some(store) = &self.frame_store {
+            store.remove(window);
+        }
+
+        let mut outputs: Vec<HostOutput> = Vec::new();
+        if let Some(mut info) = self.host.window(window).cloned()
+            && info.sources.intersects(CaptureSources::LAYER)
+        {
+            // The catalog never saw the layer leave. Publish the retraction so
+            // the client's catalog is not left offering a source with no
+            // publisher; the map has already lost the bit above.
+            info.sources = info.sources.without(CaptureSources::LAYER);
+            self.source_map
+                .set(info.id, info.sources, info.has_overlays);
+            outputs.extend(self.host.window_changed(info));
+        }
+        for client in clients {
+            outputs.push(HostOutput::Control {
+                client,
+                message: HostError::CaptureUnavailable.into_message(),
+            });
+        }
+
+        tracing::info!(
+            window,
+            retired,
+            retirements = self.retired_layer_windows,
+            "a layer binding left a window with no publisher; any sessions on it are retired"
+        );
+
+        let mut outputs: Vec<V4Output> = outputs.into_iter().filter_map(encode_output).collect();
+        outputs.extend(self.reconcile_requests());
+        outputs
+    }
+
     /// Forget every pid that named `window`.
     ///
     /// A retraction for a window with no binding is ignored: nescope only
     /// retracts a binding the hub was told about, so this is a duplicate rather
-    /// than a disagreement.
-    fn unbind_layer_window(&mut self, window: WindowId) {
+    /// than a disagreement. Returns whether a binding was actually removed.
+    fn unbind_layer_window(&mut self, window: WindowId) -> bool {
         let bound_before = self.layer_windows.len();
         self.layer_windows.retain(|_, mapped| *mapped != window);
         let removed = bound_before - self.layer_windows.len();
@@ -1305,6 +1400,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 window,
                 "ignoring a layer retraction for a window with no binding"
             );
+            false
         } else {
             // The producer is gone, so the source bit must go with it even if
             // the catalog `Changed` that says so was lost. A duplicate
@@ -1312,6 +1408,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             // newer binding's claim.
             self.source_map.set_layer(window, false);
             tracing::debug!(window, "retired a window's layer pid binding");
+            true
         }
     }
 
@@ -3169,8 +3266,13 @@ mod tests {
         let store: Arc<CompositorFrameStore> = Arc::new(CompositorFrameStore::new());
         let (commands, _seen) = RecordingCommands::new();
         let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, capture_format(), commands);
-        let catalog =
-            V4Host::new_with_catalog(factory, Arc::clone(&store), Box::new(NoFrames), config());
+        let catalog = V4Host::new_with_catalog(
+            factory,
+            Arc::clone(&store),
+            Box::new(NoFrames),
+            Arc::new(SourceMap::new()),
+            config(),
+        );
 
         let shared = catalog
             .frame_store()
@@ -3354,6 +3456,7 @@ mod tests {
             factory,
             Arc::clone(&store),
             Box::new(importer.clone()),
+            Arc::new(SourceMap::new()),
             V4HostConfig {
                 // Unused by a catalog host: its windows come from the
                 // compositor, not from this record.
@@ -3992,6 +4095,75 @@ mod tests {
         );
     }
 
+    /// An unimportable compositor buffer is not an unimportable window: when a
+    /// layer pid is still bound, the layer source survives the verdict and the
+    /// catalog/map advertise it instead of `NONE`.
+    #[test]
+    fn an_unimportable_compositor_keeps_a_bound_layer() {
+        let mut fixture = frame_host();
+        fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+                sources: CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+                has_overlays: false,
+                ..catalog_window(1, 1920, 1080)
+            })));
+        fixture.host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 1,
+            pid: 9001,
+        }));
+        subscribe_client(&mut fixture, 1);
+        fixture.importer.state.fail.store(true, Ordering::SeqCst);
+
+        for seq in 1..=3 {
+            fixture.host.handle(composer_event(1, seq, 1920, 1080));
+        }
+
+        assert_eq!(
+            fixture.host.session_count(),
+            0,
+            "the failed session is retired"
+        );
+        assert_eq!(
+            fixture.host.window(1).map(|info| info.sources),
+            Some(CaptureSources::LAYER),
+            "the compositor bit goes; the bound layer stays in the catalog"
+        );
+        assert_eq!(
+            fixture
+                .host
+                .source_map()
+                .get(1)
+                .expect("the window is still catalogued")
+                .sources,
+            CaptureSources::LAYER,
+            "the map keeps the layer source the factory can choose"
+        );
+
+        // nescope will keep advertising COMPOSITOR; the sticky verdict must not
+        // restore it, and must not take the layer with it.
+        fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
+                sources: CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+                ..catalog_window(1, 1920, 1080)
+            })));
+        assert_eq!(
+            fixture.host.window(1).map(|info| info.sources),
+            Some(CaptureSources::LAYER),
+            "a later Changed preserves the layer while the verdict stands"
+        );
+        assert_eq!(
+            fixture
+                .host
+                .source_map()
+                .get(1)
+                .expect("the window is still catalogued")
+                .sources,
+            CaptureSources::LAYER
+        );
+    }
+
     /// A logical resize can land after a client re-subscribed and before the
     /// first buffer of the new size. The session made for the old picture must
     /// still be retired from its profile, then the re-subscribe must succeed.
@@ -4180,6 +4352,64 @@ mod tests {
             fixture.host.source_map().get(1).is_none(),
             "a closed window's source statement must not outlive it"
         );
+    }
+
+    /// A `LayerGone` is the only signal left when the catalog `Changed` that
+    /// says the layer left was lost. The window's layer session must be
+    /// retired, its client told why, and the stale catalog bit withdrawn.
+    #[test]
+    fn a_layer_gone_retires_a_waiting_layer_session() {
+        let mut fixture = frame_host();
+        fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+                sources: CaptureSources::LAYER,
+                has_overlays: false,
+                ..catalog_window(1, 1920, 1080)
+            })));
+        fixture.host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 1,
+            pid: 7000,
+        }));
+        subscribe_client(&mut fixture, 1);
+        assert_eq!(fixture.host.session_count(), 1);
+
+        let outputs = fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::LayerGone { window: 1 }));
+
+        assert_eq!(
+            fixture.host.session_count(),
+            0,
+            "a layer session with no publisher must not be left waiting"
+        );
+        assert_eq!(
+            error_codes(&outputs),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "the client is told why its session ended"
+        );
+        assert_eq!(fixture.host.retired_layer_windows(), 1);
+        assert_eq!(
+            fixture.host.window(1).map(|info| info.sources),
+            Some(CaptureSources::NONE),
+            "the stale LAYER bit is withdrawn from the catalog"
+        );
+        assert_eq!(
+            fixture
+                .host
+                .source_map()
+                .get(1)
+                .expect("the entry stays until Closed")
+                .sources,
+            CaptureSources::NONE
+        );
+
+        // A duplicate retraction removes nothing and must not retire again.
+        let again = fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::LayerGone { window: 1 }));
+        assert!(again.is_empty(), "a duplicate retraction is quiet");
+        assert_eq!(fixture.host.retired_layer_windows(), 1);
     }
 
     /// A window whose only source is a layer behind overlays has no complete

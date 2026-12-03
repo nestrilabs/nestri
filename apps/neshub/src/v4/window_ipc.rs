@@ -647,7 +647,13 @@ mod tests {
 
     fn catalog_host() -> V4Host {
         let store = Arc::new(crate::v4::frame_store::CompositorFrameStore::new());
-        V4Host::new_with_catalog(AnyWindowFactory, store, Box::new(NoFrames), config())
+        V4Host::new_with_catalog(
+            AnyWindowFactory,
+            store,
+            Box::new(NoFrames),
+            Arc::new(crate::v4::hybrid_factory::SourceMap::new()),
+            config(),
+        )
     }
 
     /// A command sink that pretends the layer is listening.

@@ -296,26 +296,45 @@ impl PreEncodedFactory {
         }
     }
 
-    /// Add or replace `window`'s layer entry and return its existing slot.
+    /// Add or replace `window`'s layer entry and return its slot.
     ///
     /// This is how a window that opened after the host started gets a codec
     /// and a picture: the batch constructor cannot name what did not exist yet.
-    /// The slot is created on first registration and kept afterwards, so a
-    /// publisher holding it keeps writing into the slot the window's sessions
-    /// read. The codec and picture must come from the catalog's layer entry;
-    /// there is no default, because a wrong codec would attach a decoder to
-    /// bytes it cannot decode.
+    /// The codec and picture must come from the catalog's layer entry; there is
+    /// no default, because a wrong codec would attach a decoder to bytes it
+    /// cannot decode.
+    ///
+    /// An unchanged entry keeps its slot, so a publisher holding the handle
+    /// keeps writing into the cell the window's sessions read. A changed codec
+    /// or picture replaces the slot instead: the old frame belongs to the old
+    /// stream, and a publisher still holding the old handle must not be able to
+    /// refill the new one.
     pub fn register(&self, window: WindowId, codec_id: u16, format: CaptureFormat) -> EncodedSlot {
-        let replaced = self.entries().insert(window, (codec_id, format));
-        if replaced.is_some_and(|old| old != (codec_id, format)) {
+        let replaced = {
+            let mut entries = self.entries();
+            match entries.insert(window, (codec_id, format)) {
+                Some(old) => old != (codec_id, format),
+                None => false,
+            }
+        };
+
+        let mut slots = self.slots();
+        if replaced {
             tracing::warn!(
                 window,
                 codec_id,
-                "the layer entry for a window changed; a live session keeps the encoder it \
-                 was created with and must re-subscribe to use the new codec"
+                "the layer entry for a window changed; its old frame is dropped because a live \
+                 session keeps the encoder it was created with and must re-subscribe"
             );
+            // Replace the cell rather than clearing it in place. Clearing
+            // would leave a publisher's old handle pointed at the window's
+            // slot, and its next publish would hand the new codec's sessions a
+            // frame from the old one.
+            let fresh = EncodedSlot::new();
+            slots.insert(window, fresh.clone());
+            return fresh;
         }
-        self.slots().entry(window).or_default().clone()
+        slots.entry(window).or_default().clone()
     }
 
     /// Forget `window`'s layer entry and slot.
@@ -992,6 +1011,80 @@ mod tests {
                 Err(EncodeError::Refused { .. })
             ),
             "there is no slot for a window the capture loop never publishes"
+        );
+    }
+
+    /// A window whose layer changes codec is a new stream: the old slot's
+    /// picture must not reach a session created for the new codec, and a
+    /// publisher holding the old handle must not be able to refill it.
+    #[test]
+    fn re_registering_a_window_with_another_codec_replaces_its_slot() {
+        let (commands, _seen) = RecordingCommands::new();
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), commands);
+        let old_slot = factory
+            .slot(WINDOW)
+            .expect("the factory captures this window");
+        old_slot.publish(SEQ, encoded(true));
+        assert_eq!(
+            old_slot.newest(),
+            Some((SEQ, encoded(true))),
+            "the first entry has a frame to lose"
+        );
+
+        let fresh = factory.register(WINDOW, CODEC_ID_H265, format());
+
+        assert_eq!(
+            fresh.newest(),
+            None,
+            "a codec change must not keep the old codec's frame"
+        );
+        assert_eq!(
+            factory
+                .slot(WINDOW)
+                .expect("the window is still registered")
+                .newest(),
+            None,
+            "the window's slot is the replacement, not the old frame"
+        );
+
+        // A publisher that kept the old handle writes into the detached cell.
+        old_slot.publish(SEQ, encoded(true));
+        assert_eq!(
+            factory
+                .slot(WINDOW)
+                .expect("the window is still registered")
+                .newest(),
+            None,
+            "the old publisher cannot refill the new codec's slot"
+        );
+
+        assert!(
+            matches!(
+                factory.create(&profile(CODEC_ID_H264), WINDOW),
+                Err(EncodeError::Refused { .. })
+            ),
+            "the old codec's profile is refused after the entry changed"
+        );
+        let mut encoder = factory
+            .create(&profile(CODEC_ID_H265), WINDOW)
+            .expect("the new codec is accepted");
+        assert_eq!(
+            encoder
+                .encode(&captured_at(SEQ))
+                .expect("an empty slot idles"),
+            Vec::<EncodedFrame>::new(),
+            "the new codec has no frame until its own publisher writes one"
+        );
+
+        // An unchanged registration keeps the slot and its frame: a repeated
+        // `LayerStream` is not a new stream.
+        let same = factory.register(WINDOW, CODEC_ID_H265, format());
+        same.publish(SEQ, encoded(false));
+        let again = factory.register(WINDOW, CODEC_ID_H265, format());
+        assert_eq!(
+            again.newest(),
+            Some((SEQ, encoded(false))),
+            "an unchanged entry keeps the picture its publisher wrote"
         );
     }
 }
