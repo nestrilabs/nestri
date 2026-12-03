@@ -9,6 +9,7 @@
 use crate::dispatch_key;
 use crate::state::DEVICE_STATE;
 use ash::vk::{self, Handle};
+use nesprotocol::v4::layer_ipc::LayerSurfaceKey;
 use std::os::raw::c_void;
 use std::sync::atomic::Ordering;
 
@@ -141,6 +142,23 @@ pub fn is_current(tracked: Option<vk::SwapchainKHR>, swapchain: vk::SwapchainKHR
     swapchain != vk::SwapchainKHR::null() && tracked == Some(swapchain)
 }
 
+/// The tracked swapchain and its surface name after `destroyed` is destroyed.
+///
+/// Only the tracked swapchain's state is cleared. A retired swapchain is
+/// destroyed after its replacement is created and its images fetched; clearing
+/// on that destroy would leave the live swapchain with no name.
+pub(crate) fn after_destroy(
+    tracked: Option<vk::SwapchainKHR>,
+    layer_surface: Option<LayerSurfaceKey>,
+    destroyed: vk::SwapchainKHR,
+) -> (Option<vk::SwapchainKHR>, Option<LayerSurfaceKey>) {
+    if is_current(tracked, destroyed) {
+        (None, None)
+    } else {
+        (tracked, layer_surface)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkDestroySwapchainKHR(
     device: vk::Device,
@@ -156,14 +174,16 @@ pub unsafe extern "system" fn vkDestroySwapchainKHR(
         // capture, silently, until the next recreation.
         let mut current = ds.swapchain.lock().unwrap();
         if is_current(*current, swapchain) {
-            *current = None;
-            *ds.swapchain_images.lock().unwrap() = Vec::new();
             // The window belongs to the surface, not the swapchain, but the
             // catalog name is only useful while this layer captures this
             // swapchain. A replacement swapchain stores the name again from
             // its own `ci.surface`; one destroyed in passing must not outlive
             // it.
-            *ds.layer_surface.lock().unwrap() = None;
+            let (tracked, layer_surface) =
+                after_destroy(*current, *ds.layer_surface.lock().unwrap(), swapchain);
+            *current = tracked;
+            *ds.layer_surface.lock().unwrap() = layer_surface;
+            *ds.swapchain_images.lock().unwrap() = Vec::new();
         }
         drop(current);
         if let Some(destroy_fn) = ds.fp.destroy_swapchain_khr {
@@ -316,5 +336,29 @@ mod tests {
     fn nothing_is_current_once_the_tracked_one_is_gone() {
         assert!(!is_current(None, sc(1)));
         assert!(!is_current(None, vk::SwapchainKHR::null()));
+    }
+
+    fn key() -> nesprotocol::v4::layer_ipc::LayerSurfaceKey {
+        nesprotocol::v4::layer_ipc::LayerSurfaceKey {
+            kind: nesprotocol::v4::layer_ipc::LayerSurfaceKind::Wayland,
+            id: 3,
+        }
+    }
+
+    /// Destroying the tracked swapchain also ends the layer's claim on the
+    /// surface it presented to.
+    #[test]
+    fn destroying_the_tracked_swapchain_clears_the_layer_surface() {
+        assert_eq!(after_destroy(Some(sc(2)), Some(key()), sc(2)), (None, None));
+    }
+
+    /// A retired `oldSwapchain` is destroyed after its replacement is live;
+    /// that must not clear the replacement's surface name.
+    #[test]
+    fn destroying_a_retired_swapchain_keeps_the_layer_surface() {
+        assert_eq!(
+            after_destroy(Some(sc(2)), Some(key()), sc(1)),
+            (Some(sc(2)), Some(key()))
+        );
     }
 }

@@ -176,6 +176,9 @@ pub unsafe extern "system" fn vkDestroyInstance(
     instance: vk::Instance,
     p_allocator: *const vk::AllocationCallbacks,
 ) {
+    // The surface handles this instance owned die with it and may be reused by
+    // the next instance in this process; their names must not outlive it.
+    crate::layer_surface::forget_instance(instance);
     let key = unsafe { dispatch_key(instance.as_raw() as *const c_void) };
     if let Some((_, state)) = INSTANCE_STATE.remove(&key) {
         unsafe { (state.destroy_instance)(instance, p_allocator) };
