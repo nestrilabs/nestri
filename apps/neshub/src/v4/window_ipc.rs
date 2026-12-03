@@ -98,7 +98,16 @@ impl WindowIpcServer {
 
     /// Bind with an explicit trust rule, for the refusal-and-continue test.
     fn bind_with(path: &Path, trust: Box<dyn Fn(u32) -> bool + Send + Sync>) -> io::Result<Self> {
-        let _ = std::fs::remove_file(path);
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            // No stale socket is the normal case.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // A path that exists but cannot be unlinked is a configuration
+            // error, not "no compositor": `bind` would fail with EADDRINUSE
+            // over somebody else's socket, and serving an empty catalog would
+            // hide both facts.
+            Err(error) => return Err(error),
+        }
         // `SOCK_SEQPACKET` for message boundaries and `SCM_RIGHTS` delivered
         // with the message; non-blocking so the reactor owns the wait and a
         // stalled peer cannot hold the task.
@@ -127,13 +136,18 @@ impl WindowIpcServer {
         if bound != 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `fd` is a bound unix socket.
-        if unsafe { libc::listen(listener.as_raw_fd(), LISTEN_BACKLOG) } != 0 {
-            let error = io::Error::last_os_error();
+        // Set the mode on the socket inode *before* it can accept anything.
+        // `bind` creates the path with the process umask, so a chmod after
+        // `listen` would leave a window in which another local user could
+        // connect. (`fchmod` on the socket descriptor does not reach this
+        // filesystem inode; the path is the object that gets the mode.)
+        if let Err(error) = std::fs::set_permissions(path, PermissionsExt::from_mode(0o600)) {
             let _ = std::fs::remove_file(path);
             return Err(error);
         }
-        if let Err(error) = std::fs::set_permissions(path, PermissionsExt::from_mode(0o600)) {
+        // SAFETY: `fd` is a bound unix socket.
+        if unsafe { libc::listen(listener.as_raw_fd(), LISTEN_BACKLOG) } != 0 {
+            let error = io::Error::last_os_error();
             let _ = std::fs::remove_file(path);
             return Err(error);
         }
@@ -1317,6 +1331,29 @@ mod tests {
         assert_eq!(mode, 0o600, "the window IPC is not world-accessible");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A path that exists but cannot be unlinked is a configuration error.
+    ///
+    /// Serving an empty catalog instead would look exactly like "the compositor
+    /// has not connected yet" and hide a socket another process owns.
+    #[tokio::test]
+    async fn an_existing_path_that_cannot_be_unlinked_is_an_error() {
+        let path = scratch_path();
+        std::fs::create_dir(&path).expect("a directory at the socket path");
+        let error = match WindowIpcServer::bind(&path) {
+            Ok(_) => panic!("a directory cannot be unlinked, so bind must refuse"),
+            Err(error) => error,
+        };
+        assert!(
+            path.exists(),
+            "the bind refused; it did not remove the obstructing path"
+        );
+        assert!(
+            error.raw_os_error().is_some(),
+            "the refusal carries the OS reason the path could not be unlinked: {error:?}"
+        );
+        let _ = std::fs::remove_dir(&path);
     }
 
     /// An empty datagram is a malformed message, not the end of the

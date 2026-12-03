@@ -96,6 +96,15 @@ const CLOSE_UNREADABLE_CONTROL: u32 = 0x10;
 /// connection indefinitely.
 const WINDOW_IPC_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How often the server retries a window IPC message that failed to send.
+///
+/// A failed `BufferAck` is the only copy of the release for a held `wl_buffer`.
+/// Waiting for the next catalog event can mean waiting forever on a static
+/// window, so the idle loops wake on this interval and try again. Half a second
+/// bounds the extra hold a compositor stall can cause without making a healthy
+/// connection do any work.
+const WINDOW_IPC_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
 /// The application close code for a second client while one is already active.
 const CLOSE_BUSY: u32 = 0x11;
 
@@ -317,19 +326,29 @@ pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     /// retired after [`IMPORT_FAILURE_LIMIT`], so an unsupported modifier
     /// cannot leave a session holding an encoder slot over a frozen stream.
     import_streaks: BTreeMap<WindowId, u32>,
-    /// The last logical size the compositor reported for each window.
-    ///
-    /// nescope's catalog geometry is logical; the catalog this host publishes
-    /// is the committed buffer's pixel size. Keeping the logical size separately
-    /// is what lets a title/focus change update metadata without dragging a
-    /// scaled window's catalog back to its logical size.
-    logical_sizes: BTreeMap<WindowId, (u32, u32)>,
     /// The last committed buffer size per window, once one has arrived.
     ///
     /// This is the pixel size the catalog promises and encoders are made for.
-    /// It is cleared when the logical size changes (the next buffer re-
-    /// establishes it) and when the window closes or the compositor leaves.
+    /// It is cleared when the window closes or the compositor leaves; a catalog
+    /// message never discards it, because only a frame proves a new size.
     buffer_sizes: BTreeMap<WindowId, (u32, u32)>,
+    /// Buffer acknowledgements whose window IPC write failed, per window.
+    ///
+    /// An ack is the only thing that releases nescope's held `wl_buffer`. A
+    /// failed send used to drop it, which left that buffer held for the life of
+    /// the compositor session. Keeping the sequence here lets the next
+    /// reconcile — and the server's idle retry — deliver it again. Duplicates
+    /// are harmless: nescope only releases a hold whose sequence matches.
+    pending_acks: BTreeMap<WindowId, BTreeSet<u32>>,
+    /// Windows whose buffers this host gave up importing.
+    ///
+    /// Set after [`IMPORT_FAILURE_LIMIT`] consecutive failures and cleared only
+    /// when the compositor session ends. nescope keeps publishing `COMPOSITOR`
+    /// for the same buffers, so without this a later `Changed` would restore the
+    /// source, the client would re-subscribe, and the next frame would fail the
+    /// same way. A compositor restart is the only thing that can change the
+    /// importer's verdict here.
+    unimportable: BTreeSet<WindowId>,
 }
 
 impl V4Host<ImportedWindow> {
@@ -397,8 +416,9 @@ impl V4Host<ImportedWindow> {
             import_failures: 0,
             import_warned: BTreeSet::new(),
             import_streaks: BTreeMap::new(),
-            logical_sizes: BTreeMap::new(),
             buffer_sizes: BTreeMap::new(),
+            pending_acks: BTreeMap::new(),
+            unimportable: BTreeSet::new(),
         }
     }
 }
@@ -453,8 +473,9 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             import_failures: 0,
             import_warned: BTreeSet::new(),
             import_streaks: BTreeMap::new(),
-            logical_sizes: BTreeMap::new(),
             buffer_sizes: BTreeMap::new(),
+            pending_acks: BTreeMap::new(),
+            unimportable: BTreeSet::new(),
         }
     }
 
@@ -725,6 +746,23 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                     }
                     self.buffer_sizes.remove(&window);
                     self.import_streaks.remove(&window);
+                    // The source has to leave the mirrored catalog as well as
+                    // the sessions. nescope will keep saying `COMPOSITOR`
+                    // (nothing about the buffer changed), so without this the
+                    // client is told CAPTURE_UNAVAILABLE while the catalog
+                    // still offers the window, and its next catalog-driven
+                    // re-subscribe fails the same way. `unimportable` keeps a
+                    // later `Changed` from restoring it.
+                    self.unimportable.insert(window);
+                    if let Some(mut info) = self.host.window(window).cloned() {
+                        info.sources = CaptureSources::NONE;
+                        outputs.extend(
+                            self.host
+                                .window_changed(info)
+                                .into_iter()
+                                .filter_map(encode_output),
+                        );
+                    }
                     for client in clients {
                         outputs.extend(encode_output(HostOutput::Control {
                             client,
@@ -819,41 +857,39 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 }
                 // The catalog entry is the pixel size when a buffer has already
                 // established one; a repeated open must not replace it with the
-                // compositor's logical geometry unless the logical size moved.
-                if self
-                    .logical_sizes
-                    .insert(info.id, (info.width, info.height))
-                    .is_some_and(|previous| previous != (info.width, info.height))
-                {
-                    self.buffer_sizes.remove(&info.id);
-                    if let Some(store) = &self.frame_store {
-                        store.remove(info.id);
-                    }
-                } else if let Some(&(width, height)) = self.buffer_sizes.get(&info.id) {
+                // compositor's logical geometry. A real resize is established
+                // by the next frame, exactly as in `Changed`.
+                if let Some(&(width, height)) = self.buffer_sizes.get(&info.id) {
                     info.width = width;
                     info.height = height;
+                }
+                if self.unimportable.contains(&info.id) {
+                    // This host already proved it cannot import this window's
+                    // buffers; a compositor that still says COMPOSITOR does not
+                    // change that until the compositor session restarts.
+                    info.sources = CaptureSources::NONE;
                 }
                 self.compositor_windows.insert(info.id);
                 self.host.window_opened(info)
             }
             WindowIpc::Changed(mut info) => {
                 // nescope's `Changed` carries logical geometry. The catalog
-                // this host publishes is the buffer's pixel size, so a metadata
-                // change (title, focus) must preserve the known pixel size.
-                // Only a real logical-size change clears it, and the next buffer
-                // establishes the new one.
-                let previous = self.logical_sizes.get(&info.id).copied();
-                let logical_changed = previous != Some((info.width, info.height));
-                self.logical_sizes
-                    .insert(info.id, (info.width, info.height));
-                if logical_changed {
-                    self.buffer_sizes.remove(&info.id);
-                    if let Some(store) = &self.frame_store {
-                        store.remove(info.id);
-                    }
-                } else if let Some(&(width, height)) = self.buffer_sizes.get(&info.id) {
+                // this host publishes is the buffer's pixel size. A logical
+                // size change is metadata until a buffer of that size actually
+                // arrives: discarding the known pixel size here would broadcast
+                // the logical size, retire a session that is still correct and
+                // force a re-subscribe before there is anything new to show.
+                // Keep the pixel size and let `on_compositor_frame` establish
+                // the new one from the frame that proves it.
+                if let Some(&(width, height)) = self.buffer_sizes.get(&info.id) {
                     info.width = width;
                     info.height = height;
+                }
+                if self.unimportable.contains(&info.id) {
+                    // See `Opened`: the importer's refusal outlives a
+                    // compositor `Changed`; only a new compositor session can
+                    // clear it.
+                    info.sources = CaptureSources::NONE;
                 }
 
                 // A window that gains its compositor source after a session
@@ -902,10 +938,13 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 // longer knows. Forget the request here instead.
                 self.requested.remove(&window);
                 self.compositor_windows.remove(&window);
-                self.logical_sizes.remove(&window);
                 self.buffer_sizes.remove(&window);
                 self.import_streaks.remove(&window);
                 self.import_warned.retain(|(id, _)| *id != window);
+                self.unimportable.remove(&window);
+                // An ack for a closed window can no longer release anything;
+                // the compositor retired the id with the window.
+                self.pending_acks.remove(&window);
                 // A frame left in the store belongs to an image nobody can
                 // subscribe to any more; releasing it with the catalog entry
                 // keeps a later window with the same id from reading it.
@@ -947,7 +986,9 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         // fresh buffers: nothing keyed by the dead session's ids may survive.
         self.import_warned.clear();
         self.import_streaks.clear();
-        self.logical_sizes.clear();
+        // The new compositor is a new verdict: its buffers may be importable
+        // where the dead session's were not.
+        self.unimportable.clear();
         self.buffer_sizes.clear();
         let windows: Vec<WindowId> = std::mem::take(&mut self.compositor_windows)
             .into_iter()
@@ -966,8 +1007,10 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             );
         }
         // There is nobody to cancel to: the peer that would have received the
-        // cancels is the one that went away.
+        // cancels is the one that went away. The same is true of any ack that
+        // was waiting for a retry.
         self.requested.clear();
+        self.pending_acks.clear();
         outputs
     }
 
@@ -1013,7 +1056,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             })
             .map(|session| session.window)
             .collect();
-        let mut outputs = Vec::new();
+        let mut outputs = self.take_pending_acks();
         for window in wanted.difference(&self.requested) {
             outputs.push(V4Output::WindowIpc(WindowIpc::BufferRequest(*window)));
         }
@@ -1024,6 +1067,34 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         outputs
     }
 
+    /// Drain the acks whose send failed, as window IPC outputs.
+    ///
+    /// Draining is what makes the retry safe: a send that succeeds is done, and
+    /// a send that fails calls [`Self::window_message_undelivered`] again,
+    /// putting the sequence back. The caller must therefore pass these outputs
+    /// through that path, which is the only place a window IPC write happens.
+    fn take_pending_acks(&mut self) -> Vec<V4Output> {
+        let mut outputs = Vec::new();
+        for (window, sequences) in std::mem::take(&mut self.pending_acks) {
+            for seq in sequences {
+                outputs.push(V4Output::WindowIpc(WindowIpc::BufferAck { window, seq }));
+            }
+        }
+        outputs
+    }
+
+    /// Retry every window IPC message that did not reach the compositor.
+    ///
+    /// Called from the server's idle tick as well as from `handle`: a
+    /// compositor that stalls for longer than one event interval would
+    /// otherwise hold a `wl_buffer` until the next catalog change, which for a
+    /// static window may be never. Requests and cancels are left to the next
+    /// reconcile — they are rebuildable from the session set and re-asking on a
+    /// timer would only add work (and log lines) while no compositor is bound.
+    pub fn retry_window_messages(&mut self) -> Vec<V4Output> {
+        self.take_pending_acks()
+    }
+
     /// Record that one window IPC message did not reach the compositor.
     ///
     /// The request set is the host's statement about what the compositor has
@@ -1031,6 +1102,11 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     /// next reconcile, on the next host event, asks again. A cancel that did
     /// not leave stays in the set for the same reason, so the next reconcile
     /// sends it again. Idempotent on both sides, so a duplicate is harmless.
+    ///
+    /// An ack is different: it is not in a set the next reconcile can rebuild
+    /// from sessions, and nescope holds its `wl_buffer` until it arrives. The
+    /// failed sequence is kept per window and retried by
+    /// [`Self::retry_window_messages`].
     fn window_message_undelivered(&mut self, message: &WindowIpc) {
         match message {
             WindowIpc::BufferRequest(window) => {
@@ -1038,6 +1114,9 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             }
             WindowIpc::BufferCancel(window) => {
                 self.requested.insert(*window);
+            }
+            WindowIpc::BufferAck { window, seq } => {
+                self.pending_acks.entry(*window).or_default().insert(*seq);
             }
             _ => {}
         }
@@ -1341,17 +1420,25 @@ async fn send_to_compositor(window: Option<&WindowIpcServer>, message: &WindowIp
     }
 }
 
-/// Put every compositor message before any client-facing output.
+/// Put the messages that release a compositor resource before client output.
 ///
-/// The ack is what releases nescope's held buffer, and a client's control
-/// write can fail or time out and end the session. Sending the window IPC
-/// messages first means a stalled client cannot swallow an ack for a window
-/// other clients (or a later session) may depend on. The relative order within
-/// each group is kept.
+/// An ack releases nescope's held buffer and a cancel ends its export; a
+/// client's control write can fail or time out and end the session. Sending
+/// those two first means a stalled client cannot swallow them for a window
+/// other clients (or a later session) may depend on.
+///
+/// A `BufferRequest` is deliberately **not** hoisted. It is the consequence of
+/// a client's `Subscribe`, and moving it above `StreamAssigned` would tell the
+/// compositor to export for a stream the client has not been told exists yet.
+/// The relative order within each group is kept.
 fn window_messages_first(outputs: Vec<V4Output>) -> Vec<V4Output> {
-    let (mut window, client): (Vec<V4Output>, Vec<V4Output>) = outputs
-        .into_iter()
-        .partition(|output| matches!(output, V4Output::WindowIpc(_)));
+    let (mut window, client): (Vec<V4Output>, Vec<V4Output>) =
+        outputs.into_iter().partition(|output| {
+            matches!(
+                output,
+                V4Output::WindowIpc(WindowIpc::BufferAck { .. } | WindowIpc::BufferCancel(_))
+            )
+        });
     window.extend(client);
     window
 }
@@ -1521,6 +1608,8 @@ async fn serve<F: StoredFrame + 'static>(
     });
 
     let client = V4_CLIENT;
+    let mut retry = tokio::time::interval(WINDOW_IPC_RETRY_INTERVAL);
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let end = loop {
         tokio::select! {
             event = events.recv() => {
@@ -1557,6 +1646,16 @@ async fn serve<F: StoredFrame + 'static>(
                     outputs,
                 )
                 .await
+                {
+                    break end;
+                }
+            }
+            _ = retry.tick() => {
+                let outputs = host.retry_window_messages();
+                if outputs.is_empty() {
+                    continue;
+                }
+                if let Some(end) = write_outputs(connection, &mut send, window, host, outputs).await
                 {
                     break end;
                 }
@@ -1646,6 +1745,9 @@ impl<F: StoredFrame + 'static> V4Server<F> {
         let (connections, mut incoming) = mpsc::channel::<Connection>(8);
         let acceptor = tokio::spawn(accept_connections(endpoint.clone(), connections));
 
+        let mut retry = tokio::time::interval(WINDOW_IPC_RETRY_INTERVAL);
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         loop {
             // With no client connected the catalog still has to be mirrored:
             // the compositor may publish before anyone dials, and the next
@@ -1676,6 +1778,20 @@ impl<F: StoredFrame + 'static> V4Server<F> {
                     // source left, so there is nothing to serve.
                     None => break,
                 },
+                _ = retry.tick() => {
+                    // No client is connected, but a failed ack still has a
+                    // compositor to reach: retry it here so an idle window's
+                    // held buffer is not pinned until the next event.
+                    let outputs = host.retry_window_messages();
+                    for output in outputs {
+                        if let V4Output::WindowIpc(message) = output
+                            && !send_to_compositor(window.as_deref(), &message).await
+                        {
+                            host.window_message_undelivered(&message);
+                        }
+                    }
+                    continue;
+                }
             };
             let remote = connection.remote_id();
             tracing::info!(remote = %remote.fmt_short(), "v4 client connected");
@@ -3224,6 +3340,111 @@ mod tests {
         );
     }
 
+    /// A request is client-driven and must not overtake the assignment that
+    /// tells the client its stream exists.
+    #[test]
+    fn a_subscribe_request_follows_the_stream_assignment() {
+        use crate::v4::host::window_messages_first;
+
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        fixture.host.handle(control(envelope(&hello())));
+
+        let outputs = fixture
+            .host
+            .handle(control(envelope(&ControlMessage::Subscribe {
+                window: 1,
+                profile: profile(),
+            })));
+        let ordered = window_messages_first(outputs);
+        let assigned = ordered.iter().position(|output| match output {
+            V4Output::Control { bytes, .. } => {
+                matches!(decode(bytes), ControlMessage::StreamAssigned { .. })
+            }
+            _ => false,
+        });
+        let requested = ordered
+            .iter()
+            .position(|output| *output == V4Output::WindowIpc(WindowIpc::BufferRequest(1)));
+
+        assert!(assigned.is_some(), "the client is told its stream exists");
+        assert!(requested.is_some(), "the compositor is asked for a buffer");
+        assert!(
+            assigned < requested,
+            "StreamAssigned must be written before the request it caused"
+        );
+
+        // The resource-releasing messages are still hoisted above client
+        // output even when a request shares the batch.
+        let hoisted = vec![
+            V4Output::Control {
+                client: CLIENT,
+                bytes: Vec::new(),
+            },
+            V4Output::WindowIpc(WindowIpc::BufferRequest(1)),
+            V4Output::WindowIpc(WindowIpc::BufferAck { window: 1, seq: 9 }),
+        ];
+        assert_eq!(
+            window_messages_first(hoisted),
+            vec![
+                V4Output::WindowIpc(WindowIpc::BufferAck { window: 1, seq: 9 }),
+                V4Output::Control {
+                    client: CLIENT,
+                    bytes: Vec::new(),
+                },
+                V4Output::WindowIpc(WindowIpc::BufferRequest(1)),
+            ],
+            "only the ack moves ahead of client output; the request keeps its place"
+        );
+    }
+
+    /// A failed ack is not lost. The next reconcile and the server's idle
+    /// retry both offer it again, so a compositor stall of more than one send
+    /// timeout cannot pin a `wl_buffer` for the rest of the session.
+    #[test]
+    fn a_failed_ack_is_retried_until_it_reaches_the_compositor() {
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_client(&mut fixture, 1);
+
+        let outputs = fixture.host.handle(composer_event(1, 7, 1920, 1080));
+        assert_eq!(outputs.last(), Some(&ack(1, 7)));
+
+        // The write failed: `write_outputs` reports it exactly this way.
+        fixture
+            .host
+            .window_message_undelivered(&WindowIpc::BufferAck { window: 1, seq: 7 });
+
+        // The idle tick retries it.
+        let retry = fixture.host.retry_window_messages();
+        assert_eq!(
+            retry,
+            vec![ack(1, 7)],
+            "the failed ack is offered again on the idle path"
+        );
+        assert!(
+            fixture.host.retry_window_messages().is_empty(),
+            "a successful send drains the pending ack"
+        );
+
+        // A second failure is retried by the next reconcile, which every
+        // handled event runs.
+        fixture
+            .host
+            .window_message_undelivered(&WindowIpc::BufferAck { window: 1, seq: 7 });
+        let reconciled = fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::Primary(None)));
+        assert!(
+            reconciled.contains(&ack(1, 7)),
+            "the next reconcile resends the failed ack"
+        );
+        assert!(
+            fixture.host.retry_window_messages().is_empty(),
+            "the reconcile drained it after the successful retry"
+        );
+    }
+
     /// nescope's `Changed` carries logical geometry. A scaled window whose
     /// title or focus changes must keep the pixel size its buffer established.
     #[test]
@@ -3347,8 +3568,80 @@ mod tests {
         assert_eq!(fixture.host.session_count(), 0, "three failures retire it");
         assert_eq!(fixture.host.import_failures(), 3, "each failure is counted");
         assert!(fixture.host.requested_windows().is_empty());
+        assert_eq!(
+            fixture.host.window(1).map(|info| info.sources),
+            Some(CaptureSources::NONE),
+            "the mirrored catalog no longer offers a source it cannot import"
+        );
         let outputs = fixture.host.handle(composer_event(1, 4, 1920, 1080));
         assert_eq!(outputs, vec![ack(1, 4)], "later frames are only acked");
+    }
+
+    /// Giving up on a window is host-side and survives nescope's own view.
+    ///
+    /// nescope keeps publishing `COMPOSITOR` for the same buffer — nothing
+    /// about it changed — so a `Changed` must not restore the source, and a
+    /// client that reacts to the sourceless catalog must be refused rather than
+    /// looped through another subscription. Only a new compositor session
+    /// clears the verdict.
+    #[test]
+    fn an_unimportable_window_stays_sourceless_until_the_compositor_restarts() {
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_client(&mut fixture, 1);
+        fixture.importer.state.fail.store(true, Ordering::SeqCst);
+
+        for seq in 1..=3 {
+            fixture.host.handle(composer_event(1, seq, 1920, 1080));
+        }
+        assert_eq!(
+            fixture.host.window(1).map(|info| info.sources),
+            Some(CaptureSources::NONE)
+        );
+
+        // The compositor's next full record still says it can supply the
+        // window. The host has already proved it cannot import it.
+        let outputs = fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::Changed(catalog_window(
+                1, 1920, 1080,
+            ))));
+        assert_eq!(
+            fixture.host.window(1).map(|info| info.sources),
+            Some(CaptureSources::NONE),
+            "a later Changed does not restore a source the importer refused"
+        );
+        assert!(
+            !outputs
+                .iter()
+                .any(|output| matches!(output, V4Output::WindowIpc(WindowIpc::BufferRequest(1)))),
+            "an unimportable window is never requested again"
+        );
+
+        // A client following the catalog change re-subscribes; that must be a
+        // typed refusal, not a session that never receives a frame.
+        let refused = fixture
+            .host
+            .handle(control(envelope(&ControlMessage::Subscribe {
+                window: 1,
+                profile: profile_at(1920, 1080),
+            })));
+        assert_eq!(
+            error_codes(&refused),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "the catalog change is actionable: the client is told why"
+        );
+        assert_eq!(fixture.host.session_count(), 0);
+
+        // A restart is a new importer verdict: the same id may be opened with
+        // its source again.
+        fixture.host.handle(V4Event::CompositorGone);
+        open(&mut fixture, 1, 1920, 1080);
+        assert_eq!(
+            fixture.host.window(1).map(|info| info.sources),
+            Some(CaptureSources::COMPOSITOR),
+            "a compositor restart clears the unimportable verdict"
+        );
     }
 
     /// A logical resize can land after a client re-subscribed and before the
@@ -3381,7 +3674,10 @@ mod tests {
         assert_eq!(fixture.host.session_count(), 1);
 
         // A logical resize to 1024 lands before the first 1280 buffer. The
-        // catalog follows it; the 1280 session is not silently kept.
+        // catalogue keeps the pixel size of the last frame, because a logical
+        // size is metadata until a buffer of that size proves it. The 1280
+        // session is therefore not churned before there is anything new to
+        // show.
         fixture
             .host
             .handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
@@ -3389,14 +3685,25 @@ mod tests {
             })));
         assert_eq!(
             fixture.host.window(1).map(|info| (info.width, info.height)),
-            Some((1024, 576))
+            Some((1280, 720)),
+            "a metadata-only logical change does not discard the known pixel size"
+        );
+        assert_eq!(
+            fixture.host.session_count(),
+            1,
+            "the 1280 session is still correct for the picture on screen"
         );
 
         let outputs = fixture.host.handle(composer_event(1, 3, 1024, 576));
         assert_eq!(
             fixture.host.session_count(),
             0,
-            "the 1280 profile is retired against the 1024 buffer"
+            "the 1280 profile is retired when the 1024 buffer proves the new size"
+        );
+        assert_eq!(
+            fixture.host.window(1).map(|info| (info.width, info.height)),
+            Some((1024, 576)),
+            "the frame establishes the new pixel size"
         );
         assert_eq!(videos(&outputs), 0);
         assert_eq!(outputs.last(), Some(&ack(1, 3)));

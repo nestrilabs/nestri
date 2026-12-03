@@ -67,6 +67,50 @@ use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 use crate::catalog::{CatalogChange, WindowCatalogState, WindowKey, WindowMeta};
 use crate::state::NescopeState;
 
+/// The compositor actions a hub message performs.
+///
+/// Extracted so the socket reader's dispatch is testable without a live
+/// `NescopeState` (which needs a Wayland display and a mapped window). The
+/// production implementation is the only one that touches a `Window`; the test
+/// records which calls a datagram produced.
+pub(crate) trait HubWindowTarget {
+    /// The hub asked for this window's buffers.
+    fn request_buffer(&mut self, window: WindowId);
+    /// Offer the buffer the window already shows, so an idle window is not
+    /// left waiting for another commit before it can stream.
+    fn offer_committed_buffer(&mut self, window: WindowId);
+    /// The hub no longer wants this window's buffers.
+    fn cancel_buffer(&mut self, window: WindowId);
+    /// The hub finished with one exported frame. Returns whether it named a
+    /// frame this compositor was holding.
+    fn acknowledge_buffer(&mut self, window: WindowId, seq: u32) -> bool;
+    /// The connection is gone: no request or hold may outlive it.
+    fn disconnect(&mut self);
+}
+
+impl HubWindowTarget for NescopeState {
+    fn request_buffer(&mut self, window: WindowId) {
+        self.record_buffer_request(window);
+    }
+
+    fn offer_committed_buffer(&mut self, window: WindowId) {
+        self.publish_existing_buffer(window);
+    }
+
+    fn cancel_buffer(&mut self, window: WindowId) {
+        self.window_export.cancel(window);
+    }
+
+    fn acknowledge_buffer(&mut self, window: WindowId, seq: u32) -> bool {
+        self.window_export.ack(window, seq)
+    }
+
+    fn disconnect(&mut self) {
+        self.window_export.cancel_all();
+        self.catalog.disconnect();
+    }
+}
+
 // ── The socket ─────────────────────────────────────────────────
 
 /// A connected `SOCK_SEQPACKET` socket to the hub's window IPC.
@@ -735,7 +779,7 @@ const MAX_DATAGRAMS_PER_WAKEUP: usize = 64;
 /// connection, a socket error, or a datagram this build refuses. The reader
 /// and the send path are both dropped; the catalog keeps every window and the
 /// compositor keeps running, exactly as it does when the hub was never there.
-pub fn service_window_ipc(socket: &UnixDatagram, state: &mut NescopeState) -> PostAction {
+pub fn service_window_ipc<S: HubWindowTarget>(socket: &UnixDatagram, state: &mut S) -> PostAction {
     let mut buf = vec![0u8; MAX_WINDOW_IPC];
     let mut drained = 0usize;
     loop {
@@ -757,15 +801,21 @@ pub fn service_window_ipc(socket: &UnixDatagram, state: &mut NescopeState) -> Po
                         // exports nothing for a window whose `sources` is
                         // `NONE`; deciding here as well would mean a request
                         // that arrives one commit too early is lost for good.
-                        state.window_export.request(window);
+                        //
+                        // A window that has already committed does not wait
+                        // for another commit: offering the buffer it shows now
+                        // is what lets an idle terminal or a paused game stream
+                        // at all.
+                        state.request_buffer(window);
+                        state.offer_committed_buffer(window);
                         tracing::debug!(window, "window IPC: buffer export requested");
                     }
                     WindowIpc::BufferCancel(window) => {
-                        state.window_export.cancel(window);
+                        state.cancel_buffer(window);
                         tracing::debug!(window, "window IPC: buffer export cancelled");
                     }
                     WindowIpc::BufferAck { window, seq } => {
-                        if state.window_export.ack(window, seq) {
+                        if state.acknowledge_buffer(window, seq) {
                             tracing::trace!(window, seq, "window IPC: frame acknowledged");
                         }
                     }
@@ -790,8 +840,7 @@ pub fn service_window_ipc(socket: &UnixDatagram, state: &mut NescopeState) -> Po
                 // Requests and holds must go with the connection: a hold whose
                 // ack can never arrive would pin a client's buffer, and the
                 // client would block in `wl_buffer` reuse for the session.
-                state.window_export.cancel_all();
-                state.catalog.disconnect();
+                state.disconnect();
                 return PostAction::Remove;
             }
         }
@@ -1195,6 +1244,92 @@ mod catalog_tests {
         assert!(
             WindowIpcClient::connect(&path).is_err(),
             "a hub that is not listening must be a plain error"
+        );
+    }
+
+    /// One end for the compositor's reader, one for the hub writing to it.
+    fn seqpacket_pair() -> (UnixDatagram, UnixDatagram) {
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` holds two integers for `socketpair` to fill.
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                    0,
+                    fds.as_mut_ptr(),
+                )
+            },
+            0,
+            "socketpair: {}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: both descriptors were just created for this test.
+        unsafe {
+            (
+                UnixDatagram::from_raw_fd(fds[0]),
+                UnixDatagram::from_raw_fd(fds[1]),
+            )
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingTarget {
+        calls: Vec<(&'static str, WindowId, Option<u32>)>,
+    }
+
+    impl HubWindowTarget for RecordingTarget {
+        fn request_buffer(&mut self, window: WindowId) {
+            self.calls.push(("request", window, None));
+        }
+
+        fn offer_committed_buffer(&mut self, window: WindowId) {
+            self.calls.push(("offer", window, None));
+        }
+
+        fn cancel_buffer(&mut self, window: WindowId) {
+            self.calls.push(("cancel", window, None));
+        }
+
+        fn acknowledge_buffer(&mut self, window: WindowId, seq: u32) -> bool {
+            self.calls.push(("ack", window, Some(seq)));
+            true
+        }
+
+        fn disconnect(&mut self) {
+            self.calls.push(("disconnect", 0, None));
+        }
+    }
+
+    /// A request must also offer the buffer the window already shows: without
+    /// that second step a static window never commits again and the hub waits
+    /// forever for a frame that is already on screen.
+    #[test]
+    fn a_buffer_request_records_the_request_and_offers_the_committed_buffer() {
+        let (reader, hub) = seqpacket_pair();
+        let mut target = RecordingTarget::default();
+
+        send_window_ipc(&hub, &WindowIpc::BufferRequest(7), &[]).expect("the hub writes a request");
+        assert_eq!(
+            service_window_ipc(&reader, &mut target),
+            PostAction::Continue
+        );
+        assert_eq!(
+            target.calls,
+            vec![("request", 7, None), ("offer", 7, None)],
+            "the request is recorded and the current buffer is offered in the same datagram"
+        );
+
+        send_window_ipc(&hub, &WindowIpc::BufferCancel(7), &[]).expect("cancel");
+        send_window_ipc(&hub, &WindowIpc::BufferAck { window: 7, seq: 3 }, &[]).expect("ack");
+        assert_eq!(
+            service_window_ipc(&reader, &mut target),
+            PostAction::Continue
+        );
+        assert_eq!(
+            target.calls[2..],
+            [("cancel", 7, None), ("ack", 7, Some(3))],
+            "the other hub messages keep their meaning"
         );
     }
 }

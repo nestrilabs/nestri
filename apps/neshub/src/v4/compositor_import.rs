@@ -826,6 +826,16 @@ fn bind_imported_memory(
     if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
         // SAFETY: the memory was allocated and is not bound.
         unsafe { device.free_memory(memory, None) };
+        // The duplicate handed to Vulkan above is deliberately not closed; see
+        // the comment there. Count it so the leak is not invisible: a driver
+        // that fails this call on every frame would otherwise leak one fd per
+        // attempt with nothing but the error line to show for it.
+        let leaked = LEAKED_PLANE_FDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        tracing::warn!(
+            call = "vkBindImageMemory",
+            leaked_plane_fds = leaked,
+            "binding imported DMA-BUF memory failed; the duplicated plane fd is leaked by design"
+        );
         return Err(ImportError::Vulkan {
             call: "vkBindImageMemory",
             error: error.to_string(),
@@ -833,6 +843,14 @@ fn bind_imported_memory(
     }
     Ok(memory)
 }
+
+/// How many duplicated plane fds this process deliberately leaked after a
+/// failed `vkBindImageMemory`.
+///
+/// Diagnostics only: the descriptors cannot be closed safely because at least
+/// one driver takes ownership before failing, so the count is what makes the
+/// leak observable. It never decreases.
+static LEAKED_PLANE_FDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Counts `vkCreateImage` attempts so the refusal and fence tests can prove
 /// that a refused frame never reaches the creation call.

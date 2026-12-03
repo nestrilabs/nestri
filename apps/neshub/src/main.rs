@@ -147,13 +147,10 @@ struct Args {
     gamepad_ipc: PathBuf,
 
     /// Path for the compositor window IPC (nescope → neshub). neshub listens;
-    /// the compositor dials out and publishes its catalog here.
-    #[arg(
-        long,
-        env = "NESTRI_WINDOW_IPC",
-        default_value = "/tmp/nestri-window.sock"
-    )]
-    window_ipc: PathBuf,
+    /// the compositor dials out and publishes its catalog here. Defaults to
+    /// `$XDG_RUNTIME_DIR/nestri-window.sock`; `/tmp` only when that is unset.
+    #[arg(long, env = "NESTRI_WINDOW_IPC")]
+    window_ipc: Option<PathBuf>,
 
     /// Socket nescope sends screenshots on. neshub listens; nescope dials out.
     #[arg(
@@ -174,6 +171,23 @@ const DEFAULT_MAX_BITRATE_KBPS: u32 = 4_000;
 
 /// The video socket when neither the hub nor the layer was configured.
 const DEFAULT_VIDEO_IPC: &str = "/tmp/nestri-video.sock";
+
+/// The compositor window IPC socket when nothing named one.
+///
+/// `$XDG_RUNTIME_DIR` is the per-user, per-login location a socket belongs in;
+/// `/tmp` is only for a process without one. Both nescope and neshub use this
+/// rule, so their defaults agree without either having to be told the path.
+fn default_window_socket() -> PathBuf {
+    window_socket_in(std::env::var_os("XDG_RUNTIME_DIR"))
+}
+
+/// [`default_window_socket`] with the environment injected, for the test.
+fn window_socket_in(runtime_dir: Option<std::ffi::OsString>) -> PathBuf {
+    match runtime_dir {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("nestri-window.sock"),
+        _ => PathBuf::from("/tmp/nestri-window.sock"),
+    }
+}
 
 /// How many pixelforge encoders a host holds with nobody's setting.
 ///
@@ -411,10 +425,15 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
     );
 
     let (events, events_rx) = tokio::sync::mpsc::channel::<V4Event>(64);
-    // The compositor's catalog socket. A missing or unbindable path is not
-    // fatal — `neshub` serves an empty catalog and accepts a compositor later
-    // — but it is worth saying, because no window will ever be advertised.
-    let window_socket = args.window_ipc.clone();
+    // The compositor's catalog socket. A missing compositor is not a failure:
+    // bind creates the path and the catalog stays empty until one dials. A
+    // path that exists and cannot be removed is different — silently serving an
+    // empty catalog would look like "no windows" instead of a configuration
+    // error, so it ends startup.
+    let window_socket = args
+        .window_ipc
+        .clone()
+        .unwrap_or_else(default_window_socket);
     let window = match WindowIpcServer::bind(&window_socket) {
         Ok(server) => {
             let server = Arc::new(server);
@@ -426,17 +445,12 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
             Some((server, reader))
         }
         Err(error) => {
-            tracing::warn!(
-                socket = %window_socket.display(),
-                "window IPC unavailable ({error}); serving an empty catalog"
-            );
-            None
+            return Err(anyhow::Error::new(error).context(format!(
+                "bind the compositor window IPC at {}",
+                window_socket.display()
+            )));
         }
     };
-    // Held for the life of the host. The reader also holds a sender; this one
-    // keeps the channel open when the socket could not be bound, so the server
-    // still accepts clients into an (empty) catalog instead of exiting.
-    let _events = events;
 
     let builder = iroh::Endpoint::builder(presets::N0)
         .alpns(vec![ALPN_V4.to_vec()])
@@ -519,10 +533,13 @@ async fn run_v4_layer(args: Args, max_encoders: usize) -> Result<()> {
     );
 
     let (events, events_rx) = tokio::sync::mpsc::channel::<V4Event>(64);
-    // The compositor's catalog socket. A missing or unbindable path is not
-    // fatal — `neshub` serves an empty catalog and accepts a compositor later
-    // — but it is worth saying, because no window will ever be advertised.
-    let window_socket = args.window_ipc.clone();
+    // Same rule as the compositor path: a missing compositor is an empty
+    // catalog, but a path that cannot be unlinked or bound is a configuration
+    // error that must not masquerade as "no windows".
+    let window_socket = args
+        .window_ipc
+        .clone()
+        .unwrap_or_else(default_window_socket);
     let window = match WindowIpcServer::bind(&window_socket) {
         Ok(server) => {
             let server = Arc::new(server);
@@ -534,11 +551,10 @@ async fn run_v4_layer(args: Args, max_encoders: usize) -> Result<()> {
             Some((server, reader))
         }
         Err(error) => {
-            tracing::warn!(
-                socket = %window_socket.display(),
-                "window IPC unavailable ({error}); serving an empty catalog"
-            );
-            None
+            return Err(anyhow::Error::new(error).context(format!(
+                "bind the compositor window IPC at {}",
+                window_socket.display()
+            )));
         }
     };
     // Kept for shutdown: the loop binds this path, so cleanup must remove the
@@ -1079,5 +1095,29 @@ mod tests {
             fill_pyrowave_packet_size(&mut sent, Some(1440));
             assert_eq!(sent, cmd);
         }
+    }
+}
+
+#[cfg(test)]
+mod window_socket_tests {
+    use super::window_socket_in;
+
+    /// The hub and the compositor must agree on the default path without an
+    /// explicit flag; a per-user runtime directory is the shared place.
+    #[test]
+    fn the_window_socket_defaults_to_the_runtime_directory() {
+        assert_eq!(
+            window_socket_in(Some("/run/user/1000".into())),
+            std::path::PathBuf::from("/run/user/1000/nestri-window.sock")
+        );
+        assert_eq!(
+            window_socket_in(None),
+            std::path::PathBuf::from("/tmp/nestri-window.sock")
+        );
+        assert_eq!(
+            window_socket_in(Some("".into())),
+            std::path::PathBuf::from("/tmp/nestri-window.sock"),
+            "an empty variable names no runtime directory"
+        );
     }
 }

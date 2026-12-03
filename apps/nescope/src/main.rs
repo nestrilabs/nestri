@@ -19,7 +19,7 @@
 //!   --frame-callback-hz <N>  wl_surface.frame cadence [default: 1000]
 //!   --hdr            Enable HDR colour management (wp_color_manager_v1)
 //!   --socket <NAME>  Wayland socket name [default: nescope-0]
-//!   --window-ipc <PATH>  Hub window IPC socket [default: /tmp/nestri-window.sock]
+//!   --window-ipc <PATH>  Hub window IPC socket [default: $XDG_RUNTIME_DIR/nestri-window.sock]
 //! ```
 //!
 //! # Environment variables
@@ -169,12 +169,11 @@ struct Args {
     /// published here for `neshub`. Nothing listens until the hub is up, and
     /// that is not an error: one warning is logged and the compositor runs
     /// with catalog publishing off.
-    #[arg(
-        long,
-        env = "NESCOPE_WINDOW_IPC",
-        default_value = "/tmp/nestri-window.sock"
-    )]
-    window_ipc: String,
+    ///
+    /// Defaults to `$XDG_RUNTIME_DIR/nestri-window.sock`; only a process with
+    /// no `XDG_RUNTIME_DIR` falls back to `/tmp`.
+    #[arg(long, env = "NESCOPE_WINDOW_IPC")]
+    window_ipc: Option<std::path::PathBuf>,
 
     // There is no `--screenshot-ipc`. The path it named is commented out below,
     // and an option that is accepted and does nothing is worse than one that is
@@ -213,12 +212,35 @@ struct Args {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// The hub's window IPC socket when neither the flag nor the environment named
+/// one.
+///
+/// A per-user runtime directory is the right place for a socket: it is private
+/// to the user, cleaned up with the login session, and shared by both processes
+/// without either having to guess a path. `/tmp` is only the fallback for a
+/// process that has no `XDG_RUNTIME_DIR` at all.
+fn default_window_socket() -> std::path::PathBuf {
+    window_socket_in(std::env::var_os("XDG_RUNTIME_DIR"))
+}
+
+/// [`default_window_socket`] with the environment injected, for the test.
+fn window_socket_in(runtime_dir: Option<std::ffi::OsString>) -> std::path::PathBuf {
+    match runtime_dir {
+        Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir).join("nestri-window.sock"),
+        _ => std::path::PathBuf::from("/tmp/nestri-window.sock"),
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
     let args = Args::parse();
+    let window_ipc = args
+        .window_ipc
+        .clone()
+        .unwrap_or_else(default_window_socket);
     tracing::info!(
         "nescope {}×{}@{}fps hdr={} socket={}",
         args.width,
@@ -341,21 +363,20 @@ fn main() {
     // The same connection carries the hub's requests back: `BufferRequest`,
     // `BufferCancel` and `BufferAck`. Its read half becomes a calloop source
     // below, so they are read with the compositor rather than on a thread.
-    let (catalog, window_ipc_reader) =
-        match WindowIpcClient::connect(std::path::Path::new(&args.window_ipc)) {
-            Ok(client) => {
-                tracing::info!("Connected to window IPC socket: {}", args.window_ipc);
-                let reader = client.reader();
-                (CatalogPublisher::with_sink(Some(client)), Some(reader))
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Window IPC socket {} unavailable ({e}) — catalog publishing disabled",
-                    args.window_ipc
-                );
-                (CatalogPublisher::disabled(), None)
-            }
-        };
+    let (catalog, window_ipc_reader) = match WindowIpcClient::connect(&window_ipc) {
+        Ok(client) => {
+            tracing::info!("Connected to window IPC socket: {}", window_ipc.display());
+            let reader = client.reader();
+            (CatalogPublisher::with_sink(Some(client)), Some(reader))
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Window IPC socket {} unavailable ({e}) — catalog publishing disabled",
+                window_ipc.display()
+            );
+            (CatalogPublisher::disabled(), None)
+        }
+    };
 
     // ── Compositor state ──────────────────────────────────────────────────
     let (mut state, _input_tx) = NescopeState::new(
@@ -871,5 +892,29 @@ fn kill_all_children_sigkill() {
                 libc::kill(child_pid, libc::SIGKILL);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_socket_in;
+
+    /// The default socket lives in the per-user runtime directory; `/tmp` is
+    /// only for a process that has no `XDG_RUNTIME_DIR`.
+    #[test]
+    fn the_window_socket_defaults_to_the_runtime_directory() {
+        assert_eq!(
+            window_socket_in(Some("/run/user/1000".into())),
+            std::path::PathBuf::from("/run/user/1000/nestri-window.sock")
+        );
+        assert_eq!(
+            window_socket_in(None),
+            std::path::PathBuf::from("/tmp/nestri-window.sock")
+        );
+        assert_eq!(
+            window_socket_in(Some("".into())),
+            std::path::PathBuf::from("/tmp/nestri-window.sock"),
+            "an empty variable names no runtime directory"
+        );
     }
 }

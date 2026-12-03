@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use calloop::channel::Sender;
 use nesprotocol::v4::control::CaptureSources;
+use nesprotocol::v4::ids::WindowId;
 use smithay::desktop::utils::{
     OutputPresentationFeedback, send_frames_surface_tree,
     surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
@@ -601,6 +602,42 @@ impl NescopeState {
         self.catalog.set_sources(&identity, CaptureSources::NONE);
     }
 
+    /// The mapped window the catalog gave `id`, if any.
+    ///
+    /// The catalog is keyed by [`WindowIdentity`] and the wire by [`WindowId`];
+    /// this is the one reverse lookup, over the windows currently in the space.
+    pub(crate) fn window_by_id(&self, id: WindowId) -> Option<Window> {
+        self.space
+            .elements()
+            .find(|window| {
+                identity_of(window).and_then(|identity| self.catalog.window_id(&identity))
+                    == Some(id)
+            })
+            .cloned()
+    }
+
+    /// Record the hub's request for `id`.
+    pub(crate) fn record_buffer_request(&mut self, id: WindowId) {
+        self.window_export.request(id);
+    }
+
+    /// Offer the buffer the window already shows, without waiting for a commit.
+    ///
+    /// A commit is what normally drives [`publish_committed_buffer`], but a
+    /// window that is idle — a terminal waiting for input, a paused game — may
+    /// not commit again for minutes. The request is the only moment the
+    /// compositor learns somebody wants this window, so the buffer already
+    /// committed is offered here: the source cache answers without an ioctl
+    /// when it is the same buffer, and a window with no buffer or no usable
+    /// source simply waits for its next commit.
+    pub(crate) fn publish_existing_buffer(&mut self, id: WindowId) -> bool {
+        let Some(window) = self.window_by_id(id) else {
+            return false;
+        };
+        self.publish_committed_buffer(&window);
+        true
+    }
+
     /// Re-read a window's committed buffer, publish its sources, and export one
     /// frame when the hub has asked for that window.
     ///
@@ -1121,6 +1158,38 @@ fn intern_atom(
         })
 }
 
+/// The DMA-BUF format/modifier pairs advertised to every Wayland client.
+///
+/// Only [`Modifier::Linear`], deliberately. Tiled or vendor-specific modifiers
+/// would hard-code one GPU's values into a list every client sees, and the hub
+/// imports only linear buffers: advertising anything else would let a client
+/// commit a buffer the compositor would then have to refuse, which turns a
+/// source into a `NONE` catalog entry after the fact. `LINEAR` is universally
+/// supported and is what the import path can actually carry.
+fn dmabuf_formats() -> Vec<smithay::backend::allocator::Format> {
+    use std::iter::once;
+
+    use smithay::backend::allocator::{Format, Fourcc, Modifier};
+
+    // alpha spelling, opaque spelling
+    const PAIRS: &[(Fourcc, Fourcc)] = &[
+        (Fourcc::Argb8888, Fourcc::Xrgb8888),
+        (Fourcc::Abgr8888, Fourcc::Xbgr8888),
+        (Fourcc::Abgr2101010, Fourcc::Xbgr2101010),
+        (Fourcc::Argb2101010, Fourcc::Xrgb2101010),
+        (Fourcc::Abgr16161616f, Fourcc::Xbgr16161616f),
+    ];
+
+    PAIRS
+        .iter()
+        .flat_map(|&(alpha, opaque)| once(alpha).chain(once(opaque)))
+        .map(|code| Format {
+            code,
+            modifier: Modifier::Linear,
+        })
+        .collect()
+}
+
 /// Register the `zwp_linux_dmabuf_v1` global.
 ///
 /// nescope does not render into DMA-BUFs itself, but XWayland needs DRI3
@@ -1159,36 +1228,7 @@ where
     // the requested VkFormat against the driver's own surface list and refuses
     // the swapchain outright if it is absent. So the colour space and the pixel
     // format come from two different places, and HDR needs both.
-    let formats = {
-        use std::iter::once;
-
-        // Only LINEAR and INVALID, deliberately. Naming a driver's tiled
-        // modifiers here would mean hard-coding one vendor's values into a list
-        // sent to every client, and it buys nothing: INVALID leaves the choice
-        // of tiling to the driver, which picks its own optimal layout, and
-        // LINEAR is universally supported as the fallback. Measured on RDNA4 --
-        // adding that vendor's eight tiled modifiers changes neither the
-        // formats a client is offered nor whether an HDR swapchain is created.
-        //
-        // alpha spelling, opaque spelling
-        const PAIRS: &[(Fourcc, Fourcc)] = &[
-            (Fourcc::Argb8888, Fourcc::Xrgb8888),
-            (Fourcc::Abgr8888, Fourcc::Xbgr8888),
-            (Fourcc::Abgr2101010, Fourcc::Xbgr2101010),
-            (Fourcc::Argb2101010, Fourcc::Xrgb2101010),
-            (Fourcc::Abgr16161616f, Fourcc::Xbgr16161616f),
-        ];
-
-        PAIRS
-            .iter()
-            .flat_map(|&(alpha, opaque)| once(alpha).chain(once(opaque)))
-            .flat_map(|code| {
-                once(Modifier::Linear)
-                    .chain(once(Modifier::Invalid))
-                    .map(move |modifier| Format { code, modifier })
-            })
-            .collect::<Vec<_>>()
-    };
+    let formats = dmabuf_formats();
 
     let mut dmabuf_state = DmabufState::new();
 
@@ -1233,4 +1273,51 @@ where
 
     let global = dmabuf_state.create_global::<D>(display, formats.iter().copied());
     (dmabuf_state, global)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dmabuf_formats;
+    use smithay::backend::allocator::{Fourcc, Modifier};
+
+    /// The feedback is a promise: only a modifier the hub can import may be
+    /// offered. `DRM_FORMAT_MOD_INVALID` is refused by the import path, so a
+    /// client that selected it would produce a window the catalog has to retract.
+    #[test]
+    fn the_dmabuf_feedback_offers_only_linear_modifiers() {
+        let formats = dmabuf_formats();
+
+        assert!(!formats.is_empty(), "a client needs at least one format");
+        assert!(
+            formats
+                .iter()
+                .all(|format| format.modifier == Modifier::Linear),
+            "every offered modifier must be importable: {formats:?}"
+        );
+        assert!(
+            !formats
+                .iter()
+                .any(|format| format.modifier == Modifier::Invalid),
+            "an invalid modifier is refused by the hub and must not be advertised"
+        );
+
+        // Each picture needs both spellings; dropping the opaque one makes Mesa
+        // skip the VkFormat without telling either side.
+        for (alpha, opaque) in [
+            (Fourcc::Argb8888, Fourcc::Xrgb8888),
+            (Fourcc::Abgr8888, Fourcc::Xbgr8888),
+            (Fourcc::Abgr2101010, Fourcc::Xbgr2101010),
+            (Fourcc::Argb2101010, Fourcc::Xrgb2101010),
+            (Fourcc::Abgr16161616f, Fourcc::Xbgr16161616f),
+        ] {
+            assert!(
+                formats.iter().any(|format| format.code == alpha),
+                "{alpha:?} is missing"
+            );
+            assert!(
+                formats.iter().any(|format| format.code == opaque),
+                "{opaque:?} is missing"
+            );
+        }
+    }
 }

@@ -48,6 +48,7 @@ use nesprotocol::v4::ids::WindowId;
 use nesprotocol::v4::window_ipc::{
     BufferFrame, BufferPlane, MAX_WINDOW_IPC_DIMENSION, MAX_WINDOW_IPC_PLANES,
 };
+use smithay::backend::allocator::Modifier;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::utils::Buffer;
 use smithay::desktop::Window;
@@ -268,6 +269,17 @@ pub enum ExportError {
     NotDmabuf,
     /// The buffer describes no plane, so it shows nothing.
     NoPlanes,
+    /// The buffer names no format modifier (`DRM_FORMAT_MOD_INVALID`).
+    ///
+    /// An implicit modifier is a promise that the buffer's layout is whatever
+    /// the kernel picks; an importer cannot map it without a linear layout. It
+    /// is refused here, at the same place the export validates everything
+    /// else, so a window is never advertised as a source for a buffer the hub
+    /// will reject.
+    UnknownModifier {
+        /// The modifier the buffer reported, as the wire carries it.
+        modifier: u64,
+    },
     /// More planes than the window IPC can carry descriptors for.
     TooManyPlanes {
         /// How many planes the buffer reported.
@@ -338,6 +350,10 @@ impl fmt::Display for ExportError {
         match self {
             Self::NotDmabuf => write!(f, "the committed buffer is not a DMA-BUF"),
             Self::NoPlanes => write!(f, "the committed DMA-BUF has no planes"),
+            Self::UnknownModifier { modifier } => write!(
+                f,
+                "the committed DMA-BUF names no format modifier ({modifier:#018x}); an implicit layout cannot be imported"
+            ),
             Self::TooManyPlanes { planes } => write!(
                 f,
                 "the committed DMA-BUF has {planes} planes; the window IPC carries at most {MAX_WINDOW_IPC_PLANES}"
@@ -484,6 +500,15 @@ fn buffer_geometry(dmabuf: &Dmabuf) -> Result<BufferGeometry, ExportError> {
     }
 
     let format = dmabuf.format();
+    // `DRM_FORMAT_MOD_INVALID` is not a layout, and the hub refuses it. The
+    // feedback no longer offers it either, so a client that uses one ignored
+    // what it was told; refusing here keeps the catalog from promising a
+    // source that can never import.
+    if format.modifier == Modifier::Invalid {
+        return Err(ExportError::UnknownModifier {
+            modifier: format.modifier.into(),
+        });
+    }
     let mut planes = Vec::with_capacity(plane_count);
     for (index, (offset, stride)) in dmabuf.offsets().zip(dmabuf.strides()).enumerate() {
         if stride == 0 {
@@ -988,10 +1013,19 @@ mod tests {
     /// Everything the export reads — size, format, offsets, strides — is what
     /// the builder was given, so geometry is exercised for real.
     fn memfd_dmabuf(width: i32, height: i32, planes: &[(u32, u32)]) -> Dmabuf {
+        memfd_dmabuf_with(width, height, planes, Modifier::Linear)
+    }
+
+    fn memfd_dmabuf_with(
+        width: i32,
+        height: i32,
+        planes: &[(u32, u32)],
+        modifier: Modifier,
+    ) -> Dmabuf {
         let mut builder = Dmabuf::builder(
             (width, height),
             Fourcc::Argb8888,
-            Modifier::Linear,
+            modifier,
             DmabufFlags::empty(),
         );
         for (index, &(offset, stride)) in planes.iter().enumerate() {
@@ -1488,6 +1522,32 @@ mod tests {
                 Err(ExportError::BadSize { .. })
             ),
             "and the export refuses it for the same reason"
+        );
+
+        // A buffer that names no modifier is not importable: the feedback
+        // offers only LINEAR, and the hub refuses DRM_FORMAT_MOD_INVALID.
+        let implicit = renderer_buffer::<Dmabuf, BufferDispatch>(
+            &display,
+            &client,
+            memfd_dmabuf_with(1280, 720, &[(0, 5_120)], Modifier::Invalid),
+        );
+        assert_eq!(
+            sources_with(Some(&implicit), false, |_| Ok(pipe_read())),
+            CaptureSources::NONE,
+            "an invalid modifier is not a compositor source"
+        );
+        match decide(Some(&implicit), false, export_sync_file) {
+            Err(SourceRefusal::Unusable(ExportError::UnknownModifier { modifier })) => {
+                assert_eq!(modifier, u64::from(Modifier::Invalid));
+            }
+            other => panic!("expected UnknownModifier, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                export_buffer(1, 1, &implicit),
+                Err(ExportError::UnknownModifier { .. })
+            ),
+            "the source decision and the export refuse the same buffer for the same reason"
         );
     }
 
