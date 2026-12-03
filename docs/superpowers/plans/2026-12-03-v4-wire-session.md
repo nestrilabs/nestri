@@ -671,7 +671,7 @@ impl ClientSession {
 }
 ```
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 #[test]
@@ -684,21 +684,21 @@ fn an_unknown_control_message_does_not_change_state()
 fn a_media_datagram_is_routed_to_its_window_stream()
 ```
 
-- [ ] **Step 2: Run the tests**
+- [x] **Step 2: Run the tests**
 
 Run: `cargo test -p nesclient v4::session`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Keep `HashMap<WindowId, WindowInfo>`, `HashMap<StreamId, StreamState>` and a `HashMap<WindowId, Subscription>`. Send one `Subscribe` per selected window; accept `StreamAssigned` only for a subscribed window. Decode media headers before routing; count and ignore unknown stream IDs.
 
-- [ ] **Step 4: Run the tests**
+- [x] **Step 4: Run the tests**
 
 Run: `cargo test -p nesclient v4::session`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/nesclient/src/v4 crates/nesclient/src/lib.rs
