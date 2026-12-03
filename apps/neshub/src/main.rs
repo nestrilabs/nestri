@@ -173,11 +173,24 @@ impl Args {
     }
 
     /// The socket `--v4` binds, and which setting chose it.
+    ///
+    /// Warns when both settings are present and disagree: the hub silently
+    /// binding one path while the layer dials another is a stream that never
+    /// shows a picture, and the log is the only place that becomes visible.
     fn v4_video_ipc(&self) -> (PathBuf, &'static str) {
-        resolve_v4_video_ipc(
-            self.video_ipc.clone(),
-            std::env::var_os("NESCAPTURE_IPC_PATH").map(PathBuf::from),
-        )
+        let layer_setting = std::env::var_os("NESCAPTURE_IPC_PATH").map(PathBuf::from);
+        if let (Some(hub), Some(layer)) = (&self.video_ipc, &layer_setting)
+            && hub != layer
+        {
+            tracing::warn!(
+                hub = %hub.display(),
+                layer = %layer.display(),
+                "the hub's video socket and NESCAPTURE_IPC_PATH disagree; the hub binds \
+                 its own path, so the layer must be pointed at it or every frame goes to \
+                 a socket nobody reads"
+            );
+        }
+        resolve_v4_video_ipc(self.video_ipc.clone(), layer_setting)
     }
 }
 
@@ -284,6 +297,9 @@ async fn run_v4(args: Args) -> Result<()> {
     );
 
     let (events, events_rx) = tokio::sync::mpsc::channel::<V4Event>(64);
+    // Kept for shutdown: the loop binds this path, so cleanup must remove the
+    // path it actually bound, not the default it might have overridden.
+    let video_socket = video_ipc.clone();
     let capture = CaptureLoop::new(video_ipc, codec_id, events);
     // Refuse a configuration that cannot produce the pinned codec before the
     // endpoint exists: otherwise every frame is dropped and the client waits on
@@ -306,7 +322,7 @@ async fn run_v4(args: Args) -> Result<()> {
 
     tracing::info!("v4 host ready: one synthetic window, one client, no FEC and no audio");
     let server = V4Server::new(endpoint, host, events_rx).run();
-    tokio::select! {
+    let outcome = tokio::select! {
         served = server => {
             capture_task.abort();
             served
@@ -318,7 +334,12 @@ async fn run_v4(args: Args) -> Result<()> {
             Ok(Err(error)) => Err(error),
             Err(error) => Err(error.into()),
         },
-    }
+    };
+
+    // The loop bound this path, whatever chose it; leaving the file behind
+    // makes the next run's stale-socket cleanup do work that belongs here.
+    let _ = std::fs::remove_file(&video_socket);
+    outcome
 }
 
 #[tokio::main]

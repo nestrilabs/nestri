@@ -52,19 +52,24 @@
 //!
 //! A repair packet is the largest data payload plus the FEC module's
 //! [`FEC_PREFIX_LEN`](super::fec::FEC_PREFIX_LEN) length prefix, and the fixed
-//! header and the extension area come out of the same path MTU. A sender sizes
-//! its data payloads to
+//! header and the extension area come out of the same datagram budget. A sender
+//! sizes its data payloads to
 //!
 //! ```text
-//! payload_max = MTU - MEDIA_HEADER_LEN - ext_len - FEC_PREFIX_LEN
+//! payload_max = MAX_MEDIA_DATAGRAM_BYTES - MEDIA_HEADER_LEN - ext_len - FEC_PREFIX_LEN
 //! ```
 //!
 //! With a [`FEC_EXT_TAG`] extension `ext_len` is [`FEC_EXT_LEN`] (14 bytes: the
 //! 4-byte TLV header and the 10-byte value), so a protected packet's payload is
-//! `MTU - 24 - 14 - 4`. Cutting data packets to `MTU - MEDIA_HEADER_LEN` alone,
-//! or leaving the extension out of the subtraction, makes every repair datagram
-//! larger than the path MTU — and it is dropped precisely under the loss it
-//! exists to repair.
+//! `1150 - 24 - 14 - 4`. Cutting data packets to `budget - MEDIA_HEADER_LEN`
+//! alone, or leaving the extension out of the subtraction, makes every repair
+//! datagram larger than the budget — and it is dropped precisely under the loss
+//! it exists to repair.
+//!
+//! The budget is [`MAX_MEDIA_DATAGRAM_BYTES`], not the path MTU. QUIC's initial
+//! path MTU is 1200 bytes and its own framing takes about 38 of them, so 1150
+//! is what an application datagram may actually be before path MTU discovery
+//! finds more room.
 //!
 //! # Stream descriptors
 //!

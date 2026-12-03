@@ -19,9 +19,14 @@
 //!
 //! Commands travel the other way. [`DatagramCommands`] is the host's
 //! [`CaptureCommands`] implementation: it sends the layer the same `nescapture`
-//! command datagrams the v2 stack sends, so the encoder understands both.
+//! command datagrams the v2 stack sends, so the encoder understands both. It
+//! does not touch the socket from the caller's thread — a worker thread owns
+//! the socket, the bounded queue and the keyframe retry — because the caller is
+//! the host loop, and the loop must never wait for a peer.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nesprotocol::v4::codec::{CODEC_ID_AV1, CODEC_ID_H264, CODEC_ID_H265};
@@ -274,109 +279,204 @@ fn bind_video_socket(path: &Path) -> std::io::Result<UnixDatagram> {
     Ok(socket)
 }
 
-/// How many times one keyframe request is tried before it is reported.
+/// How many times the worker tries one keyframe request.
 ///
 /// A subscribe makes its session ask for a keyframe immediately, and a failure
 /// there refuses the subscription outright (`ENCODER_REFUSED`). The layer binds
 /// its command socket when it starts, which can be a moment after the hub
-/// accepts a client that was already waiting, so the first attempt of a session
-/// can race that bind. Three tries over ~250 ms covers the race.
+/// accepts a client that was already waiting, so the request can race that bind.
+/// Three tries over ~250 ms covers the race.
 const COMMAND_ATTEMPTS: u32 = 3;
 
-/// The wait between keyframe-request attempts.
+/// The wait between the worker's keyframe attempts.
 ///
-/// Bounded on purpose: the trait is called from the host loop, so the whole
-/// retry costs 250 ms at worst and only when the layer is not answering at all.
+/// On the worker thread, never on the host loop: the loop must not wait for a
+/// peer, and this is exactly the kind of wait that would otherwise land there.
 const COMMAND_RETRY_DELAY: Duration = Duration::from_millis(125);
+
+/// How many commands may wait for the worker before the queue is full.
+///
+/// Bounded rather than unbounded: the host loop never waits for the layer, so
+/// a dead layer must cost a reported refusal, not a queue that grows with every
+/// frame a client asks about.
+const COMMAND_QUEUE_CAPACITY: usize = 8;
+
+/// One thing the host wants the layer's encoder to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerCommand {
+    /// Ask for a keyframe at the layer's next opportunity.
+    Keyframe,
+    /// Set the encoder's target bitrate, in kbit/s.
+    Bitrate(u32),
+}
 
 /// The layer's command socket: the host's one way to ask the encoder anything.
 ///
 /// Sends the same datagrams the v2 stack sends, because the far end is the same
 /// `nescapture` command listener and it matches on the byte layout.
+///
+/// Nothing here talks to the socket from the caller's thread. The host loop
+/// reaches this from `HostSession` → `EncodedSlotEncoder` → the sink's mutex, so
+/// a send that waits — even for the 250 ms a startup retry takes — would hold
+/// media and control behind it while a client can ask again. Both calls only
+/// enqueue; a worker thread owns the socket, the retry and the logging.
 pub struct DatagramCommands {
-    socket: std::os::unix::net::UnixDatagram,
-    path: PathBuf,
+    /// `None` only while [`Drop`] is closing the queue, before the join.
+    commands: Option<std::sync::mpsc::SyncSender<LayerCommand>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    /// Set by [`Drop`] so the worker does not drain a backlog on shutdown.
+    stopping: Arc<AtomicBool>,
 }
 
 impl DatagramCommands {
     /// The socket `nescapture` binds for commands.
     pub const DEFAULT_PATH: &'static str = "/tmp/nescapture-cmd.sock";
 
-    /// A command sink for the layer socket at `path`.
+    /// A command sink for the layer socket at `path`, with its worker running.
     ///
-    /// The socket is unbound and non-blocking: the layer binds the path, and a
-    /// command is sent from the host loop, which must not wait for a peer that
-    /// stopped reading. A full queue is a reported failure, not a stall.
+    /// The socket is unbound and non-blocking: the layer binds the path. The
+    /// worker starts here so the first command already has somewhere to go.
     pub fn new(path: impl Into<PathBuf>) -> std::io::Result<Self> {
         let socket = std::os::unix::net::UnixDatagram::unbound()?;
         socket.set_nonblocking(true)?;
+        let path = path.into();
+        let (commands, incoming) = std::sync::mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker_stopping = Arc::clone(&stopping);
+        let worker = std::thread::Builder::new()
+            .name("neshub-v4-layer-cmd".to_owned())
+            .spawn(move || command_worker(socket, path, incoming, worker_stopping))?;
         Ok(Self {
-            socket,
-            path: path.into(),
+            commands: Some(commands),
+            worker: Some(worker),
+            stopping,
         })
     }
 
-    /// Send `bytes`, up to `attempts` times, sleeping between attempts.
+    /// Hand `command` to the worker without waiting.
     ///
-    /// The sleep is the only blocking part and it is bounded by
-    /// `attempts * COMMAND_RETRY_DELAY`; there is no wait on the peer itself,
-    /// because the socket is non-blocking. A final failure names the path, so a
-    /// layer that never bound its socket is one log line away from being
-    /// obvious.
-    fn send(&self, bytes: &[u8], attempts: u32) -> Result<(), EncodeError> {
-        let mut error = None;
-        for attempt in 1..=attempts {
-            match self.socket.send_to(bytes, &self.path) {
-                Ok(_) => return Ok(()),
-                Err(failed) => {
-                    error = Some(failed);
-                    if attempt < attempts {
-                        std::thread::sleep(COMMAND_RETRY_DELAY);
-                    }
+    /// `Err` means the command will never be sent: the queue is full (the layer
+    /// is not taking commands) or the worker is gone. Both are reported rather
+    /// than swallowed, because a subscription that believes it asked for a
+    /// keyframe and did not will wait for one that is never coming.
+    fn enqueue(&self, command: LayerCommand) -> Result<(), EncodeError> {
+        let Some(commands) = &self.commands else {
+            return Err(EncodeError::Failed {
+                reason: "the layer command worker is shutting down".to_owned(),
+            });
+        };
+        commands.try_send(command).map_err(|error| {
+            let reason = match error {
+                std::sync::mpsc::TrySendError::Full(_) => format!(
+                    "the layer command queue is full ({COMMAND_QUEUE_CAPACITY} waiting); \
+                     the layer is not taking commands"
+                ),
+                std::sync::mpsc::TrySendError::Disconnected(_) => {
+                    "the layer command worker has stopped".to_owned()
                 }
-            }
-        }
-        let error = error.expect("at least one attempt runs");
-        tracing::warn!(
-            path = %self.path.display(),
-            attempts,
-            %error,
-            "the layer did not take a command; the encoder cannot be told about it"
-        );
-        Err(EncodeError::Failed {
-            reason: format!(
-                "could not send a layer command to {} after {attempts} attempt(s): {error}",
-                self.path.display()
-            ),
+            };
+            tracing::warn!(%reason, "could not queue a layer command");
+            EncodeError::Failed { reason }
         })
     }
 }
 
-impl CaptureCommands for DatagramCommands {
-    /// Ask for a keyframe, retrying briefly.
+impl Drop for DatagramCommands {
+    /// Stop the worker and wait for it, so no thread outlives the sink.
     ///
-    /// A subscribe refuses the subscription when this fails, so a layer whose
-    /// command socket appears a moment late would cost the client its stream
-    /// for no reason. Retried, not queued: the request is a datagram the layer
-    /// either got or did not.
+    /// The flag is what bounds the join: without it the worker would drain
+    /// every queued command first, and each of those may cost a full retry.
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Relaxed);
+        // Closing the queue ends `recv` even with commands still waiting.
+        drop(self.commands.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl CaptureCommands for DatagramCommands {
+    /// Queue a keyframe request. Never waits for the layer.
+    ///
+    /// The worker retries a request the layer's socket was not yet bound for;
+    /// the caller only learns whether the request was accepted for delivery.
     fn request_keyframe(&self) -> Result<(), EncodeError> {
-        // Exactly one byte: `nescapture` matches `Ok(1) if buf[0] ==
-        // MSG_IDR_REQUEST` and ignores anything longer.
-        self.send(&[MSG_IDR_REQUEST], COMMAND_ATTEMPTS)
+        self.enqueue(LayerCommand::Keyframe)
     }
 
-    /// Set the encoder's bitrate target, once.
+    /// Queue the encoder's bitrate target. Never waits for the layer.
     ///
-    /// Not retried: the rate controller asks again on its next sample, so a
-    /// retry here would only stall a media loop that has work to do.
+    /// The worker sends it once: the rate controller asks again on its next
+    /// sample, so a retry would only delay the next command behind it.
     fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError> {
-        // The v2 six-byte payload, not a seven-byte one: the absent depth byte
-        // is what tells the layer this is a bitrate change and not a possible
-        // depth change, and a depth change costs a keyframe.
-        let mut command = Vec::with_capacity(1 + 6);
-        command.push(MSG_ENCODE_SETTINGS);
-        encode_bitrate_only(&mut command, kbps);
-        self.send(&command, 1)
+        self.enqueue(LayerCommand::Bitrate(kbps))
+    }
+}
+
+/// Deliver queued commands to the layer, off the host loop.
+///
+/// One keyframe request is retried [`COMMAND_ATTEMPTS`] times; a bitrate change
+/// is one attempt. A failure is logged with the socket path, which is the only
+/// way a layer that never bound its socket becomes visible: the host loop was
+/// told long ago that the request was accepted.
+fn command_worker(
+    socket: std::os::unix::net::UnixDatagram,
+    path: PathBuf,
+    incoming: std::sync::mpsc::Receiver<LayerCommand>,
+    stopping: Arc<AtomicBool>,
+) {
+    while let Ok(command) = incoming.recv() {
+        if stopping.load(Ordering::Relaxed) {
+            break;
+        }
+        match command {
+            LayerCommand::Keyframe => {
+                // Exactly one byte: `nescapture` matches `Ok(1) if buf[0] ==
+                // MSG_IDR_REQUEST` and ignores anything longer.
+                let mut failure = None;
+                for attempt in 1..=COMMAND_ATTEMPTS {
+                    match socket.send_to(&[MSG_IDR_REQUEST], &path) {
+                        Ok(_) => {
+                            failure = None;
+                            break;
+                        }
+                        Err(error) => {
+                            failure = Some(error);
+                            if attempt < COMMAND_ATTEMPTS && !stopping.load(Ordering::Relaxed) {
+                                std::thread::sleep(COMMAND_RETRY_DELAY);
+                            }
+                        }
+                    }
+                }
+                if let Some(error) = failure {
+                    tracing::warn!(
+                        path = %path.display(),
+                        attempts = COMMAND_ATTEMPTS,
+                        %error,
+                        "the layer never took a keyframe request; the subscription that \
+                         asked for one cannot start"
+                    );
+                }
+            }
+            LayerCommand::Bitrate(kbps) => {
+                // The v2 six-byte payload, not a seven-byte one: the absent
+                // depth byte is what tells the layer this is a bitrate change
+                // and not a possible depth change, and a depth change costs a
+                // keyframe.
+                let mut command = Vec::with_capacity(1 + 6);
+                command.push(MSG_ENCODE_SETTINGS);
+                encode_bitrate_only(&mut command, kbps);
+                if let Err(error) = socket.send_to(&command, &path) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        kbps,
+                        %error,
+                        "the layer did not take a bitrate command; the controller will ask again"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -644,8 +744,8 @@ mod tests {
     }
 
     /// A subscribe that cannot be told to key is refused, and the layer binds
-    /// its command socket when it starts. So a request that arrives a moment
-    /// early is retried, not turned into a lost subscription.
+    /// its command socket when it starts. So the worker retries a request that
+    /// arrives a moment early — and the host loop is not the one waiting.
     #[test]
     fn a_keyframe_request_retries_until_the_layer_binds_its_socket() {
         let path =
@@ -663,64 +763,123 @@ mod tests {
                     .expect("a read timeout");
                 let mut buf = [0u8; 256];
                 let n = socket.recv(&mut buf).expect("the retried request arrives");
-                buf[..n].to_vec()
+                let first = buf[..n].to_vec();
+                // Exactly once: a retry that also re-sent after success would
+                // make the layer key a second time for one request.
+                socket
+                    .set_read_timeout(Some(Duration::from_millis(200)))
+                    .expect("a shorter read timeout");
+                let second = socket.recv(&mut buf).is_ok();
+                (first, second)
             })
         };
 
         let commands = DatagramCommands::new(&path).expect("an unbound command socket");
+        let started = std::time::Instant::now();
         commands
             .request_keyframe()
-            .expect("the later attempt lands once the layer is up");
-
-        assert_eq!(
-            layer.join().expect("the layer thread finishes"),
-            vec![MSG_IDR_REQUEST],
-            "the retry delivers the same one-byte request, once"
+            .expect("the request is queued for the worker");
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "the host loop does not wait for the layer: {:?}",
+            started.elapsed()
         );
+
+        let (first, second) = layer.join().expect("the layer thread finishes");
+        assert_eq!(
+            first,
+            vec![MSG_IDR_REQUEST],
+            "the worker's retry delivers the one-byte request"
+        );
+        assert!(!second, "and delivers it exactly once");
         let _ = std::fs::remove_file(&path);
     }
 
-    /// When the layer never appears, the failure is reported and it names the
-    /// socket, so "connected but stuck" has a cause in the log. It is bounded:
-    /// the retry is a handful of milliseconds, not a wait on the peer.
+    /// The contract the trait states: a call from the host loop never waits for
+    /// the peer. With no layer at all, the request is accepted and the worker
+    /// takes the 250 ms of retrying off the caller's thread.
     #[test]
-    fn a_keyframe_request_with_no_layer_socket_is_reported_with_the_path() {
+    fn a_keyframe_request_returns_immediately_with_no_layer_socket() {
         let path =
             std::env::temp_dir().join(format!("neshub-v4-nocmd-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let commands = DatagramCommands::new(&path).expect("an unbound command socket");
 
         let started = std::time::Instant::now();
-        let error = commands
+        commands
             .request_keyframe()
-            .expect_err("no layer socket, no delivery");
-        let elapsed = started.elapsed();
-
-        let EncodeError::Failed { reason } = error else {
-            panic!("a missing layer socket is a failed command, not a refusal");
-        };
+            .expect("the request is queued even though nobody is listening");
         assert!(
-            reason.contains(&path.display().to_string()),
-            "the failure names the socket it could not reach: {reason}"
-        );
-        assert!(
-            elapsed >= Duration::from_millis(200),
-            "the request was retried before giving up: {elapsed:?}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "the retry is bounded, not a wait on the peer: {elapsed:?}"
-        );
-
-        // A bitrate command is not retried: the controller asks again on its
-        // next sample, and stalling the media loop would buy nothing.
-        let started = std::time::Instant::now();
-        assert!(commands.set_bitrate_kbps(4_500).is_err());
-        assert!(
-            started.elapsed() < Duration::from_millis(100),
-            "a bitrate command is one attempt: {:?}",
+            started.elapsed() < Duration::from_millis(50),
+            "a missing layer socket must not block the host loop: {:?}",
             started.elapsed()
         );
+    }
+
+    /// The queue is bounded, and a full one is a reported failure: a session
+    /// that believes it asked for a keyframe and did not would wait forever.
+    #[test]
+    fn a_full_command_queue_is_reported() {
+        let path =
+            std::env::temp_dir().join(format!("neshub-v4-fullcmd-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // No layer: the worker spends 250 ms per keyframe, so the queue fills.
+        let commands = DatagramCommands::new(&path).expect("an unbound command socket");
+
+        let mut refusal = None;
+        for _ in 0..(COMMAND_QUEUE_CAPACITY + 4) {
+            if let Err(error) = commands.request_keyframe() {
+                refusal = Some(error);
+                break;
+            }
+        }
+
+        let Some(error) = refusal else {
+            panic!("a queue of {COMMAND_QUEUE_CAPACITY} must fill when nothing drains it");
+        };
+        let EncodeError::Failed { reason } = error else {
+            panic!("a full queue is a failed command, not a refusal");
+        };
+        assert!(
+            reason.contains("full"),
+            "the failure says the queue is full, not something generic: {reason}"
+        );
+    }
+
+    /// Bitrate is one attempt. The layer binding its socket afterwards does not
+    /// rescue the command, and nothing is retried behind the controller's back.
+    #[test]
+    fn a_bitrate_command_is_a_single_attempt() {
+        let path = std::env::temp_dir().join(format!(
+            "neshub-v4-late-bitrate-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let commands = DatagramCommands::new(&path).expect("an unbound command socket");
+
+        let started = std::time::Instant::now();
+        commands
+            .set_bitrate_kbps(4_500)
+            .expect("the change is queued for the worker");
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "a bitrate change does not wait for the layer: {:?}",
+            started.elapsed()
+        );
+
+        // The worker's single attempt has failed by now; a socket that appears
+        // after it must not receive anything, because there is no retry.
+        std::thread::sleep(Duration::from_millis(100));
+        let socket = std::os::unix::net::UnixDatagram::bind(&path).expect("bind late");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .expect("a read timeout");
+        let mut buf = [0u8; 256];
+        assert!(
+            socket.recv(&mut buf).is_err(),
+            "a bitrate command is one attempt; nothing arrives later"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
