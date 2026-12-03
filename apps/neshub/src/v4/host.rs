@@ -56,6 +56,7 @@ use super::capture_loop::LayerCapture;
 use super::compositor_import::{ImportError, ImportedWindow};
 use super::encoded::{EncodedSlot, PreEncodedFactory};
 use super::frame_store::{CompositorFrameStore, StoredFrame};
+use super::hybrid_factory::SourceMap;
 use super::window_ipc::WindowIpcServer;
 
 /// The one ALPN a Plan 2A connection speaks.
@@ -295,6 +296,13 @@ pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     /// The layer's slot, for a Plan 2A host. A catalog host has none: its
     /// frames arrive through the compositor import path, not the layer.
     slot: Option<EncodedSlot>,
+    /// The per-window source statement the encoder factory chooses from.
+    ///
+    /// The host is its only writer: every catalog `Opened`/`Changed`/`Closed`
+    /// and every layer `LayerStream`/`LayerGone` lands here. The factory holds
+    /// the same `Arc`, so the next subscription sees the source change without
+    /// any encoder being swapped under a live session.
+    source_map: Arc<SourceMap>,
     /// The windows the compositor has been asked for buffers of.
     ///
     /// The catalog is not a subscription list. A window enters this set only
@@ -398,11 +406,16 @@ impl V4Host<ImportedWindow> {
         assert_ne!(config.window, 0, "window id 0 names no window");
         assert_ne!(config.codec_id, 0, "codec id 0 names no codec");
         assert_eq!(
-            factory.codec_id(),
-            config.codec_id,
+            factory.codec_id(config.window),
+            Some(config.codec_id),
             "the host must pin the codec the factory's layer actually encodes"
         );
-        let picture = factory.format();
+        let picture = factory.format(config.window).unwrap_or_else(|| {
+            panic!(
+                "the factory has no layer entry for window {}; the host would advertise a window it cannot publish",
+                config.window
+            )
+        });
         assert!(
             picture.width == config.width
                 && picture.height == config.height
@@ -429,7 +442,12 @@ impl V4Host<ImportedWindow> {
         let mut host = HostSession::new(factory);
         // No client is connected yet, so this addresses nobody. The catalog is
         // replayed from `on_hello` when one arrives.
-        let _ = host.window_opened(config.window_info());
+        let info = config.window_info();
+        let synthetic_sources = info.sources;
+        let synthetic_overlays = info.has_overlays;
+        let _ = host.window_opened(info);
+        let source_map = SourceMap::new();
+        source_map.set(config.window, synthetic_sources, synthetic_overlays);
         tracing::info!(
             window = config.window,
             width = config.width,
@@ -441,6 +459,7 @@ impl V4Host<ImportedWindow> {
             host,
             config,
             slot: Some(slot),
+            source_map: Arc::new(source_map),
             requested: BTreeSet::new(),
             compositor_windows: BTreeSet::new(),
             frame_store: None,
@@ -491,6 +510,26 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         importer: Box<dyn FrameImporter<F>>,
         config: V4HostConfig,
     ) -> Self {
+        Self::new_with_catalog_sources(factory, store, importer, config, Arc::new(SourceMap::new()))
+    }
+
+    /// [`Self::new_with_catalog`], writing into the source map `sources`.
+    ///
+    /// A hybrid host passes the same `Arc` its encoder factory reads, so the
+    /// factory's next subscription sees exactly the sources this host wrote.
+    /// A host whose factory does not read the map may keep the default.
+    ///
+    /// # Panics
+    ///
+    /// When `config.codec_id` is zero. That is a construction bug: every frame
+    /// would be dropped as a codec mismatch.
+    pub fn new_with_catalog_sources(
+        factory: impl nessession::EncoderFactory + 'static,
+        store: Arc<CompositorFrameStore<F>>,
+        importer: Box<dyn FrameImporter<F>>,
+        config: V4HostConfig,
+        sources: Arc<SourceMap>,
+    ) -> Self {
         assert_ne!(config.codec_id, 0, "codec id 0 names no codec");
         let host = HostSession::new(factory);
         tracing::info!(
@@ -501,6 +540,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             host,
             config,
             slot: None,
+            source_map: sources,
             requested: BTreeSet::new(),
             compositor_windows: BTreeSet::new(),
             frame_store: Some(store),
@@ -515,6 +555,16 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             dropped_unknown_layer_pid: 0,
             healed_layer_bindings: 0,
         }
+    }
+
+    /// The source map this host writes and the factory chooses from.
+    ///
+    /// Shared by `Arc`, so a caller that built a [`super::hybrid_factory::HybridFactory`]
+    /// with this map observes every catalog and layer-binding change the host
+    /// applies.
+    #[allow(dead_code)] // Read by the source-map lifecycle test; the frame path holds it directly.
+    pub fn source_map(&self) -> &Arc<SourceMap> {
+        &self.source_map
     }
 
     /// The store this host imports compositor frames into.
@@ -866,6 +916,11 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                     self.unimportable.insert(window);
                     if let Some(mut info) = self.host.window(window).cloned() {
                         info.sources = CaptureSources::NONE;
+                        // The factory's next subscription must refuse too, or
+                        // it would create an encoder over a store this host
+                        // can no longer fill.
+                        self.source_map
+                            .set(info.id, info.sources, info.has_overlays);
                         outputs.extend(
                             self.host
                                 .window_changed(info)
@@ -979,6 +1034,8 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                     // change that until the compositor session restarts.
                     info.sources = CaptureSources::NONE;
                 }
+                self.source_map
+                    .set(info.id, info.sources, info.has_overlays);
                 self.compositor_windows.insert(info.id);
                 self.host.window_opened(info)
             }
@@ -1010,6 +1067,12 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                     // clear it.
                     info.sources = CaptureSources::NONE;
                 }
+                // The factory's next subscription reads this, not the catalog
+                // directly: the catalog and the layer binding are two writers
+                // and this is where they become one answer. A live session is
+                // untouched; Task 6 retires it so the client re-subscribes.
+                self.source_map
+                    .set(info.id, info.sources, info.has_overlays);
 
                 // A window that gains its compositor source after a session
                 // exists needs a request; one that loses it is cancelled below.
@@ -1073,6 +1136,9 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 // The layer binding named a window that no longer exists; the
                 // pid will be bound again if that layer supplies another one.
                 self.layer_windows.retain(|_, mapped| *mapped != window);
+                // The id is not reused, so its source statement must not
+                // outlive the catalog entry it described.
+                self.source_map.remove(window);
                 // A frame left in the store belongs to an image nobody can
                 // subscribe to any more; releasing it with the catalog entry
                 // keeps a later window with the same id from reading it.
@@ -1141,6 +1207,10 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         );
         let mut outputs = Vec::new();
         for window in windows {
+            // Its catalog entry is gone, and so is its source statement: the
+            // next compositor's ids are a fresh space and must not inherit
+            // these claims.
+            self.source_map.remove(window);
             outputs.extend(
                 self.host
                     .window_closed(window)
@@ -1208,6 +1278,17 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             }
             None => tracing::debug!(window, pid, "bound a layer pid to a window"),
         }
+        // A binding is not a source claim, so it cannot turn `LAYER` on for a
+        // window the catalog does not already advertise. When it does, the bit
+        // is already set and this is idempotent; the write is what records that
+        // the claim now has a producer behind it.
+        if self
+            .host
+            .window(window)
+            .is_some_and(|info| info.sources.intersects(CaptureSources::LAYER))
+        {
+            self.source_map.set_layer(window, true);
+        }
     }
 
     /// Forget every pid that named `window`.
@@ -1218,12 +1299,18 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     fn unbind_layer_window(&mut self, window: WindowId) {
         let bound_before = self.layer_windows.len();
         self.layer_windows.retain(|_, mapped| *mapped != window);
-        if self.layer_windows.len() == bound_before {
+        let removed = bound_before - self.layer_windows.len();
+        if removed == 0 {
             tracing::debug!(
                 window,
                 "ignoring a layer retraction for a window with no binding"
             );
         } else {
+            // The producer is gone, so the source bit must go with it even if
+            // the catalog `Changed` that says so was lost. A duplicate
+            // `LayerGone` after a re-bind removed nothing and must not clear a
+            // newer binding's claim.
+            self.source_map.set_layer(window, false);
             tracing::debug!(window, "retired a window's layer pid binding");
         }
     }
@@ -1240,6 +1327,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         let removed = bound_before - self.layer_windows.len();
         if removed > 0 {
             self.healed_layer_bindings += 1;
+            self.source_map.set_layer(window, false);
             tracing::info!(
                 window,
                 removed,
@@ -1486,21 +1574,28 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         // `UNKNOWN_WINDOW`, not a capture refusal: the two say different
         // things, and a client can tell "this window does not exist" from
         // "this window exists but nothing can encode it yet".
-        let Some(info) = self.host.window(window) else {
+        if self.host.window(window).is_none() {
             return Some(HostError::UnknownWindow);
-        };
+        }
         match &self.slot {
             // A 2A host has exactly one source: the layer slot's window. A
             // catalogued compositor window has no encoder in this host.
             Some(_) => (window != self.config.window).then_some(HostError::CaptureUnavailable),
             // A catalog host encodes a window the compositor can supply, or one
-            // a capture layer inside the client can: both are sources the host
-            // has a path for. Which of the two a session actually uses is
-            // `SourceMap`'s decision, made once the window's frames exist.
-            None => (!info
-                .sources
-                .intersects(CaptureSources::COMPOSITOR | CaptureSources::LAYER))
-            .then_some(HostError::CaptureUnavailable),
+            // a capture layer inside the client can. The source map is the
+            // answer, not `info.sources` alone: the layer bit is cleared when
+            // no pid is bound, and an overlay window's layer is incomplete.
+            // This is the same choice `HybridFactory::create` makes, so a
+            // refusal here is `CAPTURE_UNAVAILABLE` rather than an encoder
+            // refusal after a session was promised.
+            None => {
+                let Some(entry) = self.source_map.get(window) else {
+                    return Some(HostError::CaptureUnavailable);
+                };
+                let compositor = entry.sources.contains(CaptureSources::COMPOSITOR);
+                let layer = entry.sources.intersects(CaptureSources::LAYER) && !entry.has_overlays;
+                (!compositor && !layer).then_some(HostError::CaptureUnavailable)
+            }
         }
     }
 
@@ -4015,6 +4110,116 @@ mod tests {
         );
         assert_eq!(fixture.host.session_count(), 0);
         assert!(fixture.host.requested_windows().is_empty());
+    }
+
+    /// The map the factory chooses from follows the catalog and the layer
+    /// binding, and forgets a closed window. The host is its only writer, so
+    /// this is the whole lifecycle of a window's source statement.
+    #[test]
+    fn the_source_map_follows_the_catalog_and_the_layer_binding() {
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        let entry = fixture
+            .host
+            .source_map()
+            .get(1)
+            .expect("the opened window has a source statement");
+        assert_eq!(entry.sources, CaptureSources::COMPOSITOR);
+        assert!(!entry.has_overlays);
+
+        // The catalog now advertises a layer too, behind an overlay.
+        fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
+                sources: CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+                has_overlays: true,
+                ..catalog_window(1, 1920, 1080)
+            })));
+        let entry = fixture.host.source_map().get(1).expect("still catalogued");
+        assert_eq!(
+            entry.sources,
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER
+        );
+        assert!(
+            entry.has_overlays,
+            "the overlay fact travels with the entry"
+        );
+
+        // A binding records a producer, not a new source claim.
+        fixture.host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 1,
+            pid: 4321,
+        }));
+        assert_eq!(
+            fixture
+                .host
+                .source_map()
+                .get(1)
+                .expect("still catalogued")
+                .sources,
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER
+        );
+
+        // `LayerGone` retracts the layer even if a `Changed` saying so was
+        // lost; the compositor source is untouched.
+        fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::LayerGone { window: 1 }));
+        assert_eq!(
+            fixture
+                .host
+                .source_map()
+                .get(1)
+                .expect("the compositor source remains")
+                .sources,
+            CaptureSources::COMPOSITOR
+        );
+
+        fixture.host.handle(V4Event::Window(WindowIpc::Closed(1)));
+        assert!(
+            fixture.host.source_map().get(1).is_none(),
+            "a closed window's source statement must not outlive it"
+        );
+    }
+
+    /// A window whose only source is a layer behind overlays has no complete
+    /// picture. The refusal happens at subscribe, before any session is
+    /// promised, and carries `CAPTURE_UNAVAILABLE` rather than the generic
+    /// encoder refusal.
+    #[test]
+    fn subscribing_to_an_overlay_window_with_only_a_layer_is_refused() {
+        let mut fixture = frame_host();
+        fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+                sources: CaptureSources::LAYER,
+                has_overlays: true,
+                ..catalog_window(9, 1280, 720)
+            })));
+        fixture.host.handle(control(envelope(&hello())));
+
+        let outputs = fixture
+            .host
+            .handle(control(envelope(&ControlMessage::Subscribe {
+                window: 9,
+                profile: profile(),
+            })));
+
+        assert_eq!(
+            outputs
+                .iter()
+                .filter_map(|output| match output {
+                    V4Output::Control { bytes, .. } => match decode(bytes) {
+                        ControlMessage::Error { code, .. } => Some(code),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "the main swapchain alone is not a complete picture for an overlay window"
+        );
+        assert_eq!(fixture.host.session_count(), 0);
     }
 
     #[test]

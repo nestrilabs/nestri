@@ -214,21 +214,30 @@ impl EncodedSlot {
     }
 }
 
-/// Creates one pre-encoded encoder per session on the window the layer
-/// captures.
+/// Creates one pre-encoded encoder per session for a window the layer carries.
 ///
-/// Plan 2A captures exactly one window, so construction takes that window and
-/// its codec. The slot map is already keyed by window so a later multi-window
-/// capture adds entries without changing [`EncoderFactory`]'s shape.
+/// The entries are the layer's promise per window: the codec its IPC frames
+/// carry and the picture its encoder produces. A profile is checked against
+/// that window's entry only — one layer process may carry several windows, and
+/// they need not share a codec or a size. An entry that is missing is a
+/// refusal: the host cannot guess a codec for bytes it has never seen.
+///
+/// The map is keyed by window because a layer frame already names the window it
+/// belongs to, and several clients may hold a session on the same window. The
+/// slot is per window for the same reason: all of them send the same encoded
+/// bytes.
+///
+/// Cloning shares rather than copies. The host keeps one handle to register a
+/// window the moment the catalog opens it and to publish its frames, while the
+/// factory inside [`nessession::HostSession`] keeps another; both see the same
+/// entries and the same [`EncodedSlot`]s.
+#[derive(Clone)]
 pub struct PreEncodedFactory {
-    /// The codec the layer's IPC frames carry. A profile must name this codec;
-    /// the host cannot transcode.
-    codec_id: u16,
-    /// The picture the layer's encoder produces. A profile must agree with it
-    /// in size, rate, depth and chroma, for the same reason as the codec: the
-    /// host carries bytes, it does not convert them.
-    format: CaptureFormat,
-    slots: BTreeMap<WindowId, EncodedSlot>,
+    /// The codec and picture the layer's IPC frames promise, per window. A
+    /// profile must match the entry for its own window; the host cannot
+    /// transcode or resize.
+    entries: Arc<Mutex<BTreeMap<WindowId, (u16, CaptureFormat)>>>,
+    slots: Arc<Mutex<BTreeMap<WindowId, EncodedSlot>>>,
     sink: Arc<Sink>,
 }
 
@@ -246,40 +255,121 @@ impl PreEncodedFactory {
         format: CaptureFormat,
         commands: impl CaptureCommands + 'static,
     ) -> Self {
-        let mut slots = BTreeMap::new();
-        slots.insert(window, EncodedSlot::new());
+        Self::multi([(window, codec_id, format)], commands)
+    }
+
+    /// A factory for windows whose entries are not known yet.
+    ///
+    /// A layer window appears after the host started, so its codec and picture
+    /// arrive with the catalog entry rather than at construction. Until
+    /// [`Self::register`] adds it, a subscription for that window is refused
+    /// instead of guessed at.
+    pub fn empty(commands: impl CaptureCommands + 'static) -> Self {
+        Self::multi(
+            std::iter::empty::<(WindowId, u16, CaptureFormat)>(),
+            commands,
+        )
+    }
+
+    /// A factory for `entries`, each naming one window's layer codec and
+    /// picture, with `commands` as every window's command sink.
+    ///
+    /// One sink for all windows: the layer owns one encoder process, so a
+    /// bitrate or keyframe request is a property of that process, not of a
+    /// window's session.
+    pub fn multi(
+        entries: impl IntoIterator<Item = (WindowId, u16, CaptureFormat)>,
+        commands: impl CaptureCommands + 'static,
+    ) -> Self {
+        let mut by_window = BTreeMap::new();
+        for (window, codec_id, format) in entries {
+            by_window.insert(window, (codec_id, format));
+        }
+        let slots = by_window
+            .keys()
+            .map(|window| (*window, EncodedSlot::new()))
+            .collect();
         Self {
-            codec_id,
-            format,
-            slots,
+            entries: Arc::new(Mutex::new(by_window)),
+            slots: Arc::new(Mutex::new(slots)),
             sink: Arc::new(Sink::new(commands)),
         }
     }
 
-    /// The codec id the layer's IPC frames carry.
+    /// Add or replace `window`'s layer entry and return its existing slot.
     ///
-    /// The host pins the same id in its config; a mismatch would mean every
-    /// frame is dropped, so it is checked at construction rather than after the
-    /// first capture.
-    pub fn codec_id(&self) -> u16 {
-        self.codec_id
+    /// This is how a window that opened after the host started gets a codec
+    /// and a picture: the batch constructor cannot name what did not exist yet.
+    /// The slot is created on first registration and kept afterwards, so a
+    /// publisher holding it keeps writing into the slot the window's sessions
+    /// read. The codec and picture must come from the catalog's layer entry;
+    /// there is no default, because a wrong codec would attach a decoder to
+    /// bytes it cannot decode.
+    pub fn register(&self, window: WindowId, codec_id: u16, format: CaptureFormat) -> EncodedSlot {
+        let replaced = self.entries().insert(window, (codec_id, format));
+        if replaced.is_some_and(|old| old != (codec_id, format)) {
+            tracing::warn!(
+                window,
+                codec_id,
+                "the layer entry for a window changed; a live session keeps the encoder it \
+                 was created with and must re-subscribe to use the new codec"
+            );
+        }
+        self.slots().entry(window).or_default().clone()
     }
 
-    /// The picture the layer's encoder produces.
+    /// Forget `window`'s layer entry and slot.
     ///
-    /// The host pins the same value in its config and drops any captured frame
-    /// whose size disagrees, so a layer reconfigured mid-run cannot be
+    /// Used when the catalog closes the window or its layer goes away: a slot
+    /// left behind would keep the last picture alive and let a later session
+    /// read a frame nothing publishes any more. Returns whether an entry was
+    /// removed, so a duplicate retraction can be observed rather than counted
+    /// as a change.
+    #[allow(dead_code)] // Task 7: `LayerGone`/`Closed` retires a layer window's slot.
+    pub fn remove(&self, window: WindowId) -> bool {
+        self.slots().remove(&window);
+        self.entries().remove(&window).is_some()
+    }
+
+    /// The codec id the layer carries for `window`, when it is registered.
+    ///
+    /// The host pins the same id for a 2A capture and drops any frame that
+    /// disagrees; a missing entry is `None`, which a subscription refuses.
+    pub fn codec_id(&self, window: WindowId) -> Option<u16> {
+        self.entries()
+            .get(&window)
+            .map(|(codec_id, _format)| *codec_id)
+    }
+
+    /// The picture the layer produces for `window`, when it is registered.
+    ///
+    /// The host pins the same picture in its config and drops any captured
+    /// frame whose size disagrees, so a layer reconfigured mid-run cannot be
     /// advertised under the catalog entry a client subscribed to.
-    pub fn format(&self) -> CaptureFormat {
-        self.format
+    pub fn format(&self, window: WindowId) -> Option<CaptureFormat> {
+        self.entries()
+            .get(&window)
+            .map(|(_codec_id, format)| *format)
     }
 
-    /// The slot the capture loop publishes this window's frames into.
+    /// The slot the capture loop publishes `window`'s frames into.
     ///
-    /// `None` for a window this factory does not capture, so the caller cannot
+    /// `None` for a window this factory does not carry, so the caller cannot
     /// publish frames no session can ever be attached to.
     pub fn slot(&self, window: WindowId) -> Option<EncodedSlot> {
-        self.slots.get(&window).cloned()
+        self.slots().get(&window).cloned()
+    }
+
+    fn entries(&self) -> MutexGuard<'_, BTreeMap<WindowId, (u16, CaptureFormat)>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn slots(&self) -> MutexGuard<'_, BTreeMap<WindowId, EncodedSlot>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -289,7 +379,18 @@ impl EncoderFactory for PreEncodedFactory {
         profile: &ClientProfile,
         window: WindowId,
     ) -> Result<Box<dyn FrameEncoder>, EncodeError> {
-        if profile.codec_id == CODEC_ID_PYROWAVE || self.codec_id == CODEC_ID_PYROWAVE {
+        let Some((codec_id, format)) = self.entries().get(&window).copied() else {
+            // Nothing to compare the profile against, and inventing a codec
+            // would attach a decoder to bytes it was never promised. Refuse
+            // until the catalog entry names them.
+            return Err(EncodeError::Refused {
+                reason: format!(
+                    "window {window} has no layer entry: its codec and picture are unknown"
+                ),
+            });
+        };
+
+        if profile.codec_id == CODEC_ID_PYROWAVE || codec_id == CODEC_ID_PYROWAVE {
             // Checked before the codec comparison so a PyroWave request always
             // learns the real reason. The bytes exist; the v4 framing and the
             // client-side decoder do not, and sending PyroWave under another
@@ -300,16 +401,16 @@ impl EncoderFactory for PreEncodedFactory {
             });
         }
 
-        if profile.codec_id != self.codec_id {
+        if profile.codec_id != codec_id {
             return Err(EncodeError::Refused {
                 reason: format!(
-                    "profile asks for codec id {} but the layer captures codec id {}",
-                    profile.codec_id, self.codec_id
+                    "profile asks for codec id {} but the layer captures codec id {codec_id}",
+                    profile.codec_id
                 ),
             });
         }
 
-        if let Some(reason) = self.format.mismatch(profile) {
+        if let Some(reason) = format.mismatch(profile) {
             // The layer's picture is fixed for the life of this process, so a
             // profile that names another size, rate, depth or chroma would be
             // attached to bytes its decoder cannot use. Refuse it now, with
@@ -318,7 +419,7 @@ impl EncoderFactory for PreEncodedFactory {
         }
 
         let slot = self
-            .slots
+            .slots()
             .get(&window)
             .cloned()
             .ok_or_else(|| EncodeError::Refused {

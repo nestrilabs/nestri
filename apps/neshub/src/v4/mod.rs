@@ -13,6 +13,7 @@ mod e2e_tests;
 pub mod encoded;
 pub mod frame_store;
 pub mod host;
+pub mod hybrid_factory;
 pub mod pixelforge_encoder;
 #[cfg(test)]
 mod two_window_tests;
