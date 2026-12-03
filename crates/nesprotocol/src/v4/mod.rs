@@ -14,6 +14,7 @@
 pub mod audio;
 pub mod fec;
 pub mod ids;
+pub mod media;
 pub mod wire;
 
 pub use ids::{ClientId, SessionId, StreamId, WIRE_VERSION, WindowId};
@@ -24,6 +25,7 @@ pub use wire::{
     decode_envelope_prefix, encode_envelope, find_tlv, missing_features, put_tlv, read_tlvs,
 };
 
+use self::audio::AudioError;
 use thiserror::Error;
 
 /// Why a v4 message could not be encoded or read.
@@ -91,4 +93,75 @@ pub enum WireError {
     /// would read as requiring fewer features than the sender meant.
     #[error("message {kind:#06x} has a {len}-byte required_features; expected an 8-byte bitmask")]
     BadRequiredFeatures { kind: u16, len: usize },
+
+    /// Fewer bytes than the fixed part of a media header.
+    #[error("media header is {got} bytes, shorter than the {need}-byte fixed header")]
+    TruncatedMediaHeader { need: usize, got: usize },
+
+    /// A media header version this build does not speak. Media datagrams have
+    /// no handshake of their own, so the version byte is the whole negotiation:
+    /// reading a layout this build does not know would misplace every field.
+    #[error("media header version {version} is not the {expected} this build speaks")]
+    BadMediaVersion { version: u8, expected: u8 },
+
+    /// A media kind byte the wire does not define.
+    #[error("media kind {kind} is not a kind this wire defines")]
+    UnknownMediaKind { kind: u8 },
+
+    /// A stream descriptor kind byte this build does not know. Refused rather
+    /// than mapped onto video or audio: guessing which fields follow is how a
+    /// descriptor decodes into something nobody sent.
+    #[error("stream descriptor kind {kind} is not one this build knows")]
+    UnknownDescriptorKind { kind: u8 },
+
+    /// Stream id 0 names no stream.
+    #[error("stream id 0 is not a stream")]
+    ZeroStreamId,
+
+    /// A packet index at or past the frame's packet count. The last index is
+    /// `count - 1`, so a count of zero refuses every index.
+    #[error("packet index {index} is not below the frame's packet count {count}")]
+    PacketIndexPastCount { index: u16, count: u16 },
+
+    /// The extension area's declared length reaches past the datagram.
+    #[error("media extension declares {len} bytes but only {got} remain after the header")]
+    TruncatedMediaExtension { len: usize, got: usize },
+
+    /// The per-frame FEC extension is not the fixed ten-byte value.
+    #[error("FEC extension is {len} bytes; the value is {expected}")]
+    BadFecExtensionLength { len: usize, expected: usize },
+
+    /// A media field that names nothing was zero.
+    #[error("media {field} is zero")]
+    ZeroMediaField { field: &'static str },
+
+    /// A required stream-descriptor field did not arrive.
+    #[error("stream descriptor is missing the {field} field")]
+    MissingDescriptorField { field: &'static str },
+
+    /// A fixed-width stream-descriptor field arrived with the wrong width.
+    #[error("stream descriptor {field} is {len} bytes; expected {expected}")]
+    BadDescriptorFieldLength {
+        field: &'static str,
+        len: usize,
+        expected: usize,
+    },
+
+    /// A nested audio descriptor body is longer than one TLV can carry.
+    #[error("nested audio descriptor is {len} bytes; a TLV value holds at most {max}")]
+    DescriptorTooLong { len: usize, max: usize },
+
+    /// The nested audio descriptor was refused. The audio reader's own error is
+    /// kept, boxed so the two error types can name each other without either
+    /// being infinitely sized, and callers can still match the precise reason.
+    #[error("nested audio descriptor refused: {0}")]
+    AudioDescriptor(Box<AudioError>),
+}
+
+impl From<audio::AudioError> for WireError {
+    fn from(error: audio::AudioError) -> Self {
+        // Boxed: `AudioError` already carries a `WireError`, so naming it by
+        // value here would make the two types infinitely sized.
+        Self::AudioDescriptor(Box::new(error))
+    }
 }
