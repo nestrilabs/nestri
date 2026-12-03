@@ -114,8 +114,8 @@ body
 Control bodies carry the same fields as `WindowInfo` and use UTF-8 strings.
 `BufferFrame` carries the window id, a per-window frame sequence, width, height,
 DRM fourcc, modifier, plane count and per-plane offset/stride. Its ancillary
-data is `SCM_RIGHTS` with the DMA-BUF plane fds followed by one optional sync
-fd. `BufferRequest`/`BufferCancel` are host → compositor; `BufferAck` is
+data is `SCM_RIGHTS` with the DMA-BUF plane fds followed by one **mandatory**
+sync fd. `BufferRequest`/`BufferCancel` are host → compositor; `BufferAck` is
 compositor → host? **No:** the host acknowledges a frame after every subscribed
 encoder has finished reading it, so `BufferAck` is neshub → nescope.
 
@@ -127,10 +127,12 @@ immediate ack.
 ### Readiness
 
 A dmabuf being committed does not mean its GPU writes have completed. Each
-`BufferFrame` carries a `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` read fence when the
-driver can provide one. The hub polls that fd in the encoder worker before
-importing/encoding; a buffer without a fence is not used as a compositor source.
-This is the only synchronization rule in 2B1. No CPU copy is made.
+`BufferFrame` carries a `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` read fence. The hub
+polls that fd in the encoder worker before importing/encoding; a window whose
+buffer cannot produce a fence is not a compositor source, and a subscription to
+it is refused with `CAPTURE_UNAVAILABLE` at subscribe time. No unfenced
+`BufferFrame` exists on this wire. This is the only synchronization rule in 2B1.
+No CPU copy is made.
 
 ## Source selection
 
