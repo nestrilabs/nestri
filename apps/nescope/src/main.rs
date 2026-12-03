@@ -71,6 +71,7 @@ mod handlers;
 mod hdr;
 mod input;
 mod input_ipc;
+mod layer_ipc;
 mod libinput_backend;
 //mod screenshot_ipc;
 //mod screenshot_wire;
@@ -406,6 +407,54 @@ fn main() {
                 |_, socket, data| Ok(service_window_ipc(socket, &mut data.state)),
             )
             .expect("Failed to register window IPC reader");
+    }
+
+    // ── Layer surface registry ────────────────────────────────────────────
+    // Every capture layer in every game process dials this socket to name the
+    // native surface it presents to, so the compositor is the listener here.
+    // Bound before a game is launched, so a layer that loads in that game
+    // always finds it: the layer tries once. A registry that cannot be bound
+    // costs layer attribution and nothing else.
+    let layer_ipc_path = layer_ipc::LayerIpcServer::default_path();
+    let layer_ipc = match layer_ipc::LayerIpcServer::bind(&layer_ipc_path) {
+        Ok(server) => {
+            tracing::info!("Layer surface registry: {}", layer_ipc_path.display());
+            Some(server)
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Layer surface registry {} unavailable ({e}) — layer surfaces will not be attributed",
+                layer_ipc_path.display()
+            );
+            None
+        }
+    };
+    if let Some(server) = layer_ipc {
+        loop_handle
+            .insert_source(
+                Generic::new(server, Interest::READ, Mode::Level),
+                |_, server, _data| {
+                    // One wake can carry several clients' messages, so drain
+                    // until the registry is quiet. Task 3 maps these into the
+                    // catalog; until then they are drained so no capture layer
+                    // backs up on a socket nobody reads.
+                    let mut buf = [0u8; nesprotocol::v4::layer_ipc::LAYER_IPC_HEADER_LEN];
+                    loop {
+                        match server.recv(&mut buf) {
+                            Ok(Some((pid, message))) => {
+                                tracing::debug!("layer registry — {message:?} from pid {pid}");
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                tracing::debug!("layer registry — {e}");
+                                break;
+                            }
+                        }
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
+            .expect("Failed to register layer surface registry");
     }
 
     // Said out loud because in compositor mode nothing else can work them out.

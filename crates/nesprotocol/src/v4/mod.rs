@@ -30,7 +30,11 @@ pub mod window_ipc;
 pub mod wire;
 
 pub use ids::{ClientId, SessionId, StreamId, WIRE_VERSION, WindowId};
-pub use layer_ipc::{LayerSurfaceKey, LayerSurfaceKind};
+pub use layer_ipc::{
+    LAYER_IPC_HEADER_LEN, LAYER_IPC_MAGIC, LAYER_SOCKET_FILE, LAYER_STATE_ADDED,
+    LAYER_STATE_REMOVED, LayerMessage, LayerSurfaceKey, LayerSurfaceKind, decode_layer_message,
+    default_socket_path, encode_layer_message,
+};
 
 /// The ALPN of a v4 connection.
 ///

@@ -30,6 +30,7 @@ mod dispatch;
 mod encode;
 mod framebuffer;
 mod instance;
+mod layer_ipc;
 mod layer_surface;
 mod memory;
 mod pacing;

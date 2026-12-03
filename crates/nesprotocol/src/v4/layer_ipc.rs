@@ -1,4 +1,5 @@
-//! What a layer-captured surface is named by.
+//! What a layer-captured surface is named by, and how that name reaches the
+//! compositor.
 //!
 //! The implicit layer sees a native surface — a `wl_surface`, an X11 window —
 //! and nothing else that identifies the window it belongs to. The compositor
@@ -10,6 +11,33 @@
 //! The variants' discriminants are the wire values. They are separate from the
 //! ids because a Wayland object id and an X11 window id occupy different
 //! namespaces and may collide numerically.
+//!
+//! # The registry message
+//!
+//! ```text
+//! offset  0  magic u32 LE    0x4C59_5231, "LYR1"
+//! offset  4  kind u8         LayerSurfaceKind: 1 Wayland, 2 X11
+//! offset  5  state u8        1 added, 2 removed
+//! offset  6  reserved u16    must be 0
+//! offset  8  id u32 LE       the native surface id
+//! ```
+//!
+//! Twelve bytes, one `SOCK_SEQPACKET` datagram, one event: a surface entered
+//! the compositor's registry or left it. There is no pid in the message. The
+//! sending process is named by the kernel's `SCM_CREDENTIALS`, which a socket
+//! with `SO_PASSCRED` attaches to every datagram it receives, because a pid a
+//! sender writes for itself is a claim and the compositor attributes frames to
+//! it.
+//!
+//! The state is separate from the kind rather than folded into it: a kind
+//! answers "which window system names this surface" and a state answers "did
+//! it arrive or leave", and a wire that mixed them would need a new kind byte
+//! for every event a later version adds.
+//!
+//! [`default_socket_path`] is the one definition of where the socket lives, so
+//! the compositor that binds it and the layer that dials it cannot disagree.
+
+use std::path::{Path, PathBuf};
 
 /// Which native window system a surface belongs to.
 ///
@@ -33,6 +61,132 @@ pub enum LayerSurfaceKind {
 pub struct LayerSurfaceKey {
     pub kind: LayerSurfaceKind,
     pub id: u32,
+}
+
+// ── The wire ──────────────────────────────────────────────────────────────────
+
+/// `"LYR1"` little-endian: the first four bytes of every registry datagram.
+pub const LAYER_IPC_MAGIC: u32 = 0x4C59_5231;
+
+/// The fixed width of a registry message: `magic(4) + kind(1) + state(1) +
+/// reserved(2) + id(4)`.
+///
+/// A datagram of any other length is refused. There is no body and so no body
+/// length: the header is the message.
+pub const LAYER_IPC_HEADER_LEN: usize = 12;
+
+/// A surface entered the registry.
+pub const LAYER_STATE_ADDED: u8 = 1;
+/// A surface left the registry.
+pub const LAYER_STATE_REMOVED: u8 = 2;
+
+/// The file name of the layer registry socket.
+pub const LAYER_SOCKET_FILE: &str = "nestri-layer.sock";
+
+/// The registry socket the compositor binds and the capture layer dials.
+///
+/// `$XDG_RUNTIME_DIR/nestri-layer.sock`, or `/tmp/nestri-layer.sock` for a
+/// process with no runtime directory. Both ends name this function rather than
+/// spelling the path themselves: a path each side derived on its own would be
+/// two facts that can disagree, and the failure would be a registry nothing
+/// ever joins.
+pub fn default_socket_path() -> PathBuf {
+    socket_path_in(std::env::var_os("XDG_RUNTIME_DIR"))
+}
+
+/// [`default_socket_path`] with the environment injected, for the test.
+fn socket_path_in(runtime_dir: Option<std::ffi::OsString>) -> PathBuf {
+    match runtime_dir {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join(LAYER_SOCKET_FILE),
+        _ => Path::new("/tmp").join(LAYER_SOCKET_FILE),
+    }
+}
+
+/// One registry event: a named surface arrived, or the same surface left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerMessage {
+    /// The surface now exists and its frames belong to the window that owns it.
+    Added(LayerSurfaceKey),
+    /// The surface is gone; the window keeps any other capture source it has.
+    Removed(LayerSurfaceKey),
+}
+
+impl LayerMessage {
+    /// The surface this message is about.
+    ///
+    /// Both states name one surface, and the key is the same in both, so a
+    /// reader that has already matched the state does not need to destructure
+    /// the variant to find it.
+    pub const fn key(&self) -> LayerSurfaceKey {
+        match self {
+            Self::Added(key) | Self::Removed(key) => *key,
+        }
+    }
+
+    /// This message's state byte.
+    pub const fn state(&self) -> u8 {
+        match self {
+            Self::Added(_) => LAYER_STATE_ADDED,
+            Self::Removed(_) => LAYER_STATE_REMOVED,
+        }
+    }
+}
+
+/// Encode one message into its fixed twelve bytes.
+///
+/// Infallible: every message this type can hold has a form. The one value the
+/// decoder refuses — an id of zero, which names no surface — is still written
+/// here rather than made an error, because the capture layer's client refuses
+/// to send it and a sender that bypasses the client must not be able to
+/// produce a message this build would accept.
+pub fn encode_layer_message(message: &LayerMessage) -> [u8; LAYER_IPC_HEADER_LEN] {
+    let key = message.key();
+    let mut bytes = [0u8; LAYER_IPC_HEADER_LEN];
+    bytes[0..4].copy_from_slice(&LAYER_IPC_MAGIC.to_le_bytes());
+    bytes[4] = key.kind as u8;
+    bytes[5] = message.state();
+    // Bytes 6..8 are reserved and are already zero.
+    bytes[8..12].copy_from_slice(&key.id.to_le_bytes());
+    bytes
+}
+
+/// Decode exactly one registry datagram.
+///
+/// `None` for every refusal: a length other than [`LAYER_IPC_HEADER_LEN`] (a
+/// short message is not a smaller one, and trailing bytes are a second message
+/// nobody framed), a magic that is not [`LAYER_IPC_MAGIC`], a kind or state
+/// this build does not define, a nonzero reserved word, and an id of zero.
+///
+/// A registry treats a refusal as a dropped datagram, not as a failed socket:
+/// the sender is another process's capture layer, and one malformed message
+/// must not cost the compositor every surface announced after it.
+pub fn decode_layer_message(bytes: &[u8]) -> Option<LayerMessage> {
+    if bytes.len() != LAYER_IPC_HEADER_LEN {
+        return None;
+    }
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if magic != LAYER_IPC_MAGIC {
+        return None;
+    }
+    let kind = match bytes[4] {
+        1 => LayerSurfaceKind::Wayland,
+        2 => LayerSurfaceKind::X11,
+        _ => return None,
+    };
+    let state = bytes[5];
+    if bytes[6] != 0 || bytes[7] != 0 {
+        return None;
+    }
+    let id = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if id == 0 {
+        return None;
+    }
+    let key = LayerSurfaceKey { kind, id };
+    match state {
+        LAYER_STATE_ADDED => Some(LayerMessage::Added(key)),
+        LAYER_STATE_REMOVED => Some(LayerMessage::Removed(key)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -83,6 +237,133 @@ mod tests {
         );
     }
 
+    // ── Message codec ─────────────────────────────────────────────────────
+
+    /// Both states, both kinds, and every field at its documented offset: a
+    /// round trip alone would pass with two fields swapped.
+    #[test]
+    fn a_layer_message_round_trips() {
+        let added = LayerMessage::Added(LayerSurfaceKey {
+            kind: LayerSurfaceKind::Wayland,
+            id: 42,
+        });
+        let removed = LayerMessage::Removed(LayerSurfaceKey {
+            kind: LayerSurfaceKind::X11,
+            id: 7,
+        });
+
+        for message in [added, removed] {
+            let bytes = encode_layer_message(&message);
+            assert_eq!(bytes.len(), LAYER_IPC_HEADER_LEN);
+            assert_eq!(
+                decode_layer_message(&bytes),
+                Some(message),
+                "{message:?} survives the wire"
+            );
+        }
+
+        let bytes = encode_layer_message(&added);
+        assert_eq!(&bytes[0..4], &LAYER_IPC_MAGIC.to_le_bytes());
+        assert_eq!(bytes[4], LayerSurfaceKind::Wayland as u8, "kind");
+        assert_eq!(bytes[5], LAYER_STATE_ADDED, "state added");
+        assert_eq!(&bytes[6..8], &[0, 0], "reserved is zero");
+        assert_eq!(&bytes[8..12], &42u32.to_le_bytes(), "id");
+
+        let bytes = encode_layer_message(&removed);
+        assert_eq!(bytes[4], LayerSurfaceKind::X11 as u8, "kind");
+        assert_eq!(bytes[5], LAYER_STATE_REMOVED, "state removed");
+        assert_eq!(&bytes[8..12], &7u32.to_le_bytes(), "id");
+
+        // The magic, byte for byte. The constant spells "LYR1" read as a word,
+        // so on the wire — little-endian, like every field here — it reads in
+        // the other order; the window IPC's "N4W1" has the same shape.
+        assert_eq!(
+            &encode_layer_message(&added)[0..4],
+            &[0x31, 0x52, 0x59, 0x4C]
+        );
+    }
+
+    /// The datagram is exactly one header. A short one has no id, and a longer
+    /// one is a second message nobody framed.
+    #[test]
+    fn a_short_or_trailing_layer_message_is_refused() {
+        let good = encode_layer_message(&LayerMessage::Added(LayerSurfaceKey {
+            kind: LayerSurfaceKind::Wayland,
+            id: 42,
+        }));
+
+        assert_eq!(decode_layer_message(&[]), None);
+        for len in 1..LAYER_IPC_HEADER_LEN {
+            assert_eq!(
+                decode_layer_message(&good[..len]),
+                None,
+                "{len} bytes is short of the {LAYER_IPC_HEADER_LEN}-byte header"
+            );
+        }
+
+        let mut trailing = good.to_vec();
+        trailing.push(0x00);
+        assert_eq!(decode_layer_message(&trailing), None, "a byte past the id");
+        let mut long = good.to_vec();
+        long.extend_from_slice(&good);
+        assert_eq!(decode_layer_message(&long), None, "two messages in one");
+
+        let mut bad_magic = good;
+        bad_magic[0] ^= 0xFF;
+        assert_eq!(decode_layer_message(&bad_magic), None, "bad magic");
+
+        // The untouched message still decodes: the refusals above are about
+        // framing, not about the message shape.
+        assert_eq!(
+            decode_layer_message(&good),
+            Some(LayerMessage::Added(LayerSurfaceKey {
+                kind: LayerSurfaceKind::Wayland,
+                id: 42,
+            }))
+        );
+    }
+
+    /// A kind, a state, or a reserved byte this build does not define. Each is
+    /// refused rather than read as the nearest value it resembles.
+    #[test]
+    fn an_undefined_kind_state_or_reserved_byte_is_refused() {
+        let good = encode_layer_message(&LayerMessage::Added(LayerSurfaceKey {
+            kind: LayerSurfaceKind::Wayland,
+            id: 42,
+        }));
+
+        for kind in [0u8, 3, 0xFF] {
+            let mut bytes = good;
+            bytes[4] = kind;
+            assert_eq!(decode_layer_message(&bytes), None, "kind {kind}");
+        }
+
+        for state in [0u8, 3, 0xFF] {
+            let mut bytes = good;
+            bytes[5] = state;
+            assert_eq!(decode_layer_message(&bytes), None, "state {state}");
+        }
+
+        // Reserved bytes are the wire's promise that a later version can
+        // define them; a value this build would ignore is not free to set.
+        for at in [6usize, 7] {
+            let mut bytes = good;
+            bytes[at] = 1;
+            assert_eq!(decode_layer_message(&bytes), None, "reserved byte {at}");
+        }
+    }
+
+    /// Surface id 0 names no surface on this wire, as on the control wire.
+    #[test]
+    fn a_layer_message_naming_no_surface_is_refused() {
+        let mut bytes = encode_layer_message(&LayerMessage::Added(LayerSurfaceKey {
+            kind: LayerSurfaceKind::X11,
+            id: 7,
+        }));
+        bytes[8..12].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode_layer_message(&bytes), None);
+    }
+
     /// Keys are used as map keys by the compositor, so both fields must take
     /// part in the hash.
     #[test]
@@ -109,6 +390,39 @@ mod tests {
                 id: 7,
             }),
             Some(&"x11")
+        );
+    }
+
+    /// A message names its surface and its state without the reader having to
+    /// re-derive either from the variant.
+    #[test]
+    fn a_message_names_its_key_and_state() {
+        let key = LayerSurfaceKey {
+            kind: LayerSurfaceKind::Wayland,
+            id: 42,
+        };
+        assert_eq!(LayerMessage::Added(key).key(), key);
+        assert_eq!(LayerMessage::Removed(key).key(), key);
+        assert_eq!(LayerMessage::Added(key).state(), LAYER_STATE_ADDED);
+        assert_eq!(LayerMessage::Removed(key).state(), LAYER_STATE_REMOVED);
+    }
+
+    /// The socket lives in the per-user runtime directory; `/tmp` is only for
+    /// a process that has no runtime directory. Both ends derive it here.
+    #[test]
+    fn the_registry_socket_lives_in_the_runtime_directory() {
+        assert_eq!(
+            socket_path_in(Some("/run/user/1000".into())),
+            PathBuf::from("/run/user/1000/nestri-layer.sock")
+        );
+        assert_eq!(
+            socket_path_in(None),
+            PathBuf::from("/tmp/nestri-layer.sock")
+        );
+        assert_eq!(
+            socket_path_in(Some("".into())),
+            PathBuf::from("/tmp/nestri-layer.sock"),
+            "an empty variable names no runtime directory"
         );
     }
 }

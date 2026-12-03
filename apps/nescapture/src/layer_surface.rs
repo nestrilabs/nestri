@@ -13,7 +13,7 @@ use crate::dispatch_key;
 use crate::state::INSTANCE_STATE;
 use ash::vk::{self, Handle};
 use dashmap::DashMap;
-use nesprotocol::v4::layer_ipc::{LayerSurfaceKey, LayerSurfaceKind};
+use nesprotocol::v4::layer_ipc::{LayerMessage, LayerSurfaceKey, LayerSurfaceKind};
 use once_cell::sync::Lazy;
 use std::os::raw::c_void;
 use std::sync::{Arc, OnceLock};
@@ -59,9 +59,22 @@ pub fn forget_surface(surface: vk::SurfaceKHR) -> Option<LayerSurfaceKey> {
 /// Called from `vkDestroyInstance` before its state is removed. The handles a
 /// destroyed instance owned may be reused by a later instance in the same
 /// process, so leaving their names behind would misattribute a new window.
+/// Their compositor entries go with them: an instance cannot be destroyed
+/// before the surfaces it owns, so a name still recorded here is one the
+/// application never destroyed, and the catalog must stop attributing it.
 pub fn forget_instance(instance: vk::Instance) {
     let owner = instance.as_raw();
-    SURFACE_KEYS.retain(|_, (instance, _)| *instance != owner);
+    let mut orphaned = Vec::new();
+    SURFACE_KEYS.retain(|_, (instance, key)| {
+        if *instance != owner {
+            return true;
+        }
+        orphaned.push(*key);
+        false
+    });
+    for key in orphaned {
+        announce_removed(key);
+    }
 }
 
 // ── Native ids ────────────────────────────────────────────────────────────────
@@ -202,6 +215,7 @@ pub unsafe extern "system" fn vkCreateWaylandSurfaceKHR(
     if let Some(key) = wayland_surface_id(info.surface).and_then(wayland_key) {
         let surface = unsafe { *p_surface };
         remember_surface(instance, surface, key);
+        announce_added(key);
         log::debug!("layer surface — wayland id {} for {:?}", key.id, surface);
     } else {
         log::warn!(
@@ -234,6 +248,7 @@ pub unsafe extern "system" fn vkCreateXcbSurfaceKHR(
     if let Some(key) = xcb_key(info.window) {
         let surface = unsafe { *p_surface };
         remember_surface(instance, surface, key);
+        announce_added(key);
         log::debug!("layer surface — xcb window {:#x} for {:?}", key.id, surface);
     } else {
         log::warn!("layer surface — xcb window id 0 names no window; surface left unnamed");
@@ -268,6 +283,7 @@ pub unsafe extern "system" fn vkCreateXlibSurfaceKHR(
         Some(key) => {
             let surface = unsafe { *p_surface };
             remember_surface(instance, surface, key);
+            announce_added(key);
             log::debug!(
                 "layer surface — xlib window {:#x} for {:?}",
                 key.id,
@@ -299,7 +315,22 @@ pub unsafe extern "system" fn vkDestroySurfaceKHR(
     {
         unsafe { destroy(instance, surface, p_allocator) };
     }
-    forget_surface(surface);
+    if let Some(key) = forget_surface(surface) {
+        announce_removed(key);
+    }
+}
+
+/// Tell the compositor a surface it can now attribute exists.
+///
+/// Best effort by construction: a compositor that is not listening costs the
+/// catalog this one window's layer source, never the surface.
+fn announce_added(key: LayerSurfaceKey) {
+    crate::layer_ipc::announce(&LayerMessage::Added(key));
+}
+
+/// Tell the compositor a surface it could attribute is gone.
+fn announce_removed(key: LayerSurfaceKey) {
+    crate::layer_ipc::announce(&LayerMessage::Removed(key));
 }
 
 #[cfg(test)]
