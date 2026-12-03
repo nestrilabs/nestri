@@ -13,6 +13,7 @@
 
 pub mod audio;
 pub mod clock;
+pub mod codec;
 pub mod control;
 pub mod errors;
 pub mod fec;

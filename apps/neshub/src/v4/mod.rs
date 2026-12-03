@@ -1,0 +1,8 @@
+//! neshub's v4 host: layer capture on one side, the v4 wire on the other.
+//!
+//! Plan 2A is the thinnest end-to-end slice: one Vulkan layer-captured window,
+//! encoded by `nescapture`, carried over the v4 wire to one real client. The
+//! modules here turn the layer's existing IPC into v4 captures and feed a
+//! `nessession` host with a pre-encoded encoder adapter.
+
+pub mod capture;

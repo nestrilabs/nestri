@@ -9,6 +9,7 @@ mod pyro;
 mod screenshot;
 mod session;
 mod ticket;
+mod v4;
 
 use std::path::PathBuf;
 use std::sync::Arc;
