@@ -17,8 +17,9 @@ pub mod wire;
 pub use ids::{ClientId, SessionId, StreamId, WIRE_VERSION, WindowId};
 pub use wire::{
     ENVELOPE_HEADER_LEN, Envelope, FLAG_REQUEST, FLAG_RESPONSE, FeatureSet, KNOWN_FEATURES,
-    MAX_CONTROL_BODY, TAG_REQUIRED_FEATURES, Tlv, check_required_features, decode_envelope,
-    encode_envelope, find_tlv, missing_features, put_tlv, read_tlvs,
+    MAX_CONTROL_BODY, TAG_REQUIRED_FEATURES, Tlv, check_required_features,
+    check_required_features_against, check_required_features_for, decode_envelope,
+    decode_envelope_prefix, encode_envelope, find_tlv, missing_features, put_tlv, read_tlvs,
 };
 
 use thiserror::Error;
@@ -32,7 +33,12 @@ use thiserror::Error;
 /// Every variant names the bytes it was unhappy about. A decoder that says only
 /// "malformed" leaves the far end guessing whether it sent the wrong message or
 /// the connection mangled it, and those need different fixes.
+///
+/// Not exhaustive: modules built on this wire (media, audio, FEC) add their own
+/// refusals, and a caller outside the crate should match the cases it can act
+/// on rather than the whole list.
 #[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WireError {
     /// Fewer bytes than the fixed part of an envelope.
     #[error("message is {got} bytes, shorter than the {need}-byte envelope header")]
@@ -71,11 +77,16 @@ pub enum WireError {
 
     /// The peer requires features this build does not implement. Guessing what
     /// it meant is how a handshake succeeds and the picture never arrives.
-    #[error("peer requires wire features this build does not implement: {unknown:#x}")]
-    UnsupportedRequiredFeature { unknown: FeatureSet },
+    ///
+    /// `kind` names the message that failed, so the caller can answer the right
+    /// request rather than only reporting that something did not work.
+    #[error(
+        "message {kind:#06x} requires wire features this build does not implement: {unknown:#x}"
+    )]
+    UnsupportedRequiredFeature { kind: u16, unknown: FeatureSet },
 
     /// A `required_features` value that is not a full bitmask. A truncated mask
     /// would read as requiring fewer features than the sender meant.
-    #[error("required_features is {len} bytes; expected an 8-byte bitmask")]
-    BadRequiredFeatures { len: usize },
+    #[error("message {kind:#06x} has a {len}-byte required_features; expected an 8-byte bitmask")]
+    BadRequiredFeatures { kind: u16, len: usize },
 }

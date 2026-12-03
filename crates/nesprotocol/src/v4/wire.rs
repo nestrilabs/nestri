@@ -64,10 +64,32 @@ pub type FeatureSet = u64;
 /// when it lands.
 pub const KNOWN_FEATURES: FeatureSet = 0;
 
+// ── Tag ranges ──────────────────────────────────────────────────
+//
+// The 16-bit tag space is partitioned so a module can add fields without
+// picking a number another module already owns. The ranges are the whole
+// contract; a tag means nothing outside the range it was assigned in.
+//
+//   0x0000           never used: a zero tag reads as "no field" in code
+//                    that checks for it, so nothing may mean anything by it.
+//   0x0001..=0x00FF  envelope-level. Constrains how the whole message is
+//                    read, whatever its kind. `TAG_REQUIRED_FEATURES` is
+//                    0x0001.
+//   0x0100..=0x01FF  control message discriminators, where a message carries
+//                    a sub-type inside its body.
+//   0x0200..=0x7FFF  control field tags: the fields of a control message.
+//   0x8000..=0xFFFF  media-extension tags, per-packet fields in the datagram
+//                    extension area.
+//
+// A new field goes in the range of the thing it belongs to. Nothing is
+// reassigned across ranges, so a reader can tell from the number alone which
+// of its handlers should have understood it.
+
 /// Tag for the `required_features` TLV.
 ///
-/// In the envelope's own range (`0x0001..=0x00FF`) because it constrains how
-/// the whole message is read, not what one field means.
+/// In the envelope-level range (`0x0001..=0x00FF`): it constrains how the whole
+/// message is read, not what one field means, so it is checked before any
+/// per-message handler sees the body.
 pub const TAG_REQUIRED_FEATURES: u16 = 0x0001;
 
 /// One control message: a type, flags, and a TLV body.
@@ -93,16 +115,21 @@ pub struct Tlv<'a> {
 
 /// Append one TLV: `[tag u16 LE][length u16 LE][value]`.
 ///
+/// A value is at most 65535 bytes — that is what the 16-bit length can say. A
+/// field larger than that (an opaque codec config, say) must be split across
+/// several TLVs of its own, since the wire has no length escape and the
+/// envelope's [`MAX_CONTROL_BODY`] ceiling is only 64 KiB anyway.
+///
 /// # Panics
 ///
-/// A value longer than a `u16` can describe. There is no way to encode it and
+/// A value longer than 65535 bytes. There is no way to encode it and
 /// truncating it would produce a body that reads back as a different message,
 /// so this is a caller bug rather than a wire condition. In practice the
 /// [`MAX_CONTROL_BODY`] ceiling refuses such a message first.
 pub fn put_tlv(out: &mut Vec<u8>, tag: u16, value: &[u8]) {
     assert!(
         value.len() <= u16::MAX as usize,
-        "a TLV value of {} bytes does not fit a u16 length",
+        "a TLV value of {} bytes exceeds the 65535-byte limit; split the field across TLVs",
         value.len()
     );
     out.reserve(4 + value.len());
@@ -157,9 +184,16 @@ pub fn read_tlvs(body: &[u8]) -> Result<Vec<Tlv<'_>>, WireError> {
 
 /// The value of the last TLV with `tag`, if the body carries one.
 ///
-/// Last, not first: a body that repeats a tag is read the way every
-/// last-write-wins protocol reads one, and a sender that appends an updated
-/// field is understood without a new mechanism.
+/// Last, not first, and only for **scalar** fields: a body that repeats a tag
+/// is read the way every last-write-wins protocol reads one, so a sender that
+/// appends an updated field is understood without a new mechanism.
+///
+/// `required_features` is the exception and must not be read through here. Its
+/// masks are **cumulative**: every occurrence contributes its bits and a later
+/// mask cannot relax an earlier requirement, or a sender could smuggle a
+/// required feature past a reader by repeating the tag with a weaker mask.
+/// Use [`check_required_features`] (or [`check_required_features_against`]),
+/// which walks every occurrence instead of picking one.
 pub fn find_tlv<'a>(tlvs: &[Tlv<'a>], tag: u16) -> Option<&'a [u8]> {
     tlvs.iter()
         .rev()
@@ -172,38 +206,71 @@ pub fn missing_features(required: FeatureSet) -> FeatureSet {
     required & !KNOWN_FEATURES
 }
 
-/// Refuse a body that requires a feature this build lacks.
+/// Refuse a body that requires features `known` lacks, naming `kind` in the
+/// error.
 ///
-/// Public because media extensions are TLV lists too, and a later module that
-/// reads one directly must apply the same rule rather than invent a second.
-pub fn check_required_features(body: &[u8]) -> Result<(), WireError> {
+/// `known` is explicit rather than always [`KNOWN_FEATURES`] so a caller that
+/// has negotiated a feature set can apply the same rule to it — and so the
+/// check can be tested without first implementing a feature.
+///
+/// Every `required_features` occurrence contributes. The masks are cumulative,
+/// not last-write-wins: a body that asks for bit 3 and then repeats the tag
+/// with zero still requires bit 3. Picking one mask would let a sender relax a
+/// requirement by repeating it.
+pub fn check_required_features_against(
+    known: FeatureSet,
+    kind: u16,
+    body: &[u8],
+) -> Result<(), WireError> {
     for tlv in read_tlvs(body)? {
         if tlv.tag != TAG_REQUIRED_FEATURES {
             continue;
         }
         if tlv.value.len() != 8 {
             return Err(WireError::BadRequiredFeatures {
+                kind,
                 len: tlv.value.len(),
             });
         }
         // Exactly eight bytes: a mask is not a prefix of one, and guessing what
         // a short one meant is the same mistake as skipping an unknown bit.
         let mask: [u8; 8] = tlv.value.try_into().expect("checked to be 8 bytes");
-        let unknown = missing_features(FeatureSet::from_le_bytes(mask));
+        let unknown = FeatureSet::from_le_bytes(mask) & !known;
         if unknown != 0 {
-            return Err(WireError::UnsupportedRequiredFeature { unknown });
+            return Err(WireError::UnsupportedRequiredFeature { kind, unknown });
         }
     }
     Ok(())
 }
 
+/// Refuse a body that requires a feature this build lacks, naming the message.
+pub fn check_required_features_for(kind: u16, body: &[u8]) -> Result<(), WireError> {
+    check_required_features_against(KNOWN_FEATURES, kind, body)
+}
+
+/// Refuse a body that requires a feature this build lacks.
+///
+/// Public because media extensions are TLV lists too, and a later module that
+/// reads one directly must apply the same rule rather than invent a second.
+/// The kind is unknown here; [`check_required_features_for`] names it in the
+/// error when the caller has one.
+pub fn check_required_features(body: &[u8]) -> Result<(), WireError> {
+    check_required_features_for(0, body)
+}
+
 /// Append one envelope: `[kind u16 LE][flags u16 LE][length u32 LE][body]`.
+///
+/// Writes exactly one message. [`decode_envelope`] reads exactly one message
+/// back, so a caller that puts several in one buffer is the one that has to
+/// split them: either on the 8-byte header or with [`decode_envelope_prefix`].
 ///
 /// # Errors
 ///
-/// [`WireError::ZeroKind`] for message type 0, and [`WireError::BodyTooLarge`]
-/// past [`MAX_CONTROL_BODY`]. Nothing is appended in either case, so a caller
-/// that builds a batch in one buffer does not have to truncate it back.
+/// [`WireError::ZeroKind`] for message type 0, [`WireError::BodyTooLarge`] past
+/// [`MAX_CONTROL_BODY`], and whatever [`read_tlvs`] reports for a body that is
+/// not a TLV list. A sender must not be able to emit a message its own decoder
+/// refuses. Nothing is appended in any case, so a caller does not have to
+/// truncate its buffer back.
 pub fn encode_envelope(out: &mut Vec<u8>, message: &Envelope) -> Result<(), WireError> {
     if message.kind == 0 {
         return Err(WireError::ZeroKind);
@@ -214,6 +281,9 @@ pub fn encode_envelope(out: &mut Vec<u8>, message: &Envelope) -> Result<(), Wire
             max: MAX_CONTROL_BODY,
         });
     }
+    // A body that does not read back as a TLV list is not a message this wire
+    // defines, and emitting it would push the failure onto the far end.
+    read_tlvs(&message.body)?;
     out.reserve(ENVELOPE_HEADER_LEN + message.body.len());
     out.extend_from_slice(&message.kind.to_le_bytes());
     out.extend_from_slice(&message.flags.to_le_bytes());
@@ -224,6 +294,10 @@ pub fn encode_envelope(out: &mut Vec<u8>, message: &Envelope) -> Result<(), Wire
 }
 
 /// Read exactly one envelope from the front of `buf`.
+///
+/// Strict about it: anything after the first message is refused rather than
+/// silently dropped. A stream reader that holds several messages should call
+/// [`decode_envelope_prefix`] and keep the tail.
 ///
 /// # Errors
 ///
@@ -237,8 +311,34 @@ pub fn encode_envelope(out: &mut Vec<u8>, message: &Envelope) -> Result<(), Wire
 ///   that is not one is refused here rather than at the first field read.
 /// * [`WireError::UnsupportedRequiredFeature`] — the body requires a feature
 ///   this build lacks. Refused at the envelope, before any handler sees it, so
-///   no handler can act on a message it only half understands.
+///   no handler can act on a message it only half understands. The error names
+///   the envelope's kind.
 pub fn decode_envelope(buf: &[u8]) -> Result<Envelope, WireError> {
+    let (message, consumed) = decode_envelope_prefix(buf)?;
+    if buf.len() > consumed {
+        return Err(WireError::TrailingBytes {
+            extra: buf.len() - consumed,
+        });
+    }
+    Ok(message)
+}
+
+/// Read one envelope from the front of `buf`, returning it and how many bytes
+/// it occupied.
+///
+/// The stream-reader form. Everything after the returned length belongs to the
+/// next message and is left to the caller, so a buffer holding several frames
+/// can be drained in a loop without copying:
+///
+/// ```text
+/// let (message, n) = decode_envelope_prefix(&buf)?;
+/// buf.drain(..n);
+/// ```
+///
+/// The checks are [`decode_envelope`]'s, minus the strictness about what
+/// follows: a truncated *tail* is still a refusal, but a complete message
+/// followed by more bytes is not an error here.
+pub fn decode_envelope_prefix(buf: &[u8]) -> Result<(Envelope, usize), WireError> {
     if buf.len() < ENVELOPE_HEADER_LEN {
         return Err(WireError::TruncatedEnvelope {
             need: ENVELOPE_HEADER_LEN,
@@ -265,15 +365,10 @@ pub fn decode_envelope(buf: &[u8]) -> Result<Envelope, WireError> {
             got: buf.len() - ENVELOPE_HEADER_LEN,
         });
     }
-    if buf.len() > end {
-        return Err(WireError::TrailingBytes {
-            extra: buf.len() - end,
-        });
-    }
 
     let body = buf[ENVELOPE_HEADER_LEN..end].to_vec();
-    check_required_features(&body)?;
-    Ok(Envelope { kind, flags, body })
+    check_required_features_for(kind, &body)?;
+    Ok((Envelope { kind, flags, body }, end))
 }
 
 #[cfg(test)]
@@ -343,10 +438,12 @@ mod tests {
 
     #[test]
     fn a_truncated_envelope_is_refused() {
+        // A legal body — one empty TLV — so every refusal below is about the
+        // bytes being cut short, not about the body being malformed.
         let sent = Envelope {
             kind: 7,
             flags: 0,
-            body: vec![1, 2, 3, 4],
+            body: body_of(&[(0x0200, &[])]),
         };
         let bytes = encoded(&sent);
         assert_eq!(bytes.len(), ENVELOPE_HEADER_LEN + 4);
@@ -365,6 +462,11 @@ mod tests {
             decode_envelope(&bytes[..10]),
             Err(WireError::TruncatedBody { len: 4, got: 2 }),
             "a length field is a claim about bytes that must have arrived"
+        );
+        assert_eq!(
+            decode_envelope_prefix(&bytes[..10]),
+            Err(WireError::TruncatedBody { len: 4, got: 2 }),
+            "the prefix reader refuses a short tail too"
         );
     }
 
@@ -400,17 +502,14 @@ mod tests {
             Err(WireError::TlvValueTruncated { .. })
         ));
 
-        // And the envelope refuses it too: a control body is a TLV list.
+        // And the envelope refuses it too: a control body is a TLV list. The
+        // bytes are assembled by hand because a sender may no longer emit an
+        // invalid body — that is the point of the encode-side check.
         let mut bytes = Vec::new();
-        encode_envelope(
-            &mut bytes,
-            &Envelope {
-                kind: 9,
-                flags: 0,
-                body: body.to_vec(),
-            },
-        )
-        .expect("the envelope itself is well formed");
+        bytes.extend_from_slice(&9u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&body);
         assert!(matches!(
             decode_envelope(&bytes),
             Err(WireError::TlvValueTruncated { .. })
@@ -431,37 +530,117 @@ mod tests {
 
         assert_eq!(
             decode_envelope(&bytes),
-            Err(WireError::UnsupportedRequiredFeature { unknown })
+            Err(WireError::UnsupportedRequiredFeature {
+                kind: 0x0201,
+                unknown,
+            })
         );
     }
 
-    /// Whatever this build does implement must not fail its own messages, and a
-    /// message that requires one known and one unknown feature names only the
-    /// unknown bit.
+    /// The refusal has to say which message it was about: a session that asked
+    /// two questions learns nothing from "something was unsupported".
     #[test]
-    fn a_required_feature_this_build_knows_is_accepted() {
-        let body = body_of(&[(TAG_REQUIRED_FEATURES, &KNOWN_FEATURES.to_le_bytes())]);
-        let bytes = encoded(&Envelope {
-            kind: 0x0201,
-            flags: 0,
-            body,
-        });
-        assert!(
-            decode_envelope(&bytes).is_ok(),
-            "a build refuses only features it lacks"
-        );
-
+    fn a_required_feature_refusal_names_the_message_kind() {
         let unknown: FeatureSet = 1 << 40;
-        let mixed = KNOWN_FEATURES | unknown;
-        let body = body_of(&[(TAG_REQUIRED_FEATURES, &mixed.to_le_bytes())]);
         let bytes = encoded(&Envelope {
-            kind: 0x0201,
-            flags: 0,
-            body,
+            kind: 0x0207,
+            flags: FLAG_REQUEST,
+            body: body_of(&[(TAG_REQUIRED_FEATURES, &unknown.to_le_bytes())]),
         });
         assert_eq!(
             decode_envelope(&bytes),
-            Err(WireError::UnsupportedRequiredFeature { unknown })
+            Err(WireError::UnsupportedRequiredFeature {
+                kind: 0x0207,
+                unknown,
+            })
+        );
+
+        let bytes = encoded(&Envelope {
+            kind: 0x0208,
+            flags: FLAG_REQUEST,
+            body: body_of(&[(TAG_REQUIRED_FEATURES, &[0x01])]),
+        });
+        assert_eq!(
+            decode_envelope(&bytes),
+            Err(WireError::BadRequiredFeatures {
+                kind: 0x0208,
+                len: 1,
+            })
+        );
+    }
+
+    /// The check against an explicit mask, which is how a peer that has
+    /// negotiated a feature set applies it. A message requiring a subset of
+    /// what the peer has is accepted; the missing bits are named otherwise.
+    #[test]
+    fn a_required_feature_the_peer_knows_is_accepted() {
+        let requires_one = body_of(&[(TAG_REQUIRED_FEATURES, &0b001u64.to_le_bytes())]);
+        assert!(
+            check_required_features_against(0b101, 0x0201, &requires_one).is_ok(),
+            "a subset of what the peer has is a requirement it can meet"
+        );
+        assert!(
+            check_required_features_against(0b001, 0x0201, &requires_one).is_ok(),
+            "exactly what it has is fine too"
+        );
+
+        let requires_extra = body_of(&[(TAG_REQUIRED_FEATURES, &0b1101u64.to_le_bytes())]);
+        assert_eq!(
+            check_required_features_against(0b101, 0x0201, &requires_extra),
+            Err(WireError::UnsupportedRequiredFeature {
+                kind: 0x0201,
+                unknown: 0b1000,
+            }),
+            "only the missing bit is named, not the whole mask"
+        );
+
+        // And the build's own wrapper agrees with the constant it wraps.
+        let bytes = encoded(&Envelope {
+            kind: 0x0201,
+            flags: 0,
+            body: body_of(&[(TAG_REQUIRED_FEATURES, &KNOWN_FEATURES.to_le_bytes())]),
+        });
+        assert!(decode_envelope(&bytes).is_ok());
+    }
+
+    /// Required-feature masks are cumulative. Every occurrence contributes, so
+    /// a duplicate cannot relax an earlier requirement — which is exactly what
+    /// reading one mask (the last, say) would allow.
+    #[test]
+    fn duplicate_required_feature_masks_are_cumulative() {
+        // (a) every occurrence of a mask the peer knows is accepted.
+        let duplicates = body_of(&[
+            (TAG_REQUIRED_FEATURES, &0b001u64.to_le_bytes()),
+            (TAG_REQUIRED_FEATURES, &0b100u64.to_le_bytes()),
+        ]);
+        assert!(check_required_features_against(0b101, 0x0201, &duplicates).is_ok());
+        assert_eq!(read_tlvs(&duplicates).expect("reads").len(), 2, "both kept");
+
+        // (b) an unknown bit in an earlier mask is still refused when a later
+        // duplicate says zero: the last mask does not win.
+        let relaxed = body_of(&[
+            (TAG_REQUIRED_FEATURES, &0b1000u64.to_le_bytes()),
+            (TAG_REQUIRED_FEATURES, &0u64.to_le_bytes()),
+        ]);
+        assert_eq!(
+            check_required_features_against(0, 0x0201, &relaxed),
+            Err(WireError::UnsupportedRequiredFeature {
+                kind: 0x0201,
+                unknown: 0b1000,
+            })
+        );
+        let bytes = encoded(&Envelope {
+            kind: 0x0201,
+            flags: 0,
+            body: relaxed,
+        });
+        assert_eq!(
+            decode_envelope(&bytes),
+            Err(WireError::UnsupportedRequiredFeature {
+                kind: 0x0201,
+                unknown: 0b1000,
+            }),
+            "a duplicate zero does not cancel an earlier requirement"
         );
     }
 
@@ -478,7 +657,10 @@ mod tests {
             });
             assert_eq!(
                 decode_envelope(&bytes),
-                Err(WireError::BadRequiredFeatures { len: bad.len() }),
+                Err(WireError::BadRequiredFeatures {
+                    kind: 0x0201,
+                    len: bad.len(),
+                }),
                 "{} bytes",
                 bad.len()
             );
@@ -542,12 +724,60 @@ mod tests {
         let mut bytes = encoded(&Envelope {
             kind: 3,
             flags: 0,
-            body: vec![0; 2],
+            body: body_of(&[(0x0200, &[])]),
         });
         bytes.extend_from_slice(&[0xFF; 5]);
         assert_eq!(
             decode_envelope(&bytes),
             Err(WireError::TrailingBytes { extra: 5 })
+        );
+    }
+
+    /// The stream reader's form: one message in, its length out, the rest left
+    /// for the next call.
+    #[test]
+    fn a_buffer_with_two_messages_is_drained_by_the_prefix_reader() {
+        let first = Envelope {
+            kind: 0x0201,
+            flags: FLAG_REQUEST,
+            body: body_of(&[(0x0200, &[0x11])]),
+        };
+        let second = Envelope {
+            kind: 0x0202,
+            flags: FLAG_RESPONSE,
+            body: body_of(&[(0x0200, &[0x22])]),
+        };
+        let first_bytes = encoded(&first);
+        let second_bytes = encoded(&second);
+        let first_len = first_bytes.len();
+        let second_len = second_bytes.len();
+        let mut bytes = first_bytes;
+        bytes.extend_from_slice(&second_bytes);
+
+        // Strict decoding still refuses a buffer with two messages in it.
+        assert_eq!(
+            decode_envelope(&bytes),
+            Err(WireError::TrailingBytes { extra: second_len })
+        );
+
+        let (got, consumed) = decode_envelope_prefix(&bytes).expect("first message");
+        assert_eq!(got, first);
+        assert_eq!(consumed, first_len);
+
+        let (got, consumed_tail) =
+            decode_envelope_prefix(&bytes[consumed..]).expect("second message");
+        assert_eq!(got, second);
+        assert_eq!(consumed_tail, second_len);
+        assert_eq!(consumed + consumed_tail, bytes.len(), "the whole buffer");
+
+        // A tail that stops mid-message is a refusal, not a short read.
+        assert_eq!(
+            decode_envelope_prefix(&bytes[first_len..first_len + 3]),
+            Err(WireError::TruncatedEnvelope { need: 8, got: 3 })
+        );
+        assert_eq!(
+            decode_envelope_prefix(&bytes[first_len..first_len + 10]),
+            Err(WireError::TruncatedBody { len: 5, got: 2 })
         );
     }
 
@@ -576,25 +806,65 @@ mod tests {
     /// would see a 64 MiB message in a 4-byte one.
     #[test]
     fn the_envelope_layout_is_the_documented_one() {
+        // An empty TLV: tag 0x0200, length 0 — four bytes, the shortest body.
         let bytes = encoded(&Envelope {
             kind: 0x0201,
             flags: 0x0003,
-            body: vec![0xAA, 0xBB],
+            body: body_of(&[(0x0200, &[])]),
         });
         assert_eq!(
-            bytes,
-            vec![0x01, 0x02, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0xAA, 0xBB]
+            &bytes[..8],
+            &[0x01, 0x02, 0x03, 0x00, 0x04, 0x00, 0x00, 0x00]
         );
+        assert_eq!(&bytes[8..], &[0x00, 0x02, 0x00, 0x00]);
 
         let mut tlv = Vec::new();
         put_tlv(&mut tlv, 0x0403, &[0xCC]);
         assert_eq!(tlv, vec![0x03, 0x04, 0x01, 0x00, 0xCC]);
     }
 
+    /// A sender must not be able to emit a body its own decoder refuses: this
+    /// is the one check that keeps encode and decode in agreement.
+    #[test]
+    fn an_invalid_body_is_refused_on_encode() {
+        let mut out = vec![0xAA];
+        let err = encode_envelope(
+            &mut out,
+            &Envelope {
+                kind: 9,
+                flags: 0,
+                // tag 0x0201, length 10, no value.
+                body: vec![0x01, 0x02, 0x0A, 0x00],
+            },
+        )
+        .expect_err("not a TLV list");
+        assert!(
+            matches!(err, WireError::TlvValueTruncated { .. }),
+            "{err:?}"
+        );
+        assert_eq!(out, vec![0xAA], "nothing appended");
+
+        let mut out = Vec::new();
+        let err = encode_envelope(
+            &mut out,
+            &Envelope {
+                kind: 9,
+                flags: 0,
+                body: vec![0x01, 0x02],
+            },
+        )
+        .expect_err("ends mid-header");
+        assert!(
+            matches!(err, WireError::TlvHeaderTruncated { .. }),
+            "{err:?}"
+        );
+        assert!(out.is_empty());
+    }
+
     /// A tag longer than a `u16` length cannot be encoded, and truncating it
     /// would produce a body that reads back as a different message.
     #[test]
-    #[should_panic(expected = "does not fit a u16 length")]
+    #[should_panic(expected = "exceeds the 65535-byte limit")]
     fn a_tlv_value_past_a_u16_is_a_programming_error() {
         put_tlv(&mut Vec::new(), 1, &vec![0u8; u16::MAX as usize + 1]);
     }
