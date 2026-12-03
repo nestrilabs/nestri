@@ -555,11 +555,13 @@ git commit -m "feat(protocol): v4 control and window catalog messages"
 - Create: `crates/nessession/src/lib.rs`
 - Create: `crates/nessession/src/session.rs`
 - Create: `crates/nessession/src/encoder.rs`
+- Create: `crates/nesprotocol/src/v4/errors.rs`
+- Modify: `crates/nesprotocol/src/v4/mod.rs` (`pub mod errors;`)
 - Modify: `Cargo.toml` workspace members
 - Test: unit tests in `crates/nessession/src/session.rs`
 
 **Interfaces:**
-- Consumes: `nesprotocol::v4::{ids, control, media, fec, report}`.
+- Consumes: `nesprotocol::v4::{ids, control, media, fec, report, errors}`.
 - Produces:
 
 ```rust
@@ -602,6 +604,14 @@ fn a_bitrate_update_reaches_only_that_clients_session()
 fn a_window_close_drops_every_session_for_it()
 #[test]
 fn an_encoder_budget_error_refuses_only_the_new_client()
+#[test]
+fn a_failed_encoder_is_recreated_once_then_retired()
+#[test]
+fn each_encoded_frame_gets_a_monotonic_frame_seq()
+#[test]
+fn a_stale_receiver_report_is_ignored()
+#[test]
+fn a_hello_with_the_wrong_wire_version_is_refused()
 ```
 
 - [ ] **Step 2: Run the tests**
@@ -611,7 +621,7 @@ Expected: FAIL because the crate does not exist.
 
 - [ ] **Step 3: Implement**
 
-`HostSession` stores `WindowCatalog`, `ClientState` and `HashMap<SessionId, ClientSession>`. A session key is `(client, window, codec_id, profile)`. Never look up by window alone. `set_bitrate_kbps` is per session. If `EncoderFactory::create` fails, emit `ControlMessage::Error` for that client and leave every other session untouched.
+`HostSession` stores `WindowCatalog`, `ClientState` and `HashMap<SessionId, ClientSession>`. A session key is `(client, window, codec_id, profile)`. Never look up by window alone. `set_bitrate_kbps` is per session. If `EncoderFactory::create` fails, emit `ControlMessage::Error` for that client and leave every other session untouched. If an encoder fails after creation, recreate it once with the same profile; if that fails, retire the session and emit one Error. Each session owns a monotonic frame counter; every EncodedFrame gets the next `frame_seq`, even if one capture produces several. Store the last report `sample_seq` and ignore a report that is not newer. Refuse a Hello whose `version != WIRE_VERSION`. Error codes live in `nesprotocol::v4::errors` (`0x0301..=0x0307`), not in the host crate; Task 9 imports the same constants.
 
 - [ ] **Step 4: Run the tests**
 
@@ -621,7 +631,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add Cargo.toml crates/nessession
+git add Cargo.toml crates/nessession crates/nesprotocol/src/v4/errors.rs crates/nesprotocol/src/v4/mod.rs
 git commit -m "feat(host): per-client encode session registry"
 ```
 

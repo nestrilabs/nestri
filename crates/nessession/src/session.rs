@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nesprotocol::v4::control::{AUDIO_LAYOUT_RESERVED, ClientProfile, ControlMessage, WindowInfo};
+use nesprotocol::v4::errors;
 use nesprotocol::v4::fec::{FEC_SCHEME_RS, FecParams};
-use nesprotocol::v4::ids::{ClientId, SessionId, StreamId, WindowId};
+use nesprotocol::v4::ids::{ClientId, SessionId, StreamId, WIRE_VERSION, WindowId};
 use nesprotocol::v4::media::{
     FLAG_KEYFRAME, MEDIA_HEADER_LEN, MEDIA_VERSION, MediaHeader, MediaKind, StreamDescriptor,
     VideoStreamDescriptor, encode_media_header,
@@ -16,9 +17,10 @@ use crate::encoder::{CapturedFrame, EncodeError, EncodedFrame, EncoderFactory, F
 
 /// Why the host refused one client's request.
 ///
-/// The codes are the session layer's own block (`0x0300..=0x03FF`). They travel
-/// in [`ControlMessage::Error`], so the client can tell a budget refusal from a
-/// bad subscription without reading the message text.
+/// The codes are [`nesprotocol::v4::errors`] in the session block
+/// (`0x0300..=0x03FF`). They travel in [`ControlMessage::Error`], so the client
+/// can tell a budget refusal from a bad subscription without reading the
+/// message text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
 pub enum HostError {
@@ -31,6 +33,14 @@ pub enum HostError {
     /// The profile describes no picture.
     #[error("the encode profile has no width, height or frame rate")]
     InvalidProfile,
+    /// The client speaks a wire version this host does not.
+    #[error("the client speaks wire version {version}, this host speaks {expected}")]
+    UnsupportedWireVersion {
+        /// The version the client announced.
+        version: u16,
+        /// The version this host speaks.
+        expected: u16,
+    },
     /// The encoder factory has no room for another session.
     #[error(
         "no encoder is available for this subscription: {active} of {limit} encoder slots are in use"
@@ -44,7 +54,7 @@ pub enum HostError {
     /// The encoder factory refused the profile or window.
     #[error("the encoder refused this profile or window")]
     EncoderRefused,
-    /// A session's encoder failed while encoding or changing its bitrate.
+    /// A session's encoder failed and no replacement could be made.
     #[error("the encode session failed")]
     EncodeFailed,
 }
@@ -53,12 +63,13 @@ impl HostError {
     /// The stable code carried in [`ControlMessage::Error`].
     pub const fn code(self) -> u16 {
         match self {
-            Self::UnknownWindow => 0x0301,
-            Self::ProfileLocked => 0x0302,
-            Self::InvalidProfile => 0x0303,
-            Self::EncoderBudgetExhausted { .. } => 0x0304,
-            Self::EncoderRefused => 0x0305,
-            Self::EncodeFailed => 0x0306,
+            Self::UnknownWindow => errors::UNKNOWN_WINDOW,
+            Self::ProfileLocked => errors::PROFILE_LOCKED,
+            Self::InvalidProfile => errors::INVALID_PROFILE,
+            Self::UnsupportedWireVersion { .. } => errors::UNSUPPORTED_WIRE_VERSION,
+            Self::EncoderBudgetExhausted { .. } => errors::ENCODER_BUDGET_EXHAUSTED,
+            Self::EncoderRefused => errors::ENCODER_REFUSED,
+            Self::EncodeFailed => errors::ENCODE_FAILED,
         }
     }
 
@@ -204,7 +215,15 @@ struct ClientSession {
     profile: ClientProfile,
     bitrate_kbps: u32,
     encoder: Box<dyn FrameEncoder>,
+    /// The next `frame_seq` this session puts on the wire.
+    ///
+    /// Per session, not per capture: one capture may yield several encoded
+    /// frames, and the next capture must not reuse their sequence numbers.
+    next_frame_seq: u32,
     last_sample: Option<StreamSample>,
+    /// The report counter of `last_sample`, so an older report arriving after a
+    /// newer one does not overwrite it.
+    last_sample_seq: Option<u64>,
 }
 
 impl ClientSession {
@@ -316,9 +335,11 @@ pub enum HostOutput {
 
 /// The FEC a stream descriptor announces before per-frame control exists.
 ///
-/// No repair packets are emitted by this layer. `data_packets` is the RS
-/// field's own ceiling, and the per-frame K/R travels in each datagram's FEC
-/// extension, so any frame this layer packetises is described honestly.
+/// This layer emits no repair packets and writes no FEC extension: every
+/// datagram leaves with `ext_len = 0`. The descriptor announces Reed-Solomon so
+/// a client knows what the sender will speak; the sender that owns per-frame
+/// parity adds the K/R extension to its datagrams. `data_packets` is the RS
+/// field's own ceiling, so the announcement is an honest maximum.
 const DESCRIPTOR_FEC: FecParams = FecParams {
     scheme_id: FEC_SCHEME_RS,
     data_packets: 256,
@@ -486,10 +507,21 @@ impl HostSession {
             .and_then(|session| session.last_sample)
     }
 
+    /// The report counter behind [`Self::latest_sample`].
+    ///
+    /// `None` until a report has been accepted, and only ever increases.
+    pub fn latest_sample_seq(&self, client: ClientId, window: WindowId) -> Option<u64> {
+        self.session_id_for(client, window)
+            .and_then(|id| self.sessions.get(&id))
+            .and_then(|session| session.last_sample_seq)
+    }
+
     fn on_control(&mut self, client: ClientId, message: ControlMessage) -> Vec<HostOutput> {
         self.clients.entry(client).or_default();
         match message {
-            ControlMessage::Hello { profile, .. } => self.on_hello(client, profile),
+            ControlMessage::Hello {
+                version, profile, ..
+            } => self.on_hello(client, version, profile),
             ControlMessage::Subscribe { window, profile } => {
                 self.on_subscribe(client, window, profile)
             }
@@ -512,7 +544,21 @@ impl HostSession {
         }
     }
 
-    fn on_hello(&mut self, client: ClientId, mut profile: ClientProfile) -> Vec<HostOutput> {
+    fn on_hello(
+        &mut self,
+        client: ClientId,
+        version: u16,
+        mut profile: ClientProfile,
+    ) -> Vec<HostOutput> {
+        if version != WIRE_VERSION {
+            return vec![Self::error_output(
+                client,
+                HostError::UnsupportedWireVersion {
+                    version,
+                    expected: WIRE_VERSION,
+                },
+            )];
+        }
         profile.audio_layouts &= !AUDIO_LAYOUT_RESERVED;
         if validate_profile(&profile).is_err() {
             return vec![Self::error_output(client, HostError::InvalidProfile)];
@@ -571,9 +617,6 @@ impl HostSession {
                 message: session.assigned_message(DESCRIPTOR_FEC),
             }];
         }
-        if self.session_id_for(client, window).is_some() {
-            return vec![Self::error_output(client, HostError::ProfileLocked)];
-        }
 
         // The factory is asked only after every check that can refuse without
         // creating anything. A budget refusal therefore leaves the registry
@@ -595,7 +638,9 @@ impl HostSession {
             bitrate_kbps: profile.initial_bitrate_kbps,
             profile: profile.clone(),
             encoder,
+            next_frame_seq: 0,
             last_sample: None,
+            last_sample_seq: None,
         };
         let message = session.assigned_message(DESCRIPTOR_FEC);
         let key = session.key();
@@ -629,13 +674,38 @@ impl HostSession {
             // an error: the subscription it referred to is already gone.
             return Vec::new();
         };
-        let session = self.sessions.get_mut(&id).expect("indexed session exists");
-        match session.encoder.set_bitrate_kbps(bitrate_kbps) {
+        let first = {
+            let session = self.sessions.get_mut(&id).expect("indexed session exists");
+            session.encoder.set_bitrate_kbps(bitrate_kbps)
+        };
+        if first.is_ok() {
+            self.sessions
+                .get_mut(&id)
+                .expect("indexed session exists")
+                .bitrate_kbps = bitrate_kbps;
+            return Vec::new();
+        }
+
+        // One replacement attempt, with the old encoder already released.
+        if !self.replace_encoder(id) {
+            return vec![Self::error_output(client, HostError::EncodeFailed)];
+        }
+        let retry = {
+            let session = self.sessions.get_mut(&id).expect("replacement session");
+            session.encoder.set_bitrate_kbps(bitrate_kbps)
+        };
+        match retry {
             Ok(()) => {
-                session.bitrate_kbps = bitrate_kbps;
+                self.sessions
+                    .get_mut(&id)
+                    .expect("replacement session")
+                    .bitrate_kbps = bitrate_kbps;
                 Vec::new()
             }
-            Err(_) => vec![Self::error_output(client, HostError::EncodeFailed)],
+            Err(_) => {
+                self.remove_session(id);
+                vec![Self::error_output(client, HostError::EncodeFailed)]
+            }
         }
     }
 
@@ -646,7 +716,14 @@ impl HostSession {
                 .values_mut()
                 .find(|session| session.client == client && session.stream_id == sample.stream_id)
             {
+                if session
+                    .last_sample_seq
+                    .is_some_and(|seq| report.sample_seq <= seq)
+                {
+                    continue;
+                }
                 session.last_sample = Some(*sample);
+                session.last_sample_seq = Some(report.sample_seq);
             }
         }
     }
@@ -661,30 +738,139 @@ impl HostSession {
 
         let mut outputs = Vec::new();
         for (id, client, stream_id) in targets {
+            outputs.extend(self.encode_with_recovery(id, client, stream_id, &frame));
+        }
+        outputs
+    }
+
+    /// Encode one frame for one session, replacing a failed encoder once.
+    ///
+    /// A replacement is created only when the first encode fails, and the old
+    /// encoder is dropped before the factory is asked so it cannot hold a slot
+    /// against its own replacement. If the factory refuses or the replacement
+    /// also fails, the session is retired and exactly one error is emitted.
+    fn encode_with_recovery(
+        &mut self,
+        id: SessionId,
+        client: ClientId,
+        stream_id: StreamId,
+        frame: &CapturedFrame,
+    ) -> Vec<HostOutput> {
+        let first = {
             let session = self
                 .sessions
                 .get_mut(&id)
                 .expect("target came from the map");
-            match session.encoder.encode(&frame) {
-                Ok(encoded) => {
-                    for (offset, encoded_frame) in encoded.iter().enumerate() {
-                        let frame_seq = frame.seq.wrapping_add(offset as u32);
-                        match packetise(stream_id, frame_seq, encoded_frame) {
-                            Some(datagrams) => outputs.extend(
-                                datagrams
-                                    .into_iter()
-                                    .map(|datagram| HostOutput::Video { client, datagram }),
-                            ),
-                            None => {
-                                outputs.push(Self::error_output(client, HostError::EncodeFailed));
-                            }
-                        }
+            session.encoder.encode(frame)
+        };
+        match first {
+            Ok(encoded) => self.emit_encoded(id, client, stream_id, encoded),
+            Err(_) => {
+                if !self.replace_encoder(id) {
+                    return vec![Self::error_output(client, HostError::EncodeFailed)];
+                }
+                let retry = {
+                    let session = self.sessions.get_mut(&id).expect("replacement session");
+                    session.encoder.encode(frame)
+                };
+                match retry {
+                    Ok(encoded) => self.emit_encoded(id, client, stream_id, encoded),
+                    Err(_) => {
+                        self.remove_session(id);
+                        vec![Self::error_output(client, HostError::EncodeFailed)]
                     }
                 }
-                Err(_) => outputs.push(Self::error_output(client, HostError::EncodeFailed)),
+            }
+        }
+    }
+
+    /// Packetise one encode result, taking the next sequence number per frame.
+    ///
+    /// The counter belongs to the session, not to the capture: one capture may
+    /// yield several encoded frames, and the next capture must continue after
+    /// them rather than overwrite their sequence numbers.
+    fn emit_encoded(
+        &mut self,
+        id: SessionId,
+        client: ClientId,
+        stream_id: StreamId,
+        encoded: Vec<EncodedFrame>,
+    ) -> Vec<HostOutput> {
+        let mut outputs = Vec::new();
+        let session = self
+            .sessions
+            .get_mut(&id)
+            .expect("encoded session is still present");
+        for encoded_frame in encoded {
+            let frame_seq = session.next_frame_seq;
+            session.next_frame_seq = session.next_frame_seq.wrapping_add(1);
+            match packetise(stream_id, frame_seq, &encoded_frame) {
+                Some(datagrams) => outputs.extend(
+                    datagrams
+                        .into_iter()
+                        .map(|datagram| HostOutput::Video { client, datagram }),
+                ),
+                None => outputs.push(Self::error_output(client, HostError::EncodeFailed)),
             }
         }
         outputs
+    }
+
+    /// Replace one session's encoder with a fresh one at the same profile and
+    /// window.
+    ///
+    /// The old encoder is removed and dropped before the factory is asked, so
+    /// the replacement does not need a second slot. On refusal the session is
+    /// retired: its key and the client's window entry are cleared here. Returns
+    /// whether a replacement was installed.
+    fn replace_encoder(&mut self, id: SessionId) -> bool {
+        let Some(old) = self.sessions.remove(&id) else {
+            return false;
+        };
+        let ClientSession {
+            id,
+            client,
+            window,
+            stream_id,
+            profile,
+            bitrate_kbps,
+            encoder,
+            next_frame_seq,
+            last_sample,
+            last_sample_seq,
+        } = old;
+        drop(encoder);
+        match self.factory.create(&profile, window) {
+            Ok(encoder) => {
+                self.sessions.insert(
+                    id,
+                    ClientSession {
+                        id,
+                        client,
+                        window,
+                        stream_id,
+                        profile,
+                        bitrate_kbps,
+                        encoder,
+                        next_frame_seq,
+                        last_sample,
+                        last_sample_seq,
+                    },
+                );
+                true
+            }
+            Err(_) => {
+                self.forget_session(client, window, &profile);
+                false
+            }
+        }
+    }
+
+    fn forget_session(&mut self, client: ClientId, window: WindowId, profile: &ClientProfile) {
+        self.keyed.remove(&SessionKey::new(client, window, profile));
+        if let Some(state) = self.clients.get_mut(&client) {
+            state.windows.remove(&window);
+        }
     }
 
     fn drop_client(&mut self, client: ClientId) {
@@ -702,10 +888,7 @@ impl HostSession {
 
     fn remove_session(&mut self, id: SessionId) -> Option<ClientSession> {
         let session = self.sessions.remove(&id)?;
-        self.keyed.remove(&session.key());
-        if let Some(state) = self.clients.get_mut(&session.client) {
-            state.windows.remove(&session.window);
-        }
+        self.forget_session(session.client, session.window, &session.profile);
         Some(session)
     }
 
@@ -793,8 +976,10 @@ fn validate_profile(profile: &ClientProfile) -> Result<(), HostError> {
 /// `None` when the encoder produced no packets or more packets than one media
 /// header can count. Both are encoder bugs, not frames to send.
 ///
-/// `sent_us` is zero: this state machine has no clock, and a timestamp it
-/// invented would be worse than one the transport fills in when it sends.
+/// `sent_us` is zero and no FEC extension is written: this state machine has no
+/// clock and no parity. The transport stamps `sent_us` in the header when it
+/// sends, and the sender that owns per-frame FEC adds its extension and K/R
+/// there.
 fn packetise(stream_id: StreamId, frame_seq: u32, frame: &EncodedFrame) -> Option<Vec<Vec<u8>>> {
     let packet_count = u16::try_from(frame.data.len()).ok()?;
     if packet_count == 0 {
@@ -921,6 +1106,7 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct FactoryLog {
+        create_attempts: usize,
         create_codecs: Vec<u16>,
         created_windows: Vec<WindowId>,
         bitrates: Vec<u32>,
@@ -931,11 +1117,18 @@ mod tests {
         budget: usize,
         active: Rc<Cell<usize>>,
         log: Rc<RefCell<FactoryLog>>,
+        frames_per_encode: usize,
+        encode_failures: Rc<Cell<usize>>,
+        bitrate_failures: Rc<Cell<usize>>,
+        create_failures: Rc<Cell<usize>>,
     }
 
     struct MockEncoder {
         active: Rc<Cell<usize>>,
         log: Rc<RefCell<FactoryLog>>,
+        frames_per_encode: usize,
+        encode_failures: Rc<Cell<usize>>,
+        bitrate_failures: Rc<Cell<usize>>,
     }
 
     impl Drop for MockEncoder {
@@ -950,6 +1143,13 @@ mod tests {
             profile: &ClientProfile,
             window: WindowId,
         ) -> Result<Box<dyn FrameEncoder>, EncodeError> {
+            self.log.borrow_mut().create_attempts += 1;
+            if self.create_failures.get() > 0 {
+                self.create_failures.set(self.create_failures.get() - 1);
+                return Err(EncodeError::Refused {
+                    reason: "mock create refusal".to_owned(),
+                });
+            }
             if self.active.get() >= self.budget {
                 return Err(EncodeError::BudgetExhausted {
                     active: self.active.get(),
@@ -965,20 +1165,38 @@ mod tests {
             Ok(Box::new(MockEncoder {
                 active: self.active.clone(),
                 log: self.log.clone(),
+                frames_per_encode: self.frames_per_encode,
+                encode_failures: self.encode_failures.clone(),
+                bitrate_failures: self.bitrate_failures.clone(),
             }))
         }
     }
 
     impl FrameEncoder for MockEncoder {
         fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError> {
+            if self.encode_failures.get() > 0 {
+                self.encode_failures.set(self.encode_failures.get() - 1);
+                return Err(EncodeError::Failed {
+                    reason: "mock encode failure".to_owned(),
+                });
+            }
             self.log.borrow_mut().encoded_frames += 1;
-            Ok(vec![EncodedFrame {
-                data: vec![vec![0xA1, 0xA2]],
-                keyframe: frame.seq == 1,
-            }])
+            let keyframe = frame.seq == 1;
+            Ok((0..self.frames_per_encode)
+                .map(|_| EncodedFrame {
+                    data: vec![vec![0xA1, 0xA2]],
+                    keyframe,
+                })
+                .collect())
         }
 
         fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), EncodeError> {
+            if self.bitrate_failures.get() > 0 {
+                self.bitrate_failures.set(self.bitrate_failures.get() - 1);
+                return Err(EncodeError::Failed {
+                    reason: "mock bitrate failure".to_owned(),
+                });
+            }
             self.log.borrow_mut().bitrates.push(kbps);
             Ok(())
         }
@@ -992,10 +1210,41 @@ mod tests {
                 budget,
                 active: active.clone(),
                 log: log.clone(),
+                frames_per_encode: 1,
+                encode_failures: Rc::new(Cell::new(0)),
+                bitrate_failures: Rc::new(Cell::new(0)),
+                create_failures: Rc::new(Cell::new(0)),
             },
             log,
             active,
         )
+    }
+
+    fn error_codes(outputs: &[HostOutput], client: ClientId) -> Vec<u16> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                HostOutput::Control {
+                    client: output_client,
+                    message: ControlMessage::Error { code, .. },
+                } if *output_client == client => Some(*code),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn sample(stream_id: StreamId, frames: u64) -> StreamSample {
+        StreamSample {
+            stream_id,
+            frames,
+            bytes: frames * 16_000,
+            lost_packets: 0,
+            repaired_packets: 0,
+            queue_delay_us: 4_000,
+            rtt_us: 18_000,
+            path: PathKind::Direct,
+            decode_fps: 60,
+        }
     }
 
     #[test]
@@ -1336,38 +1585,230 @@ mod tests {
         host.handle(control(1, subscribe(7, &shared)));
         let stream = host.session(1, 7).expect("a session").stream_id;
 
-        let sample = StreamSample {
-            stream_id: stream,
-            frames: 60,
-            bytes: 1_000_000,
-            lost_packets: 2,
-            repaired_packets: 1,
-            queue_delay_us: 4_000,
-            rtt_us: 18_000,
-            path: PathKind::Direct,
-            decode_fps: 60,
-        };
+        let initial = sample(stream, 60);
         let outputs = host.handle(HostInput::Report {
             client: 1,
             report: ReceiverReport {
                 sample_seq: 1,
-                samples: vec![sample],
+                samples: vec![initial],
             },
         });
         assert!(outputs.is_empty());
-        assert_eq!(host.latest_sample(1, 7), Some(sample));
+        assert_eq!(host.latest_sample(1, 7), Some(initial));
+        assert_eq!(host.latest_sample_seq(1, 7), Some(1));
 
-        let mut unknown = sample;
-        unknown.stream_id = stream.wrapping_add(100);
+        // Client 2 names client 1's real stream. The owner match is what
+        // matters, so the sample must not move to client 1 and client 2 must
+        // not acquire one.
+        let foreign = sample(stream, 2);
         host.handle(HostInput::Report {
             client: 2,
             report: ReceiverReport {
                 sample_seq: 2,
-                samples: vec![unknown],
+                samples: vec![foreign],
             },
         });
         assert_eq!(host.latest_sample(2, 7), None);
-        assert_eq!(host.latest_sample(1, 7), Some(sample));
+        assert_eq!(host.latest_sample(1, 7), Some(initial));
+        assert_eq!(host.latest_sample_seq(1, 7), Some(1));
+    }
+
+    #[test]
+    fn a_stale_receiver_report_is_ignored() {
+        let (factory, _log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, subscribe(7, &shared)));
+        let stream = host.session(1, 7).expect("a session").stream_id;
+
+        let newer = sample(stream, 60);
+        host.handle(HostInput::Report {
+            client: 1,
+            report: ReceiverReport {
+                sample_seq: 2,
+                samples: vec![newer],
+            },
+        });
+        assert_eq!(host.latest_sample(1, 7), Some(newer));
+        assert_eq!(host.latest_sample_seq(1, 7), Some(2));
+
+        let older = sample(stream, 30);
+        host.handle(HostInput::Report {
+            client: 1,
+            report: ReceiverReport {
+                sample_seq: 1,
+                samples: vec![older],
+            },
+        });
+        assert_eq!(
+            host.latest_sample(1, 7),
+            Some(newer),
+            "an older report must not overwrite a newer one"
+        );
+        assert_eq!(host.latest_sample_seq(1, 7), Some(2));
+    }
+
+    #[test]
+    fn each_encoded_frame_gets_a_monotonic_frame_seq() {
+        let (mut factory, _log, _active) = mock(4);
+        factory.frames_per_encode = 2;
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, subscribe(7, &shared)));
+
+        let mut sequences = Vec::new();
+        for capture_seq in [10, 11] {
+            let outputs = host.handle(HostInput::Frame(frame(7, capture_seq)));
+            sequences.extend(outputs.iter().filter_map(|output| {
+                match output {
+                    HostOutput::Video { datagram, .. } => Some(
+                        decode_media_header(datagram)
+                            .expect("a media datagram")
+                            .0
+                            .frame_seq,
+                    ),
+                    _ => None,
+                }
+            }));
+        }
+        assert_eq!(
+            sequences,
+            vec![0, 1, 2, 3],
+            "each encoded frame takes the session's next sequence, across captures"
+        );
+    }
+
+    #[test]
+    fn a_failed_encode_replaces_the_encoder_and_keeps_the_session() {
+        let (factory, log, active) = mock(4);
+        factory.encode_failures.set(1);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, subscribe(7, &shared)));
+        let before = host.session(1, 7).expect("a session");
+
+        let outputs = host.handle(HostInput::Frame(frame(7, 1)));
+        assert!(
+            error_codes(&outputs, 1).is_empty(),
+            "the replacement recovered the frame"
+        );
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|output| matches!(output, HostOutput::Video { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(log.borrow().create_codecs, vec![1, 1]);
+        assert_eq!(log.borrow().encoded_frames, 1);
+        assert_eq!(host.session_count(), 1);
+        assert_eq!(
+            host.session(1, 7).expect("a session").session_id,
+            before.session_id
+        );
+        assert_eq!(active.get(), 1);
+    }
+
+    #[test]
+    fn a_failed_encode_with_no_replacement_retires_the_session() {
+        let (factory, log, active) = mock(4);
+        factory.encode_failures.set(1);
+        let create_failures = factory.create_failures.clone();
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, subscribe(7, &shared)));
+        create_failures.set(1);
+
+        let outputs = host.handle(HostInput::Frame(frame(7, 1)));
+        assert_eq!(error_codes(&outputs, 1), vec![errors::ENCODE_FAILED]);
+        assert_eq!(host.session_count(), 0);
+        assert!(host.subscribed_windows(1).is_empty());
+        assert_eq!(active.get(), 0);
+        assert_eq!(log.borrow().create_attempts, 2);
+
+        assert!(
+            host.handle(HostInput::Frame(frame(7, 2))).is_empty(),
+            "a retired session does not emit an error every frame"
+        );
+    }
+
+    #[test]
+    fn a_failed_encoder_is_recreated_once_then_retired() {
+        let (factory, log, active) = mock(4);
+        factory.encode_failures.set(2);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, subscribe(7, &shared)));
+
+        let outputs = host.handle(HostInput::Frame(frame(7, 1)));
+        assert_eq!(
+            error_codes(&outputs, 1),
+            vec![errors::ENCODE_FAILED],
+            "one error, not one per frame"
+        );
+        assert_eq!(
+            log.borrow().create_codecs,
+            vec![1, 1],
+            "one initial encoder and exactly one replacement"
+        );
+        assert_eq!(log.borrow().create_attempts, 2);
+        assert_eq!(host.session_count(), 0);
+        assert_eq!(active.get(), 0);
+        assert!(
+            host.handle(HostInput::Frame(frame(7, 2))).is_empty(),
+            "a retired session emits nothing on later frames"
+        );
+    }
+
+    #[test]
+    fn a_failed_bitrate_change_replaces_the_encoder_and_applies_the_target() {
+        let (factory, log, _active) = mock(4);
+        factory.bitrate_failures.set(1);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, subscribe(7, &shared)));
+        let before = host.session(1, 7).expect("a session");
+
+        let outputs = host.handle(control(1, bitrate(7, 2_500)));
+        assert!(outputs.is_empty());
+        let after = host.session(1, 7).expect("a session");
+        assert_eq!(after.session_id, before.session_id);
+        assert_eq!(after.bitrate_kbps, 2_500);
+        assert_eq!(log.borrow().create_codecs, vec![1, 1]);
+        assert_eq!(log.borrow().bitrates, vec![2_500]);
+    }
+
+    #[test]
+    fn a_hello_with_the_wrong_wire_version_is_refused() {
+        let (factory, log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+
+        let outputs = host.handle(control(
+            1,
+            ControlMessage::Hello {
+                version: WIRE_VERSION + 1,
+                features: 0,
+                profile: shared.clone(),
+            },
+        ));
+        assert_eq!(
+            error_codes(&outputs, 1),
+            vec![errors::UNSUPPORTED_WIRE_VERSION]
+        );
+        assert_eq!(host.session_count(), 0);
+        assert!(log.borrow().create_codecs.is_empty());
+
+        // The refused handshake did not lock the client to a profile.
+        let outputs = host.handle(control(1, subscribe(7, &shared)));
+        assert!(assigned_stream(&outputs, 1).is_some());
     }
 
     #[test]

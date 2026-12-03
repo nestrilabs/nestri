@@ -14,6 +14,7 @@
 pub mod audio;
 pub mod clock;
 pub mod control;
+pub mod errors;
 pub mod fec;
 pub mod ids;
 pub mod media;
