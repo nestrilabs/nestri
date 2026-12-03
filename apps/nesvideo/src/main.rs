@@ -149,6 +149,21 @@ fn main() -> Result<()> {
 
     let args = Args::parse();
 
+    // The v4 slice has no depth, chroma or frame-dump path: the profile is
+    // fixed 8-bit 4:2:0 and there is no file source behind it. Accepting these
+    // would advertise behaviour the path does not have, so refuse to start.
+    if args.v4 {
+        if args.depth.is_some() {
+            bail!("--v4 has no --depth: the 2A profile is always 8-bit");
+        }
+        if args.chroma.is_some() {
+            bail!("--v4 has no --chroma: the 2A profile is always 4:2:0");
+        }
+        if args.dump_frames.is_some() {
+            bail!("--dump-frames is a v2 file-source measurement and is not supported with --v4");
+        }
+    }
+
     let source = if args.v4 {
         let Some(ticket) = args.ticket else {
             bail!("--v4 needs --ticket: the v4 host is reached the same way a v2 one is");

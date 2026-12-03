@@ -14,17 +14,19 @@
 //! sends video only. The decoder is the same [`nesrecon::spawn_video_decode`]
 //! the v2 path uses, so the picture pipeline and its counters are not forked.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::bail;
 use nesclient::NestriTicket;
-use nesclient::v4::{ClientOutput, V4Client, V4Event};
+use nesclient::v4::{ClientOutput, ClientSession, HostRefusal, V4Client, V4Event};
 use nesprotocol::v4::codec::{CODEC_ID_AV1, CODEC_ID_H264, CODEC_ID_H265, CODEC_ID_PYROWAVE};
 use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile};
 use nesprotocol::v4::ids::{StreamId, WindowId};
-use nesprotocol::v4::media::{MediaHeader, StreamDescriptor};
+use nesprotocol::v4::media::{FEC_EXT_TAG, MediaHeader, StreamDescriptor};
+use nesprotocol::v4::wire::{find_tlv, read_tlvs};
 use nesrecon::VideoCodec;
 use tokio::sync::mpsc;
 use winit::window::Window;
@@ -167,17 +169,113 @@ fn profile_for(config: &V4SessionConfig) -> anyhow::Result<ClientProfile> {
     })
 }
 
+/// Whether `a` is newer than `b` in wrapping `frame_seq` space.
+///
+/// Sequence numbers are 32-bit and wrap. Comparing as signed differences puts
+/// `0` after `u32::MAX` and treats a late packet from the previous frame as
+/// old instead of "4 billion frames away". Half the space is the horizon, as
+/// usual: the client never has that many frames in flight.
+fn is_newer(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b) as i32 > 0
+}
+
+/// Whether a host refusal means this one-window slice can never show a picture.
+///
+/// A refusal tied to the selected window ends it: the host will send no frames
+/// for a subscription it just retired, so waiting is a black window forever.
+/// A handshake refusal names no window (there was none to name) but retires the
+/// session just the same. A refusal of something else — an impossible bitrate,
+/// say — leaves the route alone and is only logged.
+fn refusal_closes_window(status: Option<&HostRefusal>) -> bool {
+    let Some(status) = status else {
+        return false;
+    };
+    match status.window {
+        Some(window) => window == V4_WINDOW,
+        None => status.refusal.retires_subscription(),
+    }
+}
+
+/// The message a refusal closes the window with, if it closes it.
+///
+/// Kept separate from the logging in [`notice_refusal`] so the decision and the
+/// text handed to the caller are the same function the test exercises.
+fn refusal_close_message(status: Option<&HostRefusal>) -> Option<String> {
+    let status = status?;
+    refusal_closes_window(Some(status)).then(|| status.message.clone())
+}
+
+/// Notice a refusal the session has not reported before.
+///
+/// Returns the message when the refusal ends the window, so the caller can log
+/// it as the reason; a refusal that leaves the route alone is logged here and
+/// `None` is returned. `seen` is the previous value, so an unchanged status is
+/// not reported again on every poll.
+fn notice_refusal(session: &ClientSession, seen: &mut Option<HostRefusal>) -> Option<String> {
+    let status = session.last_status()?;
+    if seen.as_ref().is_some_and(|previous| previous == status) {
+        return None;
+    }
+    *seen = Some(status.clone());
+    let message = refusal_close_message(Some(status));
+    if message.is_none() {
+        tracing::warn!(
+            code = status.refusal.code(),
+            message = %status.message,
+            "the v4 host refused a request; the stream is unaffected"
+        );
+    }
+    message
+}
+
+/// Whether a frame carries a FEC shape this 2A assembler cannot place.
+///
+/// Without a FEC extension, `packet_count` is `K`: every packet is a data
+/// packet. With one, `packet_count` is `K + R` and indices `>= K` are repair
+/// packets, which this slot-by-index assembler cannot tell apart from data.
+/// 2A sends neither, so a frame shaped that way is dropped instead of being
+/// filled forever or concatenated with parity bytes. Plan 3's FEC reassembly
+/// replaces this.
+fn frame_is_fec_shaped(header: &MediaHeader, extensions: &[u8]) -> bool {
+    if header.is_repair() {
+        return true;
+    }
+    if extensions.is_empty() {
+        return false;
+    }
+    read_tlvs(extensions)
+        .ok()
+        .is_some_and(|tlvs| find_tlv(&tlvs, FEC_EXT_TAG).is_some())
+}
+
 /// Puts one frame's datagrams back together.
 ///
-/// 2A sends no FEC: every packet of a frame is a data packet and `packet_count`
-/// is the number of pieces. The host cuts each encoded frame to the media MTU,
-/// so a keyframe is many datagrams and the decoder needs the access unit whole.
-/// One frame is in flight per stream; a newer `frame_seq` retires the older
-/// one, because a client that fell behind wants the freshest picture rather
-/// than a complete stale one.
+/// The host cuts each encoded frame to the media MTU, so a keyframe is many
+/// datagrams and the decoder needs the access unit whole. One frame is in
+/// flight per stream; a newer `frame_seq` retires the older one, because a
+/// client that fell behind wants the freshest picture rather than a complete
+/// stale one.
+///
+/// Out-of-order delivery means a datagram from an older frame can arrive after
+/// a newer one has started. That late datagram is ignored: it must not reset
+/// the newer frame's slots or deliver a picture the client has moved past. The
+/// newest accepted sequence and the last delivered unit are tracked per stream
+/// with a wrapping comparison, so duplicates of a delivered frame are dropped
+/// rather than sent to the decoder twice.
 #[derive(Default)]
 struct FrameAssembler {
-    in_flight: HashMap<StreamId, PartialFrame>,
+    streams: HashMap<StreamId, StreamAssembly>,
+}
+
+#[derive(Default)]
+struct StreamAssembly {
+    /// The frame currently collecting packets, if any.
+    in_flight: Option<PartialFrame>,
+    /// The newest `frame_seq` accepted for this stream.
+    newest_seq: Option<u32>,
+    /// The last `frame_seq` handed to the decoder. Anything at or behind this
+    /// is a duplicate and is dropped.
+    last_delivered: Option<u32>,
 }
 
 struct PartialFrame {
@@ -188,51 +286,95 @@ struct PartialFrame {
 }
 
 impl FrameAssembler {
+    /// Abandon whatever frame is being assembled for `stream`.
+    ///
+    /// Used when 2A cannot place a frame (a repair packet or an FEC-shaped
+    /// header): the slots would otherwise wait for packets that will never
+    /// arrive, and a later packet of the same frame would look like progress.
+    fn discard(&mut self, stream: StreamId) {
+        if let Some(state) = self.streams.get_mut(&stream) {
+            state.in_flight = None;
+        }
+    }
+
     /// Add one datagram, returning the whole frame when it is complete.
     fn push(&mut self, header: &MediaHeader, data: &[u8]) -> Option<Vec<u8>> {
-        // Advisory bit, but a repair packet is not a piece of the access unit.
-        // 2A sends none; a later FEC layer reassembles before this point.
-        if header.is_repair() {
-            return None;
-        }
+        let seq = header.frame_seq;
         let index = usize::from(header.packet_index);
         let count = usize::from(header.packet_count);
+        let state = self.streams.entry(header.stream_id).or_default();
 
-        let restart = self
-            .in_flight
-            .get(&header.stream_id)
-            .is_none_or(|frame| frame.seq != header.frame_seq || frame.packets.len() != count);
-        if restart {
-            self.in_flight.insert(
-                header.stream_id,
-                PartialFrame {
-                    seq: header.frame_seq,
-                    packets: vec![None; count],
-                    received: 0,
-                    bytes: 0,
-                },
+        // 2A guard. The host sends no FEC: every packet is a data packet and
+        // `packet_count` is K, not K+R. A repair packet is therefore not a
+        // piece of an access unit — concatenating it would corrupt the picture
+        // — and a FEC-shaped frame is dropped rather than filling K slots
+        // forever. Plan 3's FEC reassembly replaces this guard.
+        if header.is_repair() {
+            tracing::warn!(
+                stream = header.stream_id,
+                seq,
+                "v4: repair packet in a 2A stream; dropping the frame"
             );
-        }
-
-        let complete = {
-            let frame = self.in_flight.get_mut(&header.stream_id)?;
-            if index >= frame.packets.len() || frame.packets[index].is_some() {
-                return None;
-            }
-            if frame.bytes + data.len() > MAX_FRAME_BYTES {
-                self.in_flight.remove(&header.stream_id);
-                return None;
-            }
-            frame.packets[index] = Some(data.to_vec());
-            frame.received += 1;
-            frame.bytes += data.len();
-            frame.received == frame.packets.len()
-        };
-
-        if !complete {
+            state.in_flight = None;
             return None;
         }
-        let frame = self.in_flight.remove(&header.stream_id)?;
+
+        // A duplicate of a unit already shown, or a datagram from an older
+        // frame, is not progress. `<= last_delivered` in wrapping order.
+        if let Some(delivered) = state.last_delivered
+            && !is_newer(seq, delivered)
+        {
+            return None;
+        }
+        // An older frame's late datagram must not touch the newer frame that
+        // owns the slots.
+        if let Some(newest) = state.newest_seq
+            && is_newer(newest, seq)
+        {
+            return None;
+        }
+
+        let starts_new = state
+            .in_flight
+            .as_ref()
+            .is_none_or(|frame| is_newer(seq, frame.seq));
+        if starts_new {
+            state.newest_seq = Some(seq);
+            state.in_flight = Some(PartialFrame {
+                seq,
+                packets: vec![None; count],
+                received: 0,
+                bytes: 0,
+            });
+        }
+
+        let frame = state.in_flight.as_mut()?;
+        // A repeat of the current sequence that disagrees about the frame's
+        // shape is malformed; it cannot share slots with what is in flight.
+        if frame.seq != seq || frame.packets.len() != count {
+            return None;
+        }
+        if index >= frame.packets.len() || frame.packets[index].is_some() {
+            return None;
+        }
+        if frame.bytes + data.len() > MAX_FRAME_BYTES {
+            tracing::warn!(
+                stream = header.stream_id,
+                seq,
+                "v4: frame exceeds the reassembly cap; dropping it"
+            );
+            state.in_flight = None;
+            return None;
+        }
+        frame.packets[index] = Some(data.to_vec());
+        frame.received += 1;
+        frame.bytes += data.len();
+        if frame.received != frame.packets.len() {
+            return None;
+        }
+
+        let frame = state.in_flight.take()?;
+        state.last_delivered = Some(seq);
         let mut unit = Vec::with_capacity(frame.bytes);
         for packet in frame.packets {
             unit.extend_from_slice(&packet?);
@@ -254,7 +396,6 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
         bail!("--v4 needs the renderer to have been created");
     };
     let profile = profile_for(&config)?;
-    let fallback_codec = config.codec;
     let ticket = config.ticket.clone();
 
     // The decoder's input is whole access units, exactly as the v2 receiver's
@@ -287,7 +428,6 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
         profile,
         encoded_video_tx,
         idr_rx,
-        fallback_codec,
         stop,
         window,
     ));
@@ -317,7 +457,6 @@ async fn run_session(
     profile: ClientProfile,
     encoded_tx: mpsc::Sender<(Vec<u8>, VideoCodec)>,
     mut idr_rx: mpsc::Receiver<()>,
-    fallback_codec: VideoCodec,
     app_stop: Arc<AtomicBool>,
     window: Arc<Window>,
 ) {
@@ -331,6 +470,8 @@ async fn run_session(
         }
     };
 
+    let mut last_status: Option<HostRefusal> = None;
+
     // Selection is intent, not a round trip: if the catalog has not arrived yet
     // the core emits the subscribe when the window opens, and the transport
     // writes it. The hello went out inside `connect`.
@@ -343,15 +484,46 @@ async fn run_session(
         window.request_redraw();
         return;
     }
+    if let Some(message) = notice_refusal(&client.session, &mut last_status) {
+        tracing::error!(
+            message = %message,
+            "the v4 host refused the subscription; closing the window"
+        );
+        app_stop.store(true, Ordering::SeqCst);
+        window.request_redraw();
+        return;
+    }
+
+    // A refusal is a status, not an event: the transport applies it while
+    // `next` is waiting for media, and the host keeps the connection open. A
+    // poll is the only way to notice it without waiting for frames that will
+    // never come. This tick changes no rate, FEC or profile decision; it only
+    // observes the session's own last status.
+    let mut status_tick = tokio::time::interval(Duration::from_millis(100));
+    status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick completes immediately; consume it before waiting.
+    status_tick.tick().await;
 
     let mut assembler = FrameAssembler::default();
     let mut announced_stream: Option<StreamId> = None;
+    // Warn once per stream, not once per datagram.
+    let mut fec_shaped_streams: HashSet<StreamId> = HashSet::new();
+    let mut skipped_streams: HashSet<StreamId> = HashSet::new();
 
     'session: loop {
         if app_stop.load(Ordering::Relaxed) {
             return;
         }
         tokio::select! {
+            _ = status_tick.tick() => {
+                if let Some(message) = notice_refusal(&client.session, &mut last_status) {
+                    tracing::error!(
+                        message = %message,
+                        "the v4 host refused the window; closing"
+                    );
+                    break 'session;
+                }
+            }
             idr = idr_rx.recv() => {
                 if idr.is_none() {
                     tracing::info!("the v4 decoder is gone; ending the session");
@@ -367,19 +539,71 @@ async fn run_session(
                     tracing::warn!("v4 keyframe request: {error:#}");
                     break 'session;
                 }
+                if let Some(message) = notice_refusal(&client.session, &mut last_status) {
+                    tracing::error!(
+                        message = %message,
+                        "the v4 host refused the window; closing"
+                    );
+                    break 'session;
+                }
             }
             event = client.next() => {
+                if let Some(message) = notice_refusal(&client.session, &mut last_status) {
+                    tracing::error!(
+                        message = %message,
+                        "the v4 host refused the window; closing"
+                    );
+                    break 'session;
+                }
                 match event {
-                    Ok(V4Event::Frame { stream, header, data, .. }) => {
-                        let codec = client
+                    Ok(V4Event::Frame { stream, header, data, extensions, .. }) => {
+                        // 2A has no repair packets and no FEC extension. A
+                        // frame shaped that way cannot be slotted by index
+                        // alone; drop it rather than fill slots that will
+                        // never arrive or concatenate parity into the unit.
+                        if frame_is_fec_shaped(&header, &extensions) {
+                            if fec_shaped_streams.insert(stream) {
+                                tracing::warn!(
+                                    stream,
+                                    seq = header.frame_seq,
+                                    "v4: frame carries repair/FEC metadata; 2A cannot \
+                                     place it, dropping the frame"
+                                );
+                            }
+                            assembler.discard(stream);
+                            continue 'session;
+                        }
+                        let descriptor = client
                             .session
                             .stream(stream)
-                            .and_then(|state| codec_of_descriptor(&state.descriptor));
+                            .map(|state| &state.descriptor);
+                        // The descriptor's codec is the only honest decoder
+                        // choice. An id this build does not know is skipped:
+                        // decoding the bytes under the CLI codec would show
+                        // noise rather than a picture.
+                        let Some(codec) = descriptor.and_then(codec_of_descriptor) else {
+                            let codec_id = descriptor.and_then(|descriptor| match descriptor {
+                                StreamDescriptor::Video(video) => Some(video.codec_id),
+                                StreamDescriptor::Audio(_) => None,
+                            });
+                            if skipped_streams.insert(stream) {
+                                tracing::error!(
+                                    stream,
+                                    ?codec_id,
+                                    "v4: stream codec is unknown to this build; \
+                                     skipping its frames"
+                                );
+                            }
+                            continue 'session;
+                        };
                         if announced_stream != Some(stream) {
                             announced_stream = Some(stream);
-                            tracing::info!(stream, ?codec, "v4 stream assigned");
+                            tracing::info!(
+                                stream,
+                                codec = codec_name(codec),
+                                "v4 stream assigned"
+                            );
                         }
-                        let codec = codec.unwrap_or(fallback_codec);
                         if let Some(unit) = assembler.push(&header, &data) {
                             match encoded_tx.try_send((unit, codec)) {
                                 Ok(()) => {}
@@ -420,7 +644,7 @@ mod tests {
     use super::*;
     use nesprotocol::v4::codec::{CODEC_ID_AV1, CODEC_ID_H264, CODEC_ID_H265, CODEC_ID_PYROWAVE};
     use nesprotocol::v4::fec::{FEC_SCHEME_RS, FecParams};
-    use nesprotocol::v4::media::{StreamDescriptor, VideoStreamDescriptor};
+    use nesprotocol::v4::media::{StreamDescriptor, VideoStreamDescriptor, encode_fec_extension};
 
     fn video(codec_id: u16) -> StreamDescriptor {
         StreamDescriptor::Video(VideoStreamDescriptor {
@@ -441,6 +665,28 @@ mod tests {
                 group: 0,
             },
         })
+    }
+
+    fn header(seq: u32, index: u16, count: u16) -> MediaHeader {
+        MediaHeader {
+            version: nesprotocol::v4::media::MEDIA_VERSION,
+            kind: nesprotocol::v4::media::MediaKind::Video,
+            flags: 0,
+            reserved: 0,
+            stream_id: 7,
+            frame_seq: seq,
+            packet_index: index,
+            packet_count: count,
+            sent_us: 0,
+            ext_len: 0,
+        }
+    }
+
+    fn no_frame_in_flight(assembler: &FrameAssembler) -> bool {
+        assembler
+            .streams
+            .values()
+            .all(|state| state.in_flight.is_none())
     }
 
     #[test]
@@ -473,6 +719,11 @@ mod tests {
             codec_of_descriptor(&video(CODEC_ID_PYROWAVE)),
             Some(VideoCodec::PyroWave)
         );
+        assert_eq!(
+            codec_of_descriptor(&video(9)),
+            None,
+            "an unknown descriptor codec is skipped, never guessed"
+        );
     }
 
     /// A decoder that has no keyframe asks for one; the request travels on the
@@ -498,28 +749,14 @@ mod tests {
     #[test]
     fn split_datagrams_reassemble_into_one_access_unit() {
         let mut assembler = FrameAssembler::default();
-        let mut header = MediaHeader {
-            version: nesprotocol::v4::media::MEDIA_VERSION,
-            kind: nesprotocol::v4::media::MediaKind::Video,
-            flags: 0,
-            reserved: 0,
-            stream_id: 7,
-            frame_seq: 1,
-            packet_index: 0,
-            packet_count: 3,
-            sent_us: 0,
-            ext_len: 0,
-        };
-        assert_eq!(assembler.push(&header, b"abc"), None);
-        header.packet_index = 2;
-        assert_eq!(assembler.push(&header, b"ghi"), None);
-        header.packet_index = 1;
+        assert_eq!(assembler.push(&header(1, 0, 3), b"abc"), None);
+        assert_eq!(assembler.push(&header(1, 2, 3), b"ghi"), None);
         assert_eq!(
-            assembler.push(&header, b"def"),
+            assembler.push(&header(1, 1, 3), b"def"),
             Some(b"abcdefghi".to_vec()),
             "the pieces are joined by packet index, not arrival order"
         );
-        assert!(assembler.in_flight.is_empty());
+        assert!(no_frame_in_flight(&assembler));
     }
 
     /// A newer frame retires an incomplete older one: a client that fell behind
@@ -527,22 +764,113 @@ mod tests {
     #[test]
     fn a_newer_frame_retires_an_incomplete_one() {
         let mut assembler = FrameAssembler::default();
-        let mut header = MediaHeader {
-            version: nesprotocol::v4::media::MEDIA_VERSION,
-            kind: nesprotocol::v4::media::MediaKind::Video,
-            flags: 0,
-            reserved: 0,
-            stream_id: 7,
-            frame_seq: 1,
-            packet_index: 0,
-            packet_count: 3,
-            sent_us: 0,
-            ext_len: 0,
+        assert_eq!(assembler.push(&header(1, 0, 3), b"abc"), None);
+        assert_eq!(
+            assembler.push(&header(2, 0, 1), b"new"),
+            Some(b"new".to_vec())
+        );
+        assert!(no_frame_in_flight(&assembler));
+    }
+
+    /// The regression: packet 0 of sequence 1 arrives after sequence 2 has
+    /// begun. It must not reset the newer frame's slots; sequence 2 still
+    /// completes, and is delivered exactly once.
+    #[test]
+    fn a_late_packet_from_an_older_frame_does_not_disturb_the_newer_one() {
+        let mut assembler = FrameAssembler::default();
+        // Sequence 1 starts, but only in the wrong order: packet 1 first.
+        assert_eq!(assembler.push(&header(1, 1, 2), b"b"), None);
+        // Sequence 2 begins while sequence 1 is incomplete.
+        assert_eq!(assembler.push(&header(2, 0, 2), b"c"), None);
+        // Packet 0 of the older sequence arrives late.
+        assert_eq!(
+            assembler.push(&header(1, 0, 2), b"a"),
+            None,
+            "an older sequence must not restart the in-flight frame"
+        );
+        // Sequence 2 completes with its own packets, in index order.
+        assert_eq!(assembler.push(&header(2, 1, 2), b"d"), Some(b"cd".to_vec()));
+        // And a repeat of it is not shown twice.
+        assert_eq!(assembler.push(&header(2, 1, 2), b"d"), None);
+        assert_eq!(assembler.push(&header(2, 0, 2), b"c"), None);
+        assert!(no_frame_in_flight(&assembler));
+    }
+
+    /// 2A has no repair packets. A repair packet is not a piece of an access
+    /// unit, so it abandons the frame rather than being concatenated into it.
+    #[test]
+    fn a_repair_packet_is_refused_rather_than_assembled() {
+        let mut assembler = FrameAssembler::default();
+        assert_eq!(assembler.push(&header(1, 0, 2), b"a"), None);
+        let mut repair = header(1, 1, 2);
+        repair.flags = nesprotocol::v4::media::FLAG_FEC_REPAIR;
+        assert_eq!(assembler.push(&repair, b"parity"), None);
+        assert!(
+            no_frame_in_flight(&assembler),
+            "the frame is abandoned, not completed with parity in it"
+        );
+    }
+
+    /// A FEC extension makes `packet_count` K+R, which the 2A slot-by-index
+    /// assembler cannot place. Such a frame is recognised and dropped.
+    #[test]
+    fn a_frame_with_a_fec_extension_is_not_treated_as_all_data() {
+        let mut extension = Vec::new();
+        encode_fec_extension(
+            &mut extension,
+            &FecParams {
+                scheme_id: FEC_SCHEME_RS,
+                data_packets: 2,
+                repair_packets: 1,
+                group: 1,
+            },
+        );
+        assert!(
+            frame_is_fec_shaped(&header(1, 0, 3), &extension),
+            "the count includes a repair packet the assembler cannot identify"
+        );
+        assert!(!frame_is_fec_shaped(&header(1, 0, 2), &[]));
+    }
+
+    /// A refusal tied to the selected window ends it; one about something else
+    /// leaves the route alone.
+    #[test]
+    fn a_refusal_for_the_selected_window_closes_it() {
+        let refused = HostRefusal {
+            refusal: nesclient::v4::Refusal::EncoderRefused,
+            message: "the layer encodes H.264; the profile asked for H.265".to_owned(),
+            window: Some(V4_WINDOW),
         };
-        assert_eq!(assembler.push(&header, b"abc"), None);
-        header.frame_seq = 2;
-        header.packet_count = 1;
-        assert_eq!(assembler.push(&header, b"new"), Some(b"new".to_vec()));
-        assert!(assembler.in_flight.is_empty());
+        assert!(refusal_closes_window(Some(&refused)));
+        assert_eq!(
+            refusal_close_message(Some(&refused)),
+            Some(refused.message.clone()),
+            "the message is what the window is closed with"
+        );
+
+        let other_window = HostRefusal {
+            refusal: nesclient::v4::Refusal::UnknownWindow,
+            message: "no such window".to_owned(),
+            window: Some(2),
+        };
+        assert!(!refusal_closes_window(Some(&other_window)));
+
+        // A handshake refusal names no window because there was none, but the
+        // session is over all the same.
+        let handshake = HostRefusal {
+            refusal: nesclient::v4::Refusal::UnsupportedWireVersion,
+            message: "wire version 9 is not this host's".to_owned(),
+            window: None,
+        };
+        assert!(refusal_closes_window(Some(&handshake)));
+
+        // A refusal that leaves the route working does not close anything.
+        let retarget = HostRefusal {
+            refusal: nesclient::v4::Refusal::InvalidBitrate,
+            message: "zero is not a bitrate".to_owned(),
+            window: None,
+        };
+        assert!(!refusal_closes_window(Some(&retarget)));
+        assert!(!refusal_closes_window(None));
     }
 }
