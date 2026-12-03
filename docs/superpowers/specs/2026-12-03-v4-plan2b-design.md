@@ -106,8 +106,9 @@ magic u32       "N4W1"
 version u16     1
 kind u8         CatalogOpened | CatalogChanged | CatalogClosed | PrimaryChanged
                 | BufferRequest | BufferCancel | BufferFrame | BufferAck
-flags u16
+flags u8
 body_len u32
+reserved u32    must be zero
 body
 ```
 
