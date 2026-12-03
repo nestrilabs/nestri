@@ -455,6 +455,17 @@ impl V4Host {
         //
         // `new_with_catalog` has no slot, so this guard disappears there: in a
         // catalog-only host every id belongs to the compositor.
+        if self.slot.is_some() && matches!(message, WindowIpc::Primary(_)) {
+            // Even a hint that names another window (or `None`) would be
+            // normalised across the one-entry catalog and clear the layer
+            // window's primary flag. In a 2A host the layer window is the only
+            // catalog entry and its hint does not come from the compositor.
+            tracing::warn!(
+                kind = message.kind(),
+                "ignoring a compositor primary hint in the 2A layer host"
+            );
+            return Vec::new();
+        }
         let named = match &message {
             WindowIpc::Opened(info) | WindowIpc::Changed(info) => Some(info.id),
             WindowIpc::Closed(window) => Some(*window),
@@ -717,15 +728,20 @@ impl V4Host {
         if !self.host.handshake_accepted(client) {
             return None;
         }
+        // An id the catalog does not hold is the session layer's
+        // `UNKNOWN_WINDOW`, not a capture refusal: the two say different
+        // things, and a client can tell "this window does not exist" from
+        // "this window exists but nothing can encode it yet".
+        let Some(info) = self.host.window(window) else {
+            return Some(HostError::UnknownWindow);
+        };
         match &self.slot {
-            // A 2A host has exactly one source: the layer slot's window.
+            // A 2A host has exactly one source: the layer slot's window. A
+            // catalogued compositor window has no encoder in this host.
             Some(_) => (window != self.config.window).then_some(HostError::CaptureUnavailable),
             // A catalog host encodes only a window the compositor can supply.
-            None => {
-                let info = self.host.window(window)?;
-                (!info.sources.contains(CaptureSources::COMPOSITOR))
-                    .then_some(HostError::CaptureUnavailable)
-            }
+            None => (!info.sources.contains(CaptureSources::COMPOSITOR))
+                .then_some(HostError::CaptureUnavailable),
         }
     }
 

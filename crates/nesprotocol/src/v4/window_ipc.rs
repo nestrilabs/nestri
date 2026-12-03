@@ -810,15 +810,17 @@ pub fn send_window_ipc(
 /// # Errors
 ///
 /// [`io::ErrorKind::InvalidInput`] when `buf` cannot hold a header,
+/// [`io::ErrorKind::UnexpectedEof`] when the peer closed its write half,
 /// [`io::ErrorKind::InvalidData`] for every codec refusal, a truncated datagram
 /// or ancillary buffer, an undefined control message, and a descriptor count
 /// that is not the message's `fd_count`, and whatever the socket reports.
 ///
-/// A zero-length datagram and a closed peer both arrive as zero bytes and are
-/// both `InvalidData` here: Linux sets no `MSG_EOR` for an empty `AF_UNIX`
-/// datagram, so this codec cannot tell them apart. A caller that needs the
-/// difference (a server deciding whether to keep the peer's catalog) inspects
-/// its own socket readiness: `POLLHUP`/read-closed distinguishes EOF.
+/// A zero-byte read is split into the two things it can mean. Linux's AF_UNIX
+/// seqpacket sets no `MSG_EOR` even for a non-empty message, so the codec
+/// inspects the queue after the read: a sticky zero is EOF, while a consumed
+/// empty datagram leaves `EAGAIN` (or a queued message) behind. EOF is
+/// `UnexpectedEof`; a live peer's empty datagram is malformed `InvalidData` and
+/// does not end the connection.
 ///
 /// Every descriptor the kernel installed is owned by this function before any
 /// flag or field is examined, so a refusal closes them instead of leaking them.
@@ -884,6 +886,20 @@ pub fn recv_window_ipc(
             buffer: buf.len(),
         }));
     }
+    if received == 0 && queue_at_eof(socket) {
+        // Linux's AF_UNIX seqpacket does not set `MSG_EOR` — not even for a
+        // non-empty message — so a zero-length datagram and EOF are the same
+        // bytes in `recvmsg`. They differ afterwards: EOF is sticky, so a
+        // non-blocking peek returns zero again, while a consumed empty
+        // datagram leaves an empty queue and the peek returns `EAGAIN` (or
+        // the next message's bytes). A peer that shut down its write half
+        // must be a disconnect, not a malformed message the caller retries
+        // forever.
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "window IPC peer closed the connection",
+        ));
+    }
     let message = decode_window_ipc(&buf[..got]).map_err(refusal)?;
     let expected = message.fd_count();
     if fds.len() != expected {
@@ -894,6 +910,40 @@ pub fn recv_window_ipc(
         }));
     }
     Ok((message, fds))
+}
+
+/// Whether a zero-byte read left the receive queue at end of file.
+///
+/// Called only after `recvmsg` returned zero. A non-blocking peek then returns
+/// zero again while the peer has shut its write half (EOF is sticky), and
+/// `EAGAIN` (or a byte of a queued message) when the zero bytes were a consumed
+/// empty datagram. `MSG_DONTWAIT` is set explicitly so a blocking caller's
+/// socket does not wait here.
+///
+/// The one case this cannot separate is two empty datagrams queued back to
+/// back: after the first, the peek sees the second and reports zero. A
+/// zero-length message is malformed on this wire (the header is 16 bytes), so
+/// treating that pattern as a disconnect loses nothing a caller could use.
+fn queue_at_eof(socket: &UnixDatagram) -> bool {
+    let mut byte = 0u8;
+    let mut iov = libc::iovec {
+        iov_base: (&mut byte as *mut u8).cast(),
+        iov_len: 1,
+    };
+    // SAFETY: `mhdr` is a zeroed header whose only populated fields name the
+    // live one-byte `iov`; no control buffer or address is requested.
+    let mut mhdr: libc::msghdr = unsafe { core::mem::zeroed() };
+    mhdr.msg_iov = &mut iov;
+    mhdr.msg_iovlen = 1;
+    // SAFETY: the socket is live and the header describes `iov`.
+    let peeked = unsafe {
+        libc::recvmsg(
+            socket.as_raw_fd(),
+            &mut mhdr,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    peeked == 0
 }
 
 /// How much ancillary space one datagram may need.
@@ -1442,6 +1492,58 @@ mod tests {
             let err = recv_window_ipc(&receiver, &mut buf).expect_err("no fds allowed");
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
+    }
+
+    #[test]
+    fn an_empty_datagram_is_a_malformed_message_not_eof() {
+        let (sender, receiver) = seqpacket_pair();
+        let mut buf = vec![0u8; MAX_WINDOW_IPC];
+
+        sender.send(&[]).expect("a zero-length datagram");
+        let error =
+            recv_window_ipc(&receiver, &mut buf).expect_err("an empty message has no header");
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::InvalidData,
+            "a live peer's empty message is malformed, not a disconnect"
+        );
+        assert_eq!(
+            typed(&error),
+            &WindowIpcError::TruncatedHeader {
+                need: WINDOW_IPC_HEADER_LEN,
+                got: 0,
+            }
+        );
+
+        // The peer is alive and its next message still arrives: the empty
+        // datagram was consumed, not an EOF.
+        send_window_ipc(&sender, &WindowIpc::Closed(7), &[]).expect("sends");
+        let (message, fds) =
+            recv_window_ipc(&receiver, &mut buf).expect("the next message arrives");
+        assert_eq!(message, WindowIpc::Closed(7));
+        assert!(fds.is_empty());
+    }
+
+    #[test]
+    fn a_half_closed_peer_is_eof_not_a_malformed_message() {
+        let (sender, receiver) = seqpacket_pair();
+        let mut buf = vec![0u8; MAX_WINDOW_IPC];
+
+        // A shutdown of the write half leaves poll reporting only POLLIN; only
+        // the sticky zero distinguishes it from a consumed empty datagram.
+        nix::sys::socket::shutdown(sender.as_raw_fd(), nix::sys::socket::Shutdown::Write)
+            .expect("shut down the sender's write half");
+
+        let error = recv_window_ipc(&receiver, &mut buf).expect_err("the peer is gone");
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof,
+            "a half-close is a disconnect, not a message to retry"
+        );
+
+        // And it stays EOF: a second read does not turn into an empty message.
+        let error = recv_window_ipc(&receiver, &mut buf).expect_err("still gone");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

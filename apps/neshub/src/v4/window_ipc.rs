@@ -140,9 +140,9 @@ impl WindowIpcServer {
     /// Accepts a compositor if none is connected. A datagram longer than `buf`
     /// is refused, not truncated; a descriptor count that disagrees with the
     /// message is refused and the descriptors are closed. A zero-length
-    /// datagram from a live peer is refused without dropping the peer; the same
-    /// zero-length read with the socket read-closed is a disconnect and is
-    /// reported as `UnexpectedEof` after forgetting the peer.
+    /// datagram from a live peer is refused without dropping the peer; a peer
+    /// that closed or shut down its write half is reported as `UnexpectedEof`
+    /// and forgotten, so the next call accepts a fresh connection.
     pub async fn recv(&self, buf: &mut [u8]) -> io::Result<(WindowIpc, Vec<OwnedFd>)> {
         loop {
             let peer = self.connected_peer().await?;
@@ -157,24 +157,6 @@ impl WindowIpcServer {
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     ready.clear_ready();
-                }
-                Err(error) if is_empty_datagram(&error) && peer_closed(peer.get_ref()) => {
-                    // Zero bytes plus a hung-up socket is EOF. Linux does not
-                    // set `MSG_EOR` for an empty AF_UNIX datagram, so the codec
-                    // alone cannot tell these apart; `poll` can (`POLLHUP`).
-                    // The peer is gone, so the catalog it published is stale
-                    // and the caller is told so.
-                    self.drop_peer(&peer);
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "window IPC peer closed the connection",
-                    ));
-                }
-                Err(error) if is_empty_datagram(&error) => {
-                    // A live peer sent a zero-length message: malformed, not a
-                    // disconnect. Keep the peer and its catalog; the next call
-                    // reads on.
-                    return Err(error);
                 }
                 Err(error) => {
                     if peer_lost(&error) {
@@ -393,43 +375,12 @@ fn socket_address(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t
     Ok((address, length))
 }
 
-/// Whether an error is the codec's refusal of a zero-length datagram.
-///
-/// A closed `SOCK_SEQPACKET` peer produces the same refusal: Linux sets no
-/// `MSG_EOR` for an empty `AF_UNIX` datagram, so zero bytes look identical in
-/// `recvmsg`. [`WindowIpcServer::recv`] resolves the two with [`peer_closed`],
-/// because `poll` does report the hang-up.
-fn is_empty_datagram(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<WindowIpcError>())
-        .is_some_and(|refusal| matches!(refusal, WindowIpcError::TruncatedHeader { got: 0, .. }))
-}
-
-/// Whether the peer at the far end of `socket` has hung up.
-///
-/// `poll` is the only reliable oracle here: `recvmsg` reports a zero-length
-/// datagram and EOF identically (`0` bytes, no `MSG_EOR`), while `poll` sets
-/// `POLLHUP`/`POLLERR` only for the closed case and leaves `POLLIN` alone for a
-/// queued zero-length message. A zero-timeout poll touches nothing.
-fn peer_closed(socket: &UnixDatagram) -> bool {
-    let mut descriptor = libc::pollfd {
-        fd: socket.as_raw_fd(),
-        events: 0,
-        revents: 0,
-    };
-    // SAFETY: one `pollfd` is passed for a zero-timeout poll; both the pointer
-    // and the count describe that single live record.
-    let ready = unsafe { libc::poll(&mut descriptor, 1, 0) };
-    ready > 0 && descriptor.revents & (libc::POLLHUP | libc::POLLERR) != 0
-}
-
 /// Whether an error means the connected compositor left, as opposed to one
 /// malformed message from a peer that is still there.
 ///
-/// A malformed message (including a live peer's empty datagram) is
-/// `InvalidData`, and the server's EOF path synthesizes `UnexpectedEof` once
-/// readiness says the peer closed. An empty datagram therefore keeps the peer
+/// The codec reports EOF — a closed peer or one that shut down its write half —
+/// as `UnexpectedEof`; a malformed message, including a live peer's zero-length
+/// datagram, stays `InvalidData`. An empty datagram therefore keeps the peer
 /// and its catalog in place; only a real disconnect is in this list.
 pub(crate) fn peer_lost(error: &io::Error) -> bool {
     use io::ErrorKind::{
@@ -762,18 +713,76 @@ mod tests {
             "the compositor did not re-point the layer window at itself"
         );
         assert!(
+            host.window(1).is_some_and(|info| info.primary),
+            "the layer window keeps its primary flag"
+        );
+        assert!(
             host.requested_windows().is_empty(),
             "the layer window is never requested from the compositor"
         );
+
+        // Closing the layer id is ignored too, as are every primary hint: a
+        // hint is normalised across the whole catalog, and in a 2A host that
+        // would clear the only entry's flag.
+        let closed_one = host.handle(V4Event::Window(WindowIpc::Closed(1)));
+        assert!(closed_one.is_empty(), "the layer window cannot be closed");
+        let primary_one = host.handle(V4Event::Window(WindowIpc::Primary(Some(1))));
+        assert!(
+            primary_one.is_empty(),
+            "a hint naming the layer id is not broadcast"
+        );
+        let primary_none = host.handle(V4Event::Window(WindowIpc::Primary(None)));
+        assert!(
+            primary_none.is_empty(),
+            "clearing the hint must not clear the layer window's flag"
+        );
+        assert_eq!(host.window_count(), 1);
+        assert!(
+            host.window(1).is_some_and(|info| info.primary),
+            "no compositor hint changes the layer window's primary flag"
+        );
+        assert!(
+            !controls(&[closed_one, primary_one, primary_none].concat())
+                .iter()
+                .any(|message| {
+                    matches!(
+                        message,
+                        ControlMessage::WindowClosed(_) | ControlMessage::PrimaryChanged(_)
+                    )
+                }),
+            "no WindowClosed or PrimaryChanged reaches the client"
+        );
+
+        // A hint naming a catalogued compositor window is also ignored: the
+        // layer window is the only entry a 2A client presents.
+        host.handle(V4Event::Window(WindowIpc::Opened(window(7))));
+        let foreign_primary = host.handle(V4Event::Window(WindowIpc::Primary(Some(7))));
+        assert!(
+            foreign_primary.is_empty(),
+            "a 2A host does not follow a compositor primary hint"
+        );
+        assert!(
+            host.window(1).is_some_and(|info| info.primary),
+            "the layer window is still the primary"
+        );
+        assert_eq!(host.window_count(), 2);
 
         // The compositor going away must not close the layer window or retire
         // its session.
         let gone = host.handle(V4Event::CompositorGone);
         assert!(
-            gone.is_empty(),
-            "no WindowClosed for a window it never owned"
+            gone.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(decode(bytes), ControlMessage::WindowClosed(7))
+            )),
+            "the compositor's own window closes"
         );
         assert_eq!(host.window_count(), 1);
+        assert!(
+            host.window(1).is_some_and(|info| info.primary),
+            "the layer window survives the disconnect with its flag"
+        );
         assert_eq!(host.session_count(), 1, "the 2A session is still alive");
 
         // And a later 2A subscription is answered by the same session.
@@ -909,6 +918,51 @@ mod tests {
         assert!(assigned_stream(&outputs, 9).is_some());
         assert_eq!(host.session_count(), 1);
         assert_eq!(host.requested_windows(), vec![9]);
+    }
+
+    /// A nonexistent window stays `UNKNOWN_WINDOW`; only a catalogued window
+    /// that no source can supply is `CAPTURE_UNAVAILABLE`. The two tell a
+    /// client different things.
+    #[test]
+    fn an_unknown_window_stays_unknown_rather_than_capture_unavailable() {
+        let mut host = catalog_host();
+        host.handle(control(CLIENT, &hello()));
+        let outputs = host.handle(control(CLIENT, &subscribe(99)));
+        assert_eq!(
+            error_codes(&outputs),
+            vec![errors::UNKNOWN_WINDOW],
+            "an id the catalog does not hold is not a capture refusal"
+        );
+        assert_eq!(host.session_count(), 0);
+
+        host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+            sources: CaptureSources::NONE,
+            ..window(9)
+        })));
+        let outputs = host.handle(control(CLIENT, &subscribe(9)));
+        assert_eq!(
+            error_codes(&outputs),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "the same id, once catalogued without a source, is a capture refusal"
+        );
+
+        // The 2A host keeps the same precedence for its two kinds of id.
+        let mut layer = layer_host();
+        layer.handle(control(CLIENT, &hello()));
+        let outputs = layer.handle(control(CLIENT, &subscribe(7)));
+        assert_eq!(
+            error_codes(&outputs),
+            vec![errors::UNKNOWN_WINDOW],
+            "a window the 2A host never heard of is unknown"
+        );
+        layer.handle(V4Event::Window(WindowIpc::Opened(window(7))));
+        let outputs = layer.handle(control(CLIENT, &subscribe(7)));
+        assert_eq!(
+            error_codes(&outputs),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "a catalogued compositor window has no encoder in a 2A host"
+        );
+        assert_eq!(layer.session_count(), 0);
     }
 
     #[test]
@@ -1141,6 +1195,52 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A peer that shuts down its write half must be a disconnect. `poll` says
+    /// only `POLLIN` for that state, so the earlier poll-based split would
+    /// return `InvalidData` forever; the codec's sticky-zero rule must end the
+    /// connection instead.
+    #[tokio::test]
+    async fn a_half_closed_peer_is_a_disconnect_not_a_spin() {
+        use std::os::fd::AsRawFd;
+
+        let path = scratch_path();
+        let server = WindowIpcServer::bind(&path).expect("the hub binds its window IPC");
+        let client = connect(&path).expect("the compositor dials");
+        let mut buf = vec![0u8; MAX_WINDOW_IPC];
+
+        send_window_ipc(&client, &WindowIpc::Closed(7), &[]).expect("one message");
+        let (message, _) = tokio::time::timeout(Duration::from_secs(5), server.recv(&mut buf))
+            .await
+            .expect("the message arrives")
+            .expect("one message");
+        assert_eq!(message, WindowIpc::Closed(7));
+
+        // SAFETY: `client` is a live connected unix socket.
+        let shut = unsafe { libc::shutdown(client.as_raw_fd(), libc::SHUT_WR) };
+        assert_eq!(shut, 0, "the test peer shuts down its write half");
+
+        let error = tokio::time::timeout(Duration::from_secs(5), server.recv(&mut buf))
+            .await
+            .expect("the half-close is noticed instead of spinning")
+            .expect_err("EOF is not a message");
+        assert!(
+            peer_lost(&error),
+            "a half-closed peer is a disconnect: {error}"
+        );
+        assert!(!server.is_connected(), "the half-closed peer is forgotten");
+
+        // And the next call waits for a new compositor instead of returning
+        // the same EOF again.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), server.recv(&mut buf))
+                .await
+                .is_err(),
+            "recv waits for a reconnect rather than repeating the EOF"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[tokio::test]
     async fn a_disconnected_compositor_is_replaced_by_the_next_one() {
         let path = scratch_path();
@@ -1217,13 +1317,13 @@ mod tests {
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
 
         // The refused connection was closed without reading from it. Its own
-        // end sees the zero-byte read that a closed seqpacket peer produces.
+        // end sees EOF, not a reply and not a timeout.
         let mut small = [0u8; 32];
         let error = recv_window_ipc(&refused, &mut small)
             .expect_err("the refused connection was closed by the server");
         assert!(
-            is_empty_datagram(&error),
-            "the refused peer observes a closed connection: {error}"
+            peer_lost(&error),
+            "the refused peer observes a disconnect: {error}"
         );
 
         let _ = std::fs::remove_file(&path);
