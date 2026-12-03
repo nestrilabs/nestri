@@ -12,6 +12,7 @@ pub mod lifecycle;
 pub mod pyrowave;
 pub mod reliable;
 pub mod stats;
+pub mod v4;
 
 /// One connection per kind of traffic, not one connection for everything.
 ///
