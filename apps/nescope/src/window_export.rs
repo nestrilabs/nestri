@@ -26,7 +26,7 @@
 //! A commit is not a completed GPU render. Every frame carries the fd from
 //! `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` with `DMA_BUF_SYNC_READ`, and the hub waits
 //! on it before importing. A buffer the kernel cannot produce a fence for is
-//! not a compositor source: [`committed_sources_checked`] reports why, and
+//! not a compositor source: [`WindowExportState::sources_for`] reports why, and
 //! [`export_buffer`] refuses rather than sending an unfenced frame. That
 //! refusal is the design's rule, not a fallback — an unfenced buffer would tear.
 //!
@@ -51,6 +51,7 @@ use nesprotocol::v4::window_ipc::{
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::utils::Buffer;
 use smithay::desktop::Window;
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::dmabuf::get_dmabuf;
@@ -67,6 +68,17 @@ use smithay::wayland::dmabuf::get_dmabuf;
 #[derive(Debug, Default)]
 pub struct WindowExportState {
     windows: HashMap<WindowId, WindowExport>,
+    /// The last source decision per window, and the buffer it was made for.
+    ///
+    /// Answering "can this window be a compositor source" costs one ioctl, and
+    /// most commits cannot change the answer: a damage-only commit keeps the
+    /// same buffer, and so does a client that re-attaches the one it is already
+    /// showing. One entry per window — a new committed buffer replaces it.
+    ///
+    /// It lives here rather than beside the catalog because it is per-window
+    /// export state: it must be dropped when the window hides or closes, and
+    /// when the hub goes away, exactly like a request or a hold.
+    probed: HashMap<WindowId, (WlBuffer, CaptureSources)>,
 }
 
 /// One window's export bookkeeping.
@@ -161,6 +173,9 @@ impl WindowExportState {
             export.requested = false;
             export.held = None;
         }
+        // What was learned about a buffer is worthless once nobody is watching
+        // it, and the cache holds a `WlBuffer` per window.
+        self.probed.clear();
     }
 
     /// The sequence this window's next frame would carry, if one is available.
@@ -203,19 +218,33 @@ impl WindowExportState {
         self.held_seq(window).is_some()
     }
 
-    /// Drop the hold without an ack: the window has no buffer to show.
-    pub fn drop_hold(&mut self, window: WindowId) {
-        if let Some(export) = self.windows.get_mut(&window) {
-            export.held = None;
-        }
+    /// A window that stopped being presented.
+    ///
+    /// Deliberately does **not** end a hold. A frame the hub has not
+    /// acknowledged is still the hub's to read, and dropping the renderer
+    /// `Buffer` here would send `wl_buffer.release` — telling the client it may
+    /// draw over a frame somebody is still importing. Holds end on `ack`,
+    /// `cancel`, `close` and `cancel_all`, and nowhere else.
+    ///
+    /// What a hide *does* end is the cached source decision: it describes a
+    /// buffer nobody can see any more, and it holds a `WlBuffer` alive.
+    ///
+    /// The request stays: an X11 client unmaps and remaps on fullscreen and
+    /// minimise, and a remap should not need a new request. Returns the
+    /// sequence still held, so the caller can say what it is keeping alive.
+    pub fn hide(&mut self, window: WindowId) -> Option<u32> {
+        self.probed.remove(&window);
+        self.held_seq(window)
     }
 
-    /// Forget a window entirely: its request, its hold and its sequence.
+    /// Forget a window entirely: its request, its hold, its sequence and what
+    /// was learned about its buffer.
     ///
     /// Called when the window leaves the catalog. A retired id is never handed
     /// out again, so nothing that was counting against it can come back.
     pub fn close(&mut self, window: WindowId) {
         self.windows.remove(&window);
+        self.probed.remove(&window);
     }
 
     /// The entry for `window`, created on first use.
@@ -404,19 +433,25 @@ pub fn export_buffer(
     export_dmabuf(window, seq, dmabuf, export_sync_file)
 }
 
-/// [`export_buffer`] with the fence call injected.
+/// Everything a frame needs from a DMA-BUF's geometry, validated once.
 ///
-/// Split out so the assembly — plane geometry, plane descriptors, fence last —
-/// is testable without a GPU, and so the kernel call stays in one place.
-fn export_dmabuf<F>(
-    window: WindowId,
-    seq: u32,
-    dmabuf: &Dmabuf,
-    fence: F,
-) -> Result<(BufferFrame, Vec<OwnedFd>), ExportError>
-where
-    F: FnOnce(RawFd) -> io::Result<OwnedFd>,
-{
+/// Both the export and the source decision ask these questions, and they must
+/// ask them identically: a window that is `COMPOSITOR` is a window whose export
+/// could succeed. Keeping the checks here means neither caller can drift, and
+/// there is exactly one place to add the next one.
+struct BufferGeometry {
+    width: u32,
+    height: u32,
+    fourcc: u32,
+    modifier: u64,
+    planes: Vec<BufferPlane>,
+}
+
+/// Validate a DMA-BUF's geometry and describe it as the wire wants it.
+///
+/// No descriptor is duplicated and nothing is sent: this is the shape of a
+/// frame, not a frame.
+fn buffer_geometry(dmabuf: &Dmabuf) -> Result<BufferGeometry, ExportError> {
     use smithay::backend::allocator::Buffer as _;
 
     let plane_count = dmabuf.num_planes();
@@ -456,10 +491,44 @@ where
         }
         planes.push(BufferPlane { offset, stride });
     }
+    // A dmabuf whose accessors disagreed would describe a frame the wire cannot
+    // carry, and the descriptor check below would catch it only at send time.
+    if planes.len() != plane_count {
+        return Err(ExportError::PlaneCountMismatch {
+            planes: plane_count,
+            descriptors: planes.len(),
+        });
+    }
+
+    Ok(BufferGeometry {
+        width,
+        height,
+        // `DrmFourcc` is a `repr(u32)` enum and `DrmModifier` converts to the
+        // u64 the wire carries.
+        fourcc: format.code as u32,
+        modifier: format.modifier.into(),
+        planes,
+    })
+}
+
+/// [`export_buffer`] with the fence call injected.
+///
+/// Split out so the assembly — plane geometry, plane descriptors, fence last —
+/// is testable without a GPU, and so the kernel call stays in one place.
+fn export_dmabuf<F>(
+    window: WindowId,
+    seq: u32,
+    dmabuf: &Dmabuf,
+    fence: F,
+) -> Result<(BufferFrame, Vec<OwnedFd>), ExportError>
+where
+    F: FnOnce(RawFd) -> io::Result<OwnedFd>,
+{
+    let geometry = buffer_geometry(dmabuf)?;
 
     // Duplicated, not moved: the client still owns its own descriptors and the
     // kernel gives this process a new number onto the same memory.
-    let mut fds = Vec::with_capacity(plane_count + 1);
+    let mut fds = Vec::with_capacity(geometry.planes.len() + 1);
     for (index, handle) in dmabuf.handles().enumerate() {
         let fd = handle
             .try_clone_to_owned()
@@ -473,9 +542,9 @@ where
     // accessors disagreed would build a frame its own codec refuses at send
     // time — which drops the hub connection instead of failing one frame.
     // Checked, not asserted: a release build must refuse, not abort.
-    if fds.len() != planes.len() {
+    if fds.len() != geometry.planes.len() {
         return Err(ExportError::PlaneCountMismatch {
-            planes: planes.len(),
+            planes: geometry.planes.len(),
             descriptors: fds.len(),
         });
     }
@@ -492,13 +561,11 @@ where
     let frame = BufferFrame {
         window,
         seq,
-        width,
-        height,
-        // `DrmFourcc` is a `repr(u32)` enum and `DrmModifier` converts to the
-        // u64 the wire carries.
-        fourcc: format.code as u32,
-        modifier: format.modifier.into(),
-        planes,
+        width: geometry.width,
+        height: geometry.height,
+        fourcc: geometry.fourcc,
+        modifier: geometry.modifier,
+        planes: geometry.planes,
     };
     Ok((frame, fds))
 }
@@ -595,24 +662,55 @@ fn fence_error(error: io::Error) -> ExportError {
 
 // ── Source decision ────────────────────────────────────────────
 
-/// The capture sources a window offers after a commit.
-///
-/// 2B1 has one source, and it survives only if the window committed a DMA-BUF,
-/// nothing overlays it, and the kernel can produce a read fence for it. The
-/// fence is exported only to answer that question: the descriptor is closed
-/// immediately and no plane is duplicated, so this is an availability check,
-/// not an export to the hub.
-///
-/// The refusal is returned rather than folded into an empty source set, because
-/// the reason is what makes a window's absence from a stream diagnosable: "no
-/// source" alone cannot distinguish a client drawing through SHM from a buffer
-/// the kernel will not fence. A caller that only needs the sources maps `Err`
-/// to [`CaptureSources::NONE`].
-pub fn committed_sources_checked(
-    buffer: Option<&Buffer>,
-    has_overlays: bool,
-) -> Result<CaptureSources, SourceRefusal> {
-    decide(buffer, has_overlays, export_sync_file)
+impl WindowExportState {
+    /// The capture sources a window offers after a commit, for the buffer it
+    /// just committed.
+    ///
+    /// 2B1 has one source, and it survives only if the window committed a
+    /// DMA-BUF, nothing overlays it, the buffer describes a frame the wire and
+    /// an importer can carry, and the kernel can produce a read fence for it.
+    /// The fence is exported only to answer that question: the descriptor is
+    /// closed immediately and no plane is duplicated, so this is an
+    /// availability check, not an export to the hub.
+    ///
+    /// The refusal is returned rather than folded into an empty source set,
+    /// because the reason is what makes a window's absence from a stream
+    /// diagnosable: "no source" alone cannot distinguish a client drawing
+    /// through SHM from a buffer the kernel will not fence.
+    ///
+    /// The answer is cached against the buffer, so a commit that does not
+    /// change the buffer costs no ioctl; see [`sources_for`](Self::sources_for).
+    pub fn sources_for(
+        &mut self,
+        window: WindowId,
+        buffer: Option<&Buffer>,
+        has_overlays: bool,
+    ) -> Result<CaptureSources, SourceRefusal> {
+        // Overlays are not part of the buffer, so they bypass the cache: a
+        // subsurface can map or unmap while the same buffer stays attached, and
+        // that changes the answer. Checking them costs no ioctl.
+        if !has_overlays
+            && let Some(buffer) = buffer
+            && let Some((probed, sources)) = self.probed.get(&window)
+            && *probed == **buffer
+        {
+            return Ok(*sources);
+        }
+
+        let decision = decide(buffer, has_overlays, export_sync_file);
+        // Only a positive answer is cached. "Can this buffer be fenced" is a
+        // property of the buffer, so `COMPOSITOR` stays true for it — but a
+        // refusal can be momentary (`ENOENT` means no fence is reserved *yet*),
+        // and remembering one would mark a window sourceless for the life of a
+        // buffer the client is still drawing into. Structural refusals (not a
+        // DMA-BUF, overlays) cost no ioctl to re-derive, so they lose nothing.
+        if let (Ok(sources), Some(buffer)) = (&decision, buffer)
+            && !sources.is_empty()
+        {
+            self.probed.insert(window, ((**buffer).clone(), *sources));
+        }
+        decision
+    }
 }
 
 /// Why a window is not a compositor source.
@@ -624,8 +722,14 @@ pub enum SourceRefusal {
     /// The committed buffer is not a DMA-BUF (SHM, or one this build's dmabuf
     /// handler did not create).
     NotDmabuf,
-    /// The buffer has no planes.
-    NoPlanes,
+    /// The committed DMA-BUF cannot become a frame: no planes, too many planes,
+    /// a zero or oversized size, a zero stride, or a plane/descriptor
+    /// disagreement.
+    ///
+    /// This is [`buffer_geometry`]'s refusal, carried through unchanged so the
+    /// source decision and the export refuse for the same reason — a window is
+    /// only `COMPOSITOR` when an export could actually succeed.
+    Unusable(ExportError),
     /// A second surface tree the window's buffer cannot contain is mapped.
     Overlays,
     /// The kernel says this buffer has no read fence to export (`ENOTTY`,
@@ -645,7 +749,7 @@ impl fmt::Display for SourceRefusal {
         match self {
             Self::NoBuffer => write!(f, "it has committed no buffer"),
             Self::NotDmabuf => write!(f, "its committed buffer is not a DMA-BUF"),
-            Self::NoPlanes => write!(f, "its committed DMA-BUF has no planes"),
+            Self::Unusable(error) => write!(f, "it cannot be exported: {error}"),
             Self::Overlays => write!(f, "it has mapped overlays its buffer cannot contain"),
             Self::NoFence(error) => write!(f, "no read fence can be exported for it ({error})"),
             Self::ProbeFailed(error) => {
@@ -655,7 +759,7 @@ impl fmt::Display for SourceRefusal {
     }
 }
 
-/// [`committed_sources_checked`] with the fence call injected, for the decision
+/// [`decide`] with the fence call injected, for the decision
 /// table's tests.
 #[cfg(test)]
 fn sources_with<F>(buffer: Option<&Buffer>, has_overlays: bool, fence: F) -> CaptureSources
@@ -684,8 +788,14 @@ where
     let Ok(dmabuf) = get_dmabuf(buffer) else {
         return Err(SourceRefusal::NotDmabuf);
     };
+    // Exactly the checks the export makes. A buffer the wire or an importer
+    // would refuse is not a source: subscribing to it would mean a stream that
+    // never starts, not a delayed one.
+    buffer_geometry(dmabuf).map_err(SourceRefusal::Unusable)?;
     let Some(plane) = dmabuf.handles().next() else {
-        return Err(SourceRefusal::NoPlanes);
+        // `buffer_geometry` already refused a buffer with no planes; keeping
+        // this total costs one branch and cannot be reached.
+        return Err(SourceRefusal::Unusable(ExportError::NoPlanes));
     };
     // Asking is the only way to know. The descriptor is closed immediately: it
     // exists to answer "can this buffer be fenced?", not to be sent anywhere.
@@ -1163,7 +1273,7 @@ mod tests {
         );
         // A buffer with no exportable fence is not a source, and the refusal
         // carries the kernel's own reason.
-        match committed_sources_checked(Some(&buffer), false) {
+        match decide(Some(&buffer), false, export_sync_file) {
             Err(SourceRefusal::NoFence(error)) => assert_eq!(
                 error.raw_os_error(),
                 Some(libc::ENOTTY),
@@ -1191,7 +1301,7 @@ mod tests {
         // A buffer that is not a DMA-BUF is not a compositor buffer at all.
         assert!(
             matches!(
-                committed_sources_checked(Some(&plain), false),
+                decide(Some(&plain), false, export_sync_file),
                 Err(SourceRefusal::NotDmabuf)
             ),
             "an SHM buffer is not a compositor source"
@@ -1199,7 +1309,7 @@ mod tests {
         // A window with no committed buffer has nothing to show.
         assert!(
             matches!(
-                committed_sources_checked(None, false),
+                decide(None, false, export_sync_file),
                 Err(SourceRefusal::NoBuffer)
             ),
             "a window with no buffer is not a compositor source"
@@ -1218,7 +1328,7 @@ mod tests {
             CaptureSources::COMPOSITOR
         );
 
-        let hidden_sources = committed_sources_checked(None, false).unwrap_or(CaptureSources::NONE);
+        let hidden_sources = decide(None, false, export_sync_file).unwrap_or(CaptureSources::NONE);
         let hidden = catalog.set_sources(id, hidden_sources);
         match hidden.as_slice() {
             [CatalogChange::Changed(info)] => {
@@ -1238,6 +1348,146 @@ mod tests {
             catalog.entries().count(),
             1,
             "a window with no source keeps its catalog entry"
+        );
+    }
+
+    /// A hidden window ends its source, and nothing else.
+    ///
+    /// The hold is now a real renderer `Buffer`, so dropping it on a hide would
+    /// send `wl_buffer.release` for a frame the hub may still be importing.
+    #[test]
+    fn a_held_frame_survives_a_hidden_window() {
+        let (display, client, _peer) = test_display();
+        let mut state = WindowExportState::new();
+
+        state.request(7);
+        state.hold(
+            7,
+            1,
+            renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
+        );
+
+        assert_eq!(
+            state.hide(7),
+            Some(1),
+            "a hidden window keeps an unacknowledged frame"
+        );
+        assert!(state.has_hold(7), "hiding must not release the buffer");
+        assert_eq!(state.held_seq(7), Some(1));
+        assert!(
+            state.is_requested(7),
+            "hiding is not a cancel: a remap resumes the request"
+        );
+
+        // The ack is what ends it.
+        assert!(
+            state.ack(7, 1),
+            "the ack releases the frame the hub finished with"
+        );
+        assert!(!state.has_hold(7));
+        assert_eq!(state.hide(7), None, "nothing is left to keep alive");
+
+        // And the other ends a hold may have: a cancel, and a close.
+        state.hold(
+            7,
+            2,
+            renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
+        );
+        state.cancel(7);
+        assert!(!state.has_hold(7), "a cancel ends the hold");
+
+        state.request(8);
+        state.hold(
+            8,
+            1,
+            renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
+        );
+        state.hide(8);
+        assert!(state.has_hold(8), "hiding does not end a hold");
+        state.close(8);
+        assert!(!state.has_hold(8), "a close ends the hold");
+        assert_eq!(state.held_seq(8), None);
+    }
+
+    /// `sources` claims `COMPOSITOR` only when an export could actually succeed.
+    ///
+    /// The source decision runs the same geometry check the export does, so a
+    /// hub cannot subscribe to a window that would never stream.
+    #[test]
+    fn a_buffer_that_cannot_be_a_frame_is_not_a_source() {
+        let (display, client, _peer) = test_display();
+
+        // Wider than the window IPC can describe.
+        let too_wide = renderer_buffer::<Dmabuf, BufferDispatch>(
+            &display,
+            &client,
+            memfd_dmabuf(MAX_WINDOW_IPC_DIMENSION as i32 + 1, 720, &[(0, 4)]),
+        );
+        assert_eq!(
+            sources_with(Some(&too_wide), false, |_| Ok(pipe_read())),
+            CaptureSources::NONE,
+            "a buffer too large for the wire is not a compositor source"
+        );
+        assert!(
+            matches!(
+                decide(Some(&too_wide), false, export_sync_file),
+                Err(SourceRefusal::Unusable(ExportError::TooLarge { .. }))
+            ),
+            "the refusal names the size"
+        );
+        assert!(
+            matches!(
+                export_buffer(1, 1, &too_wide),
+                Err(ExportError::TooLarge { .. })
+            ),
+            "and the export refuses it for the same reason"
+        );
+
+        // A plane with no rows to read.
+        let zero_stride = renderer_buffer::<Dmabuf, BufferDispatch>(
+            &display,
+            &client,
+            memfd_dmabuf(1280, 720, &[(0, 0)]),
+        );
+        assert_eq!(
+            sources_with(Some(&zero_stride), false, |_| Ok(pipe_read())),
+            CaptureSources::NONE,
+            "a zero-stride plane is not a compositor source"
+        );
+        assert!(
+            matches!(
+                decide(Some(&zero_stride), false, export_sync_file),
+                Err(SourceRefusal::Unusable(ExportError::ZeroStride { .. }))
+            ),
+            "the refusal names the stride"
+        );
+        assert!(
+            matches!(
+                export_buffer(1, 1, &zero_stride),
+                Err(ExportError::ZeroStride { .. })
+            ),
+            "and the export refuses it for the same reason"
+        );
+
+        // A zero-sized buffer describes no picture.
+        let empty = renderer_buffer::<Dmabuf, BufferDispatch>(
+            &display,
+            &client,
+            memfd_dmabuf(0, 0, &[(0, 4)]),
+        );
+        assert!(
+            matches!(
+                decide(Some(&empty), false, export_sync_file),
+                Err(SourceRefusal::Unusable(ExportError::BadSize { .. }))
+            ),
+            "an empty buffer is not a compositor source"
+        );
+        assert!(
+            matches!(
+                export_buffer(1, 1, &empty),
+                Err(ExportError::BadSize { .. })
+            ),
+            "and the export refuses it for the same reason"
         );
     }
 

@@ -17,14 +17,12 @@
 //!   from a proxy Wayland connection.
 
 #![allow(unused)]
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use calloop::channel::Sender;
 use nesprotocol::v4::control::CaptureSources;
-use nesprotocol::v4::ids::WindowId;
-use smithay::backend::renderer::utils::Buffer;
 use smithay::desktop::utils::{
     OutputPresentationFeedback, send_frames_surface_tree,
     surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
@@ -36,7 +34,6 @@ use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
 use smithay::reexports::calloop::{LoopHandle, LoopSignal};
 use smithay::reexports::wayland_server::backend::ClientData;
-use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Display, DisplayHandle};
 use smithay::utils::{Clock, Monotonic, Point, Rectangle};
@@ -225,13 +222,6 @@ pub struct NescopeState {
     /// Separate from the catalog because it is per-request state, not metadata:
     /// a window is catalogued whether or not anyone is watching its pixels.
     pub window_export: WindowExportState,
-    /// The last source decision per window, and the buffer it was made for.
-    ///
-    /// Answering "can this window be a compositor source" costs one ioctl, and
-    /// most commits cannot change the answer: a damage-only commit keeps the
-    /// same buffer, and so does a client that re-attaches the one it is already
-    /// showing. One entry per window — a new committed buffer replaces it.
-    probed_source: HashMap<WindowId, (WlBuffer, CaptureSources)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -364,7 +354,6 @@ impl NescopeState {
             no_clients_since: None,
             catalog,
             window_export: WindowExportState::new(),
-            probed_source: HashMap::new(),
         };
 
         (state, input_tx)
@@ -576,12 +565,11 @@ impl NescopeState {
     pub(crate) fn close_window(&mut self, identity: &WindowIdentity) {
         if let Some(window) = self.catalog.window_id(identity) {
             self.window_export.close(window);
-            self.probed_source.remove(&window);
         }
         self.catalog.close(identity);
     }
 
-    /// A window that stopped being presented: no source, no hold.
+    /// A window that stopped being presented: no source, and nothing else.
     ///
     /// The catalog entry stays (the design keeps a hidden window listed), but
     /// it must not claim a compositor source: a subscription to an entry whose
@@ -589,6 +577,13 @@ impl NescopeState {
     /// refusal is only honest while `sources` says `NONE`. Any request stays —
     /// an X11 client unmaps and remaps on fullscreen and minimise, and a remap
     /// should not need a new request.
+    ///
+    /// An outstanding hold also stays. The hub may still be importing the frame
+    /// it has not acknowledged, and this is a real renderer `Buffer` hold: the
+    /// last drop sends `wl_buffer.release`. Ending it here would tell the client
+    /// it may draw over a frame somebody is reading, which is the tearing the
+    /// hold exists to prevent. Holds end on an ack, a cancel, a close or hub
+    /// death, and nowhere else.
     pub(crate) fn publish_window_hidden(&mut self, window: &Window) {
         let Some(identity) = identity_of(window) else {
             return;
@@ -596,7 +591,13 @@ impl NescopeState {
         let Some(id) = self.catalog.window_id(&identity) else {
             return;
         };
-        self.window_export.drop_hold(id);
+        if let Some(seq) = self.window_export.hide(id) {
+            tracing::debug!(
+                window = id,
+                seq,
+                "window hidden while a frame is unacknowledged; keeping its buffer held"
+            );
+        }
         self.catalog.set_sources(&identity, CaptureSources::NONE);
     }
 
@@ -634,30 +635,34 @@ impl NescopeState {
             .catalog
             .sources(&identity)
             .is_some_and(|current| !current.is_empty());
-        let sources = match self.window_source(id, buffer.as_ref(), window_has_overlays(window)) {
-            Ok(sources) => sources,
-            // The question could not be asked, so nothing about the window has
-            // been learned. Keeping the source it had and asking again on the
-            // next commit is the only choice that cannot flap a live stream.
-            Err(SourceRefusal::ProbeFailed(error)) => {
-                tracing::debug!(
-                    window = id,
-                    %error,
-                    "readiness probe failed; keeping the window's source for now"
-                );
-                return;
-            }
-            Err(refusal) => {
-                if had_source {
+        let sources =
+            match self
+                .window_export
+                .sources_for(id, buffer.as_ref(), window_has_overlays(window))
+            {
+                Ok(sources) => sources,
+                // The question could not be asked, so nothing about the window has
+                // been learned. Keeping the source it had and asking again on the
+                // next commit is the only choice that cannot flap a live stream.
+                Err(SourceRefusal::ProbeFailed(error)) => {
                     tracing::debug!(
                         window = id,
-                        %refusal,
-                        "window is no longer a compositor source"
+                        %error,
+                        "readiness probe failed; keeping the window's source for now"
                     );
+                    return;
                 }
-                CaptureSources::NONE
-            }
-        };
+                Err(refusal) => {
+                    if had_source {
+                        tracing::debug!(
+                            window = id,
+                            %refusal,
+                            "window is no longer a compositor source"
+                        );
+                    }
+                    CaptureSources::NONE
+                }
+            };
         self.catalog.set_sources(&identity, sources);
 
         if sources.is_empty() {
@@ -719,46 +724,6 @@ impl NescopeState {
                 self.catalog.set_sources(&identity, CaptureSources::NONE);
             }
         }
-    }
-
-    /// The sources a window offers, reusing the last answer for the same buffer.
-    ///
-    /// The decision costs one ioctl, and most commits cannot change it: a commit
-    /// that only carries damage, or one that re-attaches the buffer already
-    /// showing, is the same question about the same buffer.
-    ///
-    /// Only a positive answer is cached. "Can this buffer be fenced" is a
-    /// property of the buffer, so a `COMPOSITOR` answer stays true for that
-    /// buffer — but a refusal can be momentary (`ENOENT` means no fence is
-    /// reserved *yet*), and remembering one would mark a window sourceless for
-    /// the life of a buffer the client is still drawing into. Refusals that are
-    /// structural (not a DMA-BUF, overlays) cost no ioctl to re-derive, so they
-    /// lose nothing by not being cached.
-    fn window_source(
-        &mut self,
-        window: WindowId,
-        buffer: Option<&Buffer>,
-        has_overlays: bool,
-    ) -> Result<CaptureSources, SourceRefusal> {
-        // Overlays are not part of the buffer, so they bypass the cache: a
-        // subsurface can map or unmap while the same buffer stays attached, and
-        // that changes the answer. Checking them costs no ioctl.
-        if !has_overlays
-            && let Some(buffer) = buffer
-            && let Some((probed, sources)) = self.probed_source.get(&window)
-            && *probed == **buffer
-        {
-            return Ok(*sources);
-        }
-
-        let decision = window_export::committed_sources_checked(buffer, has_overlays);
-        if let (Ok(sources), Some(buffer)) = (&decision, buffer)
-            && !sources.is_empty()
-        {
-            self.probed_source
-                .insert(window, ((**buffer).clone(), *sources));
-        }
-        decision
     }
 
     /// Make a window the catalog's primary hint, when it is catalogued.
