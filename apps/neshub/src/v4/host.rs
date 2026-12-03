@@ -18,6 +18,8 @@
 //! call, with no await between them. There is therefore no window in which a
 //! newer publish can be packetised under an older capture event's timestamp.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -29,6 +31,7 @@ use nesprotocol::v4::control::{
 use nesprotocol::v4::errors;
 use nesprotocol::v4::ids::{ClientId, WindowId};
 use nesprotocol::v4::media::MAX_MEDIA_DATAGRAM_BYTES;
+use nesprotocol::v4::window_ipc::WindowIpc;
 use nesprotocol::v4::wire::{
     CONTROL_FRAME_PREFIX_LEN, FLAG_REQUEST, control_frame_len, decode_envelope,
     encode_control_frame, encode_envelope,
@@ -37,6 +40,7 @@ use nessession::{CapturedFrame, EncodedFrame, HostInput, HostOutput, HostSession
 use tokio::sync::mpsc;
 
 use super::encoded::{EncodedSlot, PreEncodedFactory};
+use super::window_ipc::WindowIpcServer;
 
 /// The one ALPN a Plan 2A connection speaks.
 ///
@@ -69,6 +73,14 @@ const CONTROL_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
 /// and a client that logged "clean close" after sending nonsense would hide the
 /// bug it needs to fix.
 const CLOSE_UNREADABLE_CONTROL: u32 = 0x10;
+
+/// How long one window IPC write may fail to make progress.
+///
+/// The compositor is local and its socket has room for many requests; a write
+/// that blocks means it stopped reading. The client session is already waiting
+/// behind this write, so it is bounded rather than allowed to stall the
+/// connection indefinitely.
+const WINDOW_IPC_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The application close code for a second client while one is already active.
 const CLOSE_BUSY: u32 = 0x11;
@@ -153,6 +165,38 @@ pub enum V4Event {
     },
     /// One client's connection is gone.
     ClientGone(ClientId),
+    /// One message from the compositor's window IPC.
+    ///
+    /// The compositor dials the hub; a hub that is not listening is not an
+    /// error on either side. The catalog, the primary hint and the buffer
+    /// answers all arrive through this variant.
+    Window(WindowIpc),
+    /// The compositor's window IPC connection ended.
+    ///
+    /// Not fatal: the mirror is cleared so no client is told about a catalog
+    /// that no longer has a producer, and the server accepts a fresh
+    /// connection when the compositor comes back.
+    CompositorGone,
+    /// One imported compositor frame, already in the encoder's input layout.
+    ///
+    /// Plan 2B1 Task 6 owns the import and encoding path; until it lands no
+    /// producer exists for this variant, and the host refuses to guess what
+    /// raw bytes would mean.
+    // `allow`: the producer is Task 6. Keeping the variant here fixes the seam
+    // now rather than making the later task renumber the event enum.
+    #[allow(dead_code)]
+    CompositorFrame(CapturedFrame),
+    /// Every subscribed encoder finished reading one exported frame.
+    ///
+    /// The ack's producer is the encoder worker in a later task; the forwarder
+    /// exists here so `BufferAck` has one code path to the compositor.
+    #[allow(dead_code)]
+    WindowFrameAck {
+        /// The window the frame showed.
+        window: WindowId,
+        /// The compositor's per-window frame sequence.
+        seq: u32,
+    },
 }
 
 /// One output from the v4 host.
@@ -185,13 +229,35 @@ pub enum V4Output {
         /// Why, for the peer's log and ours.
         reason: &'static str,
     },
+    /// One message for the compositor's window IPC, not for a client.
+    ///
+    /// `BufferRequest` when a client subscribes, `BufferCancel` when the last
+    /// subscription for a window ends, and `BufferAck` when an encoder has
+    /// finished with an exported frame.
+    Window(WindowIpc),
 }
 
 /// The host side of one v4 session: a catalog, sessions and the slot they read.
 pub struct V4Host {
     host: HostSession,
     config: V4HostConfig,
-    slot: EncodedSlot,
+    /// The layer's slot, for a Plan 2A host. A catalog host has none: its
+    /// frames arrive through the compositor import path, not the layer.
+    slot: Option<EncodedSlot>,
+    /// The windows the compositor has been asked for buffers of.
+    ///
+    /// The catalog is not a subscription list. A window enters this set only
+    /// after a client's subscription is accepted, and leaves it when the last
+    /// subscription for that window ends. Keeping the set here — rather than
+    /// re-deriving it from the sessions on every message — is what makes the
+    /// request and the cancel each happen exactly once.
+    requested: BTreeSet<WindowId>,
+    /// Which catalog entries the compositor published.
+    ///
+    /// Plan 2A's synthetic window lives in the same catalog and must survive a
+    /// compositor disconnect: it was not the compositor's to close. Only these
+    /// ids are cleared when the window IPC connection ends.
+    compositor_windows: BTreeSet<WindowId>,
 }
 
 impl V4Host {
@@ -248,7 +314,71 @@ impl V4Host {
             fps = config.fps,
             "advertising the synthetic layer-capture window"
         );
-        Self { host, config, slot }
+        Self {
+            host,
+            config,
+            slot: Some(slot),
+            requested: BTreeSet::new(),
+            compositor_windows: BTreeSet::new(),
+        }
+    }
+
+    /// A host whose catalog comes from the compositor, starting empty.
+    ///
+    /// Plan 2A's [`Self::new`] advertises one synthetic window the layer
+    /// captures. A 2B host has no such window: the compositor publishes the
+    /// catalog over the window IPC, and until it does there is nothing to
+    /// advertise. A missing compositor is therefore an empty catalog, not a
+    /// construction failure.
+    ///
+    /// `config` still names the pinned codec; its window and picture describe
+    /// the 2A layer slot and are unused here, because the compositor's records
+    /// are the authority for every catalog field.
+    ///
+    /// # Panics
+    ///
+    /// When `config.codec_id` is zero. That is a construction bug: every frame
+    /// would be dropped as a codec mismatch.
+    // `allow`: the catalog host is the 2B1 seam the import/encoder tasks build
+    // on; this task's binary still constructs the 2A host.
+    #[allow(dead_code)]
+    pub fn new_with_catalog(
+        factory: impl nessession::EncoderFactory + 'static,
+        config: V4HostConfig,
+    ) -> Self {
+        assert_ne!(config.codec_id, 0, "codec id 0 names no codec");
+        let host = HostSession::new(factory);
+        tracing::info!(
+            codec_id = config.codec_id,
+            "v4 host starting with an empty compositor catalog"
+        );
+        Self {
+            host,
+            config,
+            slot: None,
+            requested: BTreeSet::new(),
+            compositor_windows: BTreeSet::new(),
+        }
+    }
+
+    /// How many windows the mirror holds.
+    // The mirror's read side is exercised by this module's tests and by the
+    // capture broker that arrives with the compositor import.
+    #[allow(dead_code)]
+    pub fn window_count(&self) -> usize {
+        self.host.window_count()
+    }
+
+    /// One mirrored catalog entry.
+    #[allow(dead_code)]
+    pub fn window(&self, window: WindowId) -> Option<&WindowInfo> {
+        self.host.window(window)
+    }
+
+    /// The windows the compositor has been asked for buffers of.
+    #[allow(dead_code)]
+    pub fn requested_windows(&self) -> Vec<WindowId> {
+        self.requested.iter().copied().collect()
     }
 
     /// Apply one event and return the bytes it produced.
@@ -261,18 +391,157 @@ impl V4Host {
                 codec_id,
             } => self.on_frame(captured, encoded, codec_id),
             V4Event::ClientGone(client) => {
-                // No encoder will read the slot until the next subscription.
-                // A frame left there belongs to a session that is over, and a
-                // duplicate of the last picture presented as new is worse than
-                // a blank first frame.
-                self.slot.clear();
-                self.host
+                if let Some(slot) = &self.slot {
+                    // No encoder will read the slot until the next
+                    // subscription. A frame left there belongs to a session
+                    // that is over, and a duplicate of the last picture
+                    // presented as new is worse than a blank first frame.
+                    slot.clear();
+                }
+                let mut outputs: Vec<V4Output> = self
+                    .host
                     .handle(HostInput::ClientGone(client))
                     .into_iter()
                     .filter_map(encode_output)
-                    .collect()
+                    .collect();
+                outputs.extend(self.reconcile_requests());
+                outputs
+            }
+            V4Event::Window(message) => self.on_window(message),
+            V4Event::CompositorGone => self.on_compositor_gone(),
+            V4Event::CompositorFrame(frame) => {
+                // The compositor's frames are imported and encoded in Task 6.
+                // Until that exists there is no encoder that can take them, and
+                // pretending these bytes are a layer frame would send a client
+                // a picture it cannot decode.
+                tracing::warn!(
+                    window = frame.window,
+                    seq = frame.seq,
+                    "dropping a compositor frame: the import path is not wired yet"
+                );
+                Vec::new()
+            }
+            V4Event::WindowFrameAck { window, seq } => {
+                vec![V4Output::Window(WindowIpc::BufferAck { window, seq })]
             }
         }
+    }
+
+    /// One message from the compositor's window IPC.
+    ///
+    /// The catalog messages are applied to [`HostSession`], which owns the
+    /// catalog and broadcasts the resulting records to every client. A buffer
+    /// message is not a host decision — the compositor only answers requests
+    /// this host made — so it is named and dropped rather than changing state.
+    fn on_window(&mut self, message: WindowIpc) -> Vec<V4Output> {
+        let outputs: Vec<HostOutput> = match message {
+            WindowIpc::Opened(info) => {
+                // A fresh entry is a fresh request opportunity. The compositor
+                // may have just reconnected, in which case a subscription that
+                // predates it must ask again; an entry with no session is not
+                // requested by `reconcile_requests`.
+                self.requested.remove(&info.id);
+                self.compositor_windows.insert(info.id);
+                self.host.window_opened(info)
+            }
+            WindowIpc::Changed(info) => {
+                // A window that gains its compositor source after a session
+                // exists needs a request; one that loses it is cancelled by
+                // the reconcile below. Other field changes are not requests.
+                let was_unavailable = self
+                    .host
+                    .window(info.id)
+                    .is_none_or(|old| !old.sources.intersects(CaptureSources::COMPOSITOR));
+                if was_unavailable && info.sources.intersects(CaptureSources::COMPOSITOR) {
+                    self.requested.remove(&info.id);
+                }
+                self.host.window_changed(info)
+            }
+            WindowIpc::Closed(window) => {
+                // The compositor has already dropped this window; asking it to
+                // cancel a request would be a message about a window it no
+                // longer knows. Forget the request here instead.
+                self.requested.remove(&window);
+                self.compositor_windows.remove(&window);
+                self.host.window_closed(window)
+            }
+            WindowIpc::Primary(window) => self.host.set_primary(window),
+            other => {
+                tracing::warn!(
+                    kind = other.kind(),
+                    "ignoring a buffer message from the compositor"
+                );
+                return Vec::new();
+            }
+        };
+        let mut outputs: Vec<V4Output> = outputs.into_iter().filter_map(encode_output).collect();
+        outputs.extend(self.reconcile_requests());
+        outputs
+    }
+
+    /// The compositor's connection ended: clear the mirror, keep serving.
+    ///
+    /// Every catalog entry belonged to that compositor session and its ids are
+    /// not valid for the next one. The sessions encoding those windows are
+    /// retired by `window_closed`, and every client is told, so a client does
+    /// not keep presenting a window whose producer is gone.
+    fn on_compositor_gone(&mut self) -> Vec<V4Output> {
+        let windows: Vec<WindowId> = std::mem::take(&mut self.compositor_windows)
+            .into_iter()
+            .collect();
+        tracing::warn!(
+            windows = windows.len(),
+            "compositor window IPC disconnected; clearing the catalog"
+        );
+        let mut outputs = Vec::new();
+        for window in windows {
+            outputs.extend(
+                self.host
+                    .window_closed(window)
+                    .into_iter()
+                    .filter_map(encode_output),
+            );
+        }
+        // There is nobody to cancel to: the peer that would have received the
+        // cancels is the one that went away.
+        self.requested.clear();
+        outputs
+    }
+
+    /// Bring the compositor's request set in line with the accepted sessions.
+    ///
+    /// A `BufferRequest` is sent once for each window that gains its first
+    /// session, and a `BufferCancel` once for each window that loses its last.
+    /// Catalog entries with no subscriber are never requested: the compositor
+    /// only exports a window the hub asked for, and asking for everything
+    /// would export every window on the desktop.
+    ///
+    /// A session alone is not enough: only a window that advertises
+    /// [`CaptureSources::COMPOSITOR`] can answer a buffer request. Plan 2A's
+    /// synthetic layer window has the same id space as the compositor's and
+    /// must never be asked for, or the compositor would export one of its own
+    /// windows under an id the layer owns.
+    fn reconcile_requests(&mut self) -> Vec<V4Output> {
+        let wanted: BTreeSet<WindowId> = self
+            .host
+            .sessions()
+            .iter()
+            .filter(|session| {
+                self.host
+                    .window(session.window)
+                    .is_some_and(|info| info.sources.intersects(CaptureSources::COMPOSITOR))
+            })
+            .map(|session| session.window)
+            .collect();
+        let mut outputs = Vec::new();
+        for window in wanted.difference(&self.requested) {
+            outputs.push(V4Output::Window(WindowIpc::BufferRequest(*window)));
+        }
+        for window in self.requested.difference(&wanted) {
+            outputs.push(V4Output::Window(WindowIpc::BufferCancel(*window)));
+        }
+        self.requested = wanted;
+        outputs
     }
 
     /// One client's control envelope.
@@ -346,11 +615,17 @@ impl V4Host {
             );
             return Vec::new();
         };
-        self.host
+        let mut outputs: Vec<V4Output> = self
+            .host
             .handle(HostInput::Control { client, message })
             .into_iter()
             .filter_map(encode_output)
-            .collect()
+            .collect();
+        // A subscribe may have created the first session on a window, and an
+        // unsubscribe may have dropped the last. Either way the compositor is
+        // told once, after the session set has changed.
+        outputs.extend(self.reconcile_requests());
+        outputs
     }
 
     /// One capture event and the bytes it was encoded into.
@@ -369,6 +644,13 @@ impl V4Host {
         encoded: EncodedFrame,
         codec_id: u16,
     ) -> Vec<V4Output> {
+        let Some(slot) = &self.slot else {
+            tracing::warn!(
+                window = captured.window,
+                "ignoring a layer frame: this host's catalog comes from the compositor"
+            );
+            return Vec::new();
+        };
         if captured.window != self.config.window {
             tracing::warn!(
                 window = captured.window,
@@ -398,7 +680,7 @@ impl V4Host {
             );
             return Vec::new();
         }
-        self.slot.publish(captured.seq, encoded);
+        slot.publish(captured.seq, encoded);
         self.host
             .handle(HostInput::Frame(captured))
             .into_iter()
@@ -481,6 +763,37 @@ enum SessionEnd {
     EndpointClosed,
 }
 
+/// Write one message to the compositor, bounded and non-fatal.
+///
+/// A missing socket or a peer that stopped reading drops this one message and
+/// logs it: the request is a control-plane hint, not client media, and the
+/// client session must not stall behind a wedged compositor.
+async fn send_to_compositor(window: Option<&WindowIpcServer>, message: &WindowIpc) {
+    let Some(window) = window else {
+        tracing::warn!(
+            kind = message.kind(),
+            "dropping a window IPC message: no compositor socket is bound"
+        );
+        return;
+    };
+    match tokio::time::timeout(WINDOW_IPC_SEND_TIMEOUT, window.send(message)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(
+                kind = message.kind(),
+                "dropping a window IPC message: {error}"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                kind = message.kind(),
+                timeout_ms = WINDOW_IPC_SEND_TIMEOUT.as_millis(),
+                "dropping a window IPC message: the compositor did not read it"
+            );
+        }
+    }
+}
+
 /// Write every output to the connection. `Some(end)` means the session is over.
 ///
 /// Control and media share this loop, so a control write is bounded: a client
@@ -490,6 +803,7 @@ enum SessionEnd {
 async fn write_outputs(
     connection: &Connection,
     send: &mut SendStream,
+    window: Option<&WindowIpcServer>,
     outputs: Vec<V4Output>,
 ) -> Option<SessionEnd> {
     for output in outputs {
@@ -536,6 +850,10 @@ async fn write_outputs(
             V4Output::Close { code, reason } => {
                 return Some(SessionEnd::Unreadable { code, reason });
             }
+            // A request or cancel for the compositor. It is not client traffic
+            // and does not affect this connection: a compositor that is gone
+            // drops the message, and the catalog-clearing path has already run.
+            V4Output::Window(message) => send_to_compositor(window, &message).await,
         }
     }
     None
@@ -597,6 +915,7 @@ async fn serve(
     host: &mut V4Host,
     events: &mut mpsc::Receiver<V4Event>,
     incoming: &mut mpsc::Receiver<Connection>,
+    window: Option<&WindowIpcServer>,
 ) -> SessionEnd {
     let (mut send, mut recv) =
         match tokio::time::timeout(CONTROL_STREAM_TIMEOUT, connection.accept_bi()).await {
@@ -643,7 +962,9 @@ async fn serve(
                     // nothing this session does can change that.
                     break SessionEnd::CaptureGone;
                 };
-                if let Some(end) = write_outputs(connection, &mut send, host.handle(event)).await {
+                if let Some(end) =
+                    write_outputs(connection, &mut send, window, host.handle(event)).await
+                {
                     break end;
                 }
             }
@@ -660,6 +981,7 @@ async fn serve(
                 if let Some(end) = write_outputs(
                     connection,
                     &mut send,
+                    window,
                     host.handle(V4Event::Control { client, bytes }),
                 )
                 .await
@@ -686,7 +1008,16 @@ async fn serve(
     };
 
     reader.abort();
-    let _ = host.handle(V4Event::ClientGone(client));
+    // The client leaving ends its subscriptions, so the compositor is told to
+    // cancel each window that no longer has one. This is the last chance: the
+    // connection is closed immediately below.
+    let _ = write_outputs(
+        connection,
+        &mut send,
+        window,
+        host.handle(V4Event::ClientGone(client)),
+    )
+    .await;
     let _ = send.finish();
     match end {
         SessionEnd::Unreadable { code, reason } => {
@@ -702,6 +1033,9 @@ pub struct V4Server {
     endpoint: iroh::Endpoint,
     host: V4Host,
     events: mpsc::Receiver<V4Event>,
+    /// The compositor's window IPC, when one was bound. The host produces
+    /// messages for it; the connection itself is not per client.
+    window: Option<Arc<WindowIpcServer>>,
 }
 
 impl V4Server {
@@ -711,7 +1045,18 @@ impl V4Server {
             endpoint,
             host,
             events,
+            window: None,
         }
+    }
+
+    /// Serve the compositor's window IPC from this host as well.
+    ///
+    /// The reader that fills `events` with [`V4Event::Window`] is the caller's
+    /// job: it owns the receive half and the lifetime of the compositor
+    /// connection. The server only writes the host's answers to it.
+    pub fn with_window_ipc(mut self, window: Arc<WindowIpcServer>) -> Self {
+        self.window = Some(window);
+        self
     }
 
     /// Accept clients until the endpoint or the capture side ends.
@@ -726,6 +1071,7 @@ impl V4Server {
             endpoint,
             mut host,
             mut events,
+            window,
         } = self;
 
         // The accept loop is a separate task so a handshake in progress never
@@ -733,10 +1079,42 @@ impl V4Server {
         let (connections, mut incoming) = mpsc::channel::<Connection>(8);
         let acceptor = tokio::spawn(accept_connections(endpoint.clone(), connections));
 
-        while let Some(connection) = incoming.recv().await {
+        loop {
+            // With no client connected the catalog still has to be mirrored:
+            // the compositor may publish before anyone dials, and the next
+            // Hello replays whatever the catalog holds. So the idle wait is on
+            // both a connection and a host event.
+            let connection = tokio::select! {
+                incoming = incoming.recv() => match incoming {
+                    Some(connection) => connection,
+                    None => break,
+                },
+                event = events.recv() => match event {
+                    Some(event) => {
+                        for output in host.handle(event) {
+                            if let V4Output::Window(message) = output {
+                                send_to_compositor(window.as_deref(), &message).await;
+                            }
+                            // With no client connected, control and media
+                            // outputs have nobody to reach. Catalog state has
+                            // already been applied.
+                        }
+                        continue;
+                    }
+                    // The capture side is gone; there is no media to serve.
+                    None => break,
+                },
+            };
             let remote = connection.remote_id();
             tracing::info!(remote = %remote.fmt_short(), "v4 client connected");
-            let end = serve(&connection, &mut host, &mut events, &mut incoming).await;
+            let end = serve(
+                &connection,
+                &mut host,
+                &mut events,
+                &mut incoming,
+                window.as_deref(),
+            )
+            .await;
             tracing::info!(
                 remote = %remote.fmt_short(),
                 ?end,
@@ -913,6 +1291,47 @@ mod tests {
         }
     }
 
+    /// A compositor disconnect clears only what the compositor published. Plan
+    /// 2A's synthetic window is in the same catalog and was never the
+    /// compositor's to close.
+    #[test]
+    fn a_compositor_disconnect_leaves_the_synthetic_window_advertised() {
+        let (mut host, _seen) = host();
+        host.handle(control(envelope(&hello())));
+        host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+            id: 7,
+            title: "compositor window".to_owned(),
+            app_id: None,
+            role: WindowRole::Regular,
+            width: 1280,
+            height: 720,
+            focused: false,
+            fullscreen: false,
+            primary: false,
+            sources: CaptureSources::COMPOSITOR,
+            has_overlays: false,
+        })));
+        assert_eq!(
+            host.window_count(),
+            2,
+            "the synthetic window plus the catalog's"
+        );
+
+        let outputs = host.handle(V4Event::CompositorGone);
+
+        assert_eq!(host.window_count(), 1);
+        assert!(
+            host.window(WINDOW).is_some(),
+            "the layer window was not the compositor's to drop"
+        );
+        assert!(host.window(7).is_none());
+        assert!(outputs.iter().any(|output| matches!(
+            output,
+            V4Output::Control { bytes, .. }
+                if matches!(decode(bytes), ControlMessage::WindowClosed(7))
+        )));
+    }
+
     #[test]
     fn the_synthetic_window_is_advertised_after_hello() {
         let (mut host, _seen) = host();
@@ -927,6 +1346,7 @@ mod tests {
                     _ => None,
                 },
                 V4Output::Video { .. } => None,
+                V4Output::Window(_) => None,
                 V4Output::Close { code, .. } => {
                     panic!("a handshake must not close the connection (code {code:#04x})")
                 }
@@ -1037,6 +1457,7 @@ mod tests {
                     _ => None,
                 },
                 V4Output::Video { .. } => None,
+                V4Output::Window(_) => None,
                 V4Output::Close { code, .. } => {
                     panic!("a subscription must not close the connection (code {code:#04x})")
                 }

@@ -11,6 +11,7 @@ pub mod capture_loop;
 mod e2e_tests;
 pub mod encoded;
 pub mod host;
+pub mod window_ipc;
 
 /// The one ALPN a v4 connection speaks, re-exported for the host binary.
 pub use nesprotocol::v4::ALPN_V4;

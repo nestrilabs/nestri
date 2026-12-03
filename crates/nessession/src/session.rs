@@ -203,6 +203,15 @@ impl WindowCatalog {
     pub fn iter(&self) -> impl Iterator<Item = &WindowInfo> {
         self.windows.values()
     }
+
+    /// Every entry, mutably, in window-id order.
+    ///
+    /// Only the primary-hint normalisation needs this: it moves one flag across
+    /// every entry without replacing any entry, so it must not look like a
+    /// catalog update to a client.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut WindowInfo> {
+        self.windows.values_mut()
+    }
 }
 
 /// What the host remembers about one connected client.
@@ -438,6 +447,28 @@ impl HostSession {
             self.remove_session(id);
         }
         self.broadcast(ControlMessage::WindowClosed(window))
+    }
+
+    /// Move the primary-window hint and normalise the catalog to it.
+    ///
+    /// The hint is single-valued. `Some(window)` clears `primary` on every
+    /// other entry and sets it on `window`; `None`, or an id the catalog does
+    /// not hold, clears every entry. The catalog's flags stay consistent with
+    /// the hint, but no `WindowChanged` is emitted: records already sent to a
+    /// client are not re-sent, and the client normalises its own copy when it
+    /// receives `PrimaryChanged`. A client that ignored the flag on the records
+    /// would otherwise believe two windows are primary.
+    ///
+    /// The hint always emits exactly one `PrimaryChanged` for every connected
+    /// client, including when it names the window that was already primary: a
+    /// producer only signals a move, and the host does not keep a second source
+    /// of truth to suppress it with.
+    pub fn set_primary(&mut self, window: Option<WindowId>) -> Vec<HostOutput> {
+        let target = window.filter(|id| self.catalog.contains(*id));
+        for entry in self.catalog.iter_mut() {
+            entry.primary = Some(entry.id) == target;
+        }
+        self.broadcast(ControlMessage::PrimaryChanged(target))
     }
 
     /// Apply one input record.
@@ -1489,6 +1520,64 @@ mod tests {
             6_000
         );
         assert_eq!(log.borrow().bitrates, vec![2_500, 6_000]);
+    }
+
+    #[test]
+    fn a_primary_hint_is_single_valued_and_reaches_every_client() {
+        let (factory, _log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(WindowInfo {
+            primary: true,
+            ..window(7)
+        });
+        host.window_opened(window(8));
+        let shared = profile(1, 4_000);
+        for client in [1u64, 2] {
+            host.handle(control(client, hello(&shared)));
+        }
+        assert!(host.window(7).expect("opened").primary);
+        assert!(!host.window(8).expect("opened").primary);
+
+        let outputs = host.set_primary(Some(8));
+        for client in [1u64, 2] {
+            assert!(
+                outputs.iter().any(|output| matches!(
+                    output,
+                    HostOutput::Control {
+                        client: output_client,
+                        message: ControlMessage::PrimaryChanged(Some(8)),
+                    } if *output_client == client
+                )),
+                "client {client} was not told the hint moved"
+            );
+        }
+        assert!(!host.window(7).expect("still open").primary);
+        assert!(host.window(8).expect("still open").primary);
+        assert!(
+            !outputs.iter().any(|output| matches!(
+                output,
+                HostOutput::Control {
+                    message: ControlMessage::WindowChanged(_),
+                    ..
+                }
+            )),
+            "moving the hint does not re-send a catalog record"
+        );
+
+        // Clearing is explicit, and an unknown id cannot leave a stale flag on
+        // an entry no `PrimaryChanged` would ever name.
+        host.set_primary(None);
+        assert!(!host.window(8).expect("still open").primary);
+        host.set_primary(Some(8));
+        let outputs = host.set_primary(Some(99));
+        assert!(outputs.iter().all(|output| matches!(
+            output,
+            HostOutput::Control {
+                message: ControlMessage::PrimaryChanged(None),
+                ..
+            }
+        )));
+        assert!(!host.window(8).expect("still open").primary);
     }
 
     #[test]

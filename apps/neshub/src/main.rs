@@ -25,7 +25,9 @@ use crate::v4::capture::SYNTHETIC_WINDOW;
 use crate::v4::capture_loop::{CaptureLoop, DatagramCommands};
 use crate::v4::encoded::{CaptureFormat, PreEncodedFactory};
 use crate::v4::host::{V4Event, V4Host, V4HostConfig, V4Server};
+use crate::v4::window_ipc::{WindowIpcServer, peer_lost};
 use nesprotocol::v4::codec::CODEC_ID_H264;
+use nesprotocol::v4::window_ipc::MAX_WINDOW_IPC;
 use nesprotocol::{ALPNS, Carrier};
 
 #[derive(Parser, Debug)]
@@ -120,6 +122,15 @@ struct Args {
         default_value = "/tmp/nestri-gamepad.sock"
     )]
     gamepad_ipc: PathBuf,
+
+    /// Path for the compositor window IPC (nescope → neshub). neshub listens;
+    /// the compositor dials out and publishes its catalog here.
+    #[arg(
+        long,
+        env = "NESTRI_WINDOW_IPC",
+        default_value = "/tmp/nestri-window.sock"
+    )]
+    window_ipc: PathBuf,
 
     /// Socket nescope sends screenshots on. neshub listens; nescope dials out.
     #[arg(
@@ -261,6 +272,49 @@ fn apply_relay(
     Ok(builder)
 }
 
+/// Read the compositor's window IPC and hand the events to the host.
+///
+/// One reader for the process, independent of any client: the catalog exists
+/// whether or not anyone is watching. A malformed datagram is a bug on one
+/// message and is logged, not a reason to stop reading; only a lost connection
+/// produces [`V4Event::CompositorGone`], after which the server accepts a fresh
+/// compositor and its catalog from scratch.
+async fn window_ipc_loop(server: Arc<WindowIpcServer>, events: tokio::sync::mpsc::Sender<V4Event>) {
+    let mut buf = vec![0u8; MAX_WINDOW_IPC];
+    loop {
+        match server.recv(&mut buf).await {
+            Ok((message, fds)) => {
+                if !fds.is_empty() {
+                    // A frame is only ever sent after this hub asked for that
+                    // window. Nothing imports buffers yet, so a frame here is
+                    // either a stale request or a compositor bug; its plane
+                    // descriptors are closed by dropping them.
+                    tracing::debug!(
+                        kind = message.kind(),
+                        fds = fds.len(),
+                        "dropping descriptors on a window IPC message that carries none"
+                    );
+                    continue;
+                }
+                if events.send(V4Event::Window(message)).await.is_err() {
+                    return;
+                }
+            }
+            Err(error) if peer_lost(&error) => {
+                tracing::warn!("compositor window IPC disconnected: {error}; clearing the catalog");
+                if events.send(V4Event::CompositorGone).await.is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                // A refused datagram: the peer is still there and the next
+                // message may be well formed. The catalog is unchanged.
+                tracing::warn!("refusing a window IPC datagram: {error}");
+            }
+        }
+    }
+}
+
 /// Serve the Plan 2A v4 host.
 ///
 /// One ALPN, one synthetic window, one client. The v2 stack is not started:
@@ -306,6 +360,28 @@ async fn run_v4(args: Args) -> Result<()> {
     );
 
     let (events, events_rx) = tokio::sync::mpsc::channel::<V4Event>(64);
+    // The compositor's catalog socket. A missing or unbindable path is not
+    // fatal — `neshub` serves an empty catalog and accepts a compositor later
+    // — but it is worth saying, because no window will ever be advertised.
+    let window_socket = args.window_ipc.clone();
+    let window = match WindowIpcServer::bind(&window_socket) {
+        Ok(server) => {
+            let server = Arc::new(server);
+            let reader = tokio::spawn(window_ipc_loop(Arc::clone(&server), events.clone()));
+            tracing::info!(
+                socket = %window_socket.display(),
+                "listening for the compositor catalog"
+            );
+            Some((server, reader))
+        }
+        Err(error) => {
+            tracing::warn!(
+                socket = %window_socket.display(),
+                "window IPC unavailable ({error}); serving an empty catalog"
+            );
+            None
+        }
+    };
     // Kept for shutdown: the loop binds this path, so cleanup must remove the
     // path it actually bound, not the default it might have overridden.
     let video_socket = video_ipc.clone();
@@ -334,9 +410,14 @@ async fn run_v4(args: Args) -> Result<()> {
     // a failed handshake, a refused second client or a disconnect does not
     // return from it, so the capture task is only aborted when there is no
     // capture left to serve or no endpoint to accept on.
-    let server = V4Server::new(endpoint, host, events_rx).run();
+    let server = V4Server::new(endpoint, host, events_rx);
+    let server = match &window {
+        Some((window, _)) => server.with_window_ipc(Arc::clone(window)),
+        None => server,
+    };
+    let running = server.run();
     let outcome = tokio::select! {
-        served = server => {
+        served = running => {
             capture_task.abort();
             served
         }
@@ -352,6 +433,10 @@ async fn run_v4(args: Args) -> Result<()> {
     // The loop bound this path, whatever chose it; leaving the file behind
     // makes the next run's stale-socket cleanup do work that belongs here.
     let _ = std::fs::remove_file(&video_socket);
+    if let Some((_, reader)) = &window {
+        reader.abort();
+        let _ = std::fs::remove_file(&window_socket);
+    }
     outcome
 }
 
