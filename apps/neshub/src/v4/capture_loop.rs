@@ -1089,7 +1089,20 @@ mod tests {
     use super::super::encoded::{CaptureFormat, PreEncodedFactory};
     use super::super::host::{V4Host, V4HostConfig};
     use nesprotocol::v4::control::{CaptureSources, WindowInfo, WindowRole};
+    use nesprotocol::v4::layer_ipc::LayerFormat;
     use nesprotocol::v4::window_ipc::WindowIpc;
+
+    /// The picture a layer binding carries in these tests.
+    fn layer_format() -> LayerFormat {
+        LayerFormat {
+            codec_id: CODEC_ID_H264,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bit_depth: 8,
+            chroma: 0,
+        }
+    }
 
     fn ipc_frame(codec: u8, flags: u8, timestamp_ms: u32, data: &[u8]) -> Vec<u8> {
         nesprotocol::encode_ipc_frame(
@@ -1804,6 +1817,7 @@ mod tests {
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 7,
             pid: 4242,
+            format: layer_format(),
         }));
         let outputs = host.handle(V4Event::LayerFrame(layer_capture(4242, 1)));
         assert!(
@@ -1828,6 +1842,7 @@ mod tests {
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 7,
             pid: 4242,
+            format: layer_format(),
         }));
         assert_eq!(host.layer_window(4242), Some(7));
 
@@ -1836,6 +1851,7 @@ mod tests {
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 7,
             pid: 4242,
+            format: layer_format(),
         }));
         assert_eq!(host.layer_window(4242), Some(7));
 
@@ -1854,6 +1870,7 @@ mod tests {
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 8,
             pid: 500,
+            format: layer_format(),
         }));
         host.handle(V4Event::Window(WindowIpc::Closed(8)));
         assert_eq!(host.layer_window(500), None);
@@ -1862,6 +1879,7 @@ mod tests {
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 9,
             pid: 600,
+            format: layer_format(),
         }));
         host.handle(V4Event::CompositorGone);
         assert_eq!(host.layer_window(600), None);
@@ -2057,6 +2075,7 @@ mod tests {
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 7,
             pid: 4242,
+            format: layer_format(),
         }));
         assert_eq!(host.layer_window(4242), Some(7));
 
@@ -2078,6 +2097,7 @@ mod tests {
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 7,
             pid: 4242,
+            format: layer_format(),
         }));
         assert_eq!(host.layer_window(4242), Some(7));
 
@@ -2112,6 +2132,7 @@ mod tests {
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 7,
             pid: 4242,
+            format: layer_format(),
         }));
         assert_eq!(host.layer_window(4242), Some(7), "the layer is back");
     }
@@ -2125,10 +2146,12 @@ mod tests {
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 7,
             pid: 4242,
+            format: layer_format(),
         }));
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 7,
             pid: 5000,
+            format: layer_format(),
         }));
         assert_eq!(host.layer_window(5000), Some(7), "the new pid is bound");
         assert_eq!(
@@ -2146,10 +2169,12 @@ mod tests {
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 7,
             pid: 4242,
+            format: layer_format(),
         }));
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 8,
             pid: 4242,
+            format: layer_format(),
         }));
         assert_eq!(host.layer_window(4242), Some(8));
         assert_eq!(
@@ -2168,6 +2193,7 @@ mod tests {
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: SYNTHETIC_WINDOW,
             pid: 4242,
+            format: layer_format(),
         }));
         assert_eq!(
             host.layer_window(4242),
@@ -2185,12 +2211,14 @@ mod tests {
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: UNMAPPED_WINDOW,
             pid: 4242,
+            format: layer_format(),
         }));
         assert_eq!(host.layer_window(4242), None, "window 0 names no window");
 
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 7,
             pid: 0,
+            format: layer_format(),
         }));
         assert_eq!(host.layer_window(0), None, "pid 0 names no process");
     }

@@ -33,7 +33,7 @@
 use std::collections::{HashMap, HashSet};
 
 use nesprotocol::v4::control::CaptureSources;
-use nesprotocol::v4::layer_ipc::{LayerSurfaceKey, LayerSurfaceKind};
+use nesprotocol::v4::layer_ipc::{LayerFormat, LayerSurfaceKey, LayerSurfaceKind};
 
 use crate::window_ipc::WindowIdentity;
 
@@ -127,13 +127,20 @@ const MAX_PENDING_PER_PID: usize = 8;
 /// announcement in the map is dropped, and the registry logs it at debug.
 const MAX_PENDING: usize = 64;
 
-/// `(pid, key) -> WindowIdentity`, plus the keys still waiting for a window.
+/// `(pid, key) -> WindowIdentity`, the picture each surface's encoder
+/// announced, plus the keys still waiting for a window.
 ///
 /// Every method is idempotent: the registry may announce a surface again after
 /// a remap, and an X11 client re-creates its window on a fullscreen
 /// transition. A repeated `note` never publishes twice, and a repeated `forget`
 /// is a no-op — the catalog emits `Changed` only when the source set actually
 /// moves, so the caller does not have to dedupe.
+///
+/// A key is not a layer source until its encoder has announced a picture:
+/// `Added` names a surface, but only `Format` says which codec and which
+/// picture its frames carry. [`Self::has_layer`] is therefore false for a
+/// surface that has been named but has not yet reported one, and a later
+/// `Format` is what turns the bit on.
 #[derive(Debug, Clone, Default)]
 pub struct LayerMap {
     /// Announced but not matched: the key names a surface no catalogued window
@@ -146,6 +153,10 @@ pub struct LayerMap {
     /// The same mappings by window: the source decision asks a window whether
     /// *any* layer surface names it, not which one.
     by_window: HashMap<WindowIdentity, HashSet<(u32, LayerSurfaceKey)>>,
+    /// The picture the encoder behind each surface produces. A key absent
+    /// here has been named but has not announced what it produces, and cannot
+    /// be advertised as a layer source.
+    formats: HashMap<(u32, LayerSurfaceKey), LayerFormat>,
 }
 
 impl LayerMap {
@@ -240,6 +251,50 @@ impl LayerMap {
         Some(identity.clone())
     }
 
+    /// Record the picture the surface's encoder announced.
+    ///
+    /// Only a surface this map already knows — pending or matched — can report
+    /// one: an encoder message for a surface nobody announced is a datagram out
+    /// of order or a sender inventing a surface, and accepting it would create
+    /// a binding nothing owns. Returns whether the picture changed; a layer that
+    /// re-inits with the same picture is not a change, and one that re-inits
+    /// with another replaces the old — the frames on the wire now belong to the
+    /// new stream.
+    pub fn set_format(&mut self, pid: u32, key: LayerSurfaceKey, format: LayerFormat) -> bool {
+        let known = self.mapped.contains_key(&(pid, key))
+            || self.pending.iter().any(|(p, k)| *p == pid && *k == key);
+        if !known {
+            return false;
+        }
+        match self.formats.insert((pid, key), format) {
+            Some(previous) => previous != format,
+            None => true,
+        }
+    }
+
+    /// The window a key is matched to, when it is matched.
+    ///
+    /// A pending key names no window yet; the caller keeps the format and the
+    /// key until the window opens.
+    pub fn identity_for(&self, pid: u32, key: LayerSurfaceKey) -> Option<WindowIdentity> {
+        self.mapped.get(&(pid, key)).cloned()
+    }
+
+    /// The process and the picture a window's layer binding carries.
+    ///
+    /// `None` when no surface naming the window has announced a picture yet:
+    /// there is nothing to put on a `LayerStream`, and the window must not be
+    /// advertised as a layer source. The pid and the format come from the same
+    /// key, so the binding never pairs one surface's process with another's
+    /// picture.
+    pub fn layer_binding(&self, identity: &WindowIdentity) -> Option<(u32, LayerFormat)> {
+        self.by_window.get(identity)?.iter().find_map(|(pid, key)| {
+            self.formats
+                .get(&(*pid, *key))
+                .map(|format| (*pid, *format))
+        })
+    }
+
     /// Consume a pending key for the window that just opened.
     ///
     /// `publish_opened` knows the window, not the `(pid, key)` pair, so the
@@ -266,6 +321,7 @@ impl LayerMap {
     /// found its window returns `None`: there is nothing to retract.
     pub fn forget(&mut self, pid: u32, key: LayerSurfaceKey) -> Option<WindowIdentity> {
         self.pending.retain(|(p, k)| !(*p == pid && *k == key));
+        self.formats.remove(&(pid, key));
         let identity = self.mapped.remove(&(pid, key))?;
         if let Some(keys) = self.by_window.get_mut(&identity) {
             keys.remove(&(pid, key));
@@ -285,6 +341,7 @@ impl LayerMap {
     /// recompute each record and retract the ones that lost their last.
     pub fn forget_pid(&mut self, pid: u32) -> Vec<WindowIdentity> {
         self.pending.retain(|(p, _)| *p != pid);
+        self.formats.retain(|(p, _), _| *p != pid);
 
         let keys: Vec<(u32, LayerSurfaceKey)> = self
             .mapped
@@ -331,23 +388,16 @@ impl LayerMap {
             .collect()
     }
 
-    /// Whether any layer surface names this window.
+    /// Whether any layer surface naming this window has announced the picture
+    /// its encoder produces.
+    ///
+    /// A named surface with no picture yet is not a source: the hub has no
+    /// codec to register and no `LayerStream` could carry an honest format.
+    /// The answer therefore requires both a key and a format for that key.
     pub fn has_layer(&self, identity: &WindowIdentity) -> bool {
         self.by_window
             .get(identity)
-            .is_some_and(|keys| !keys.is_empty())
-    }
-
-    /// The process a window's layer frames arrive from.
-    ///
-    /// Every key of one window is announced by that window's client, so any key
-    /// names the pid; the first is the one `LayerStream` carries.
-    pub fn pid_of(&self, identity: &WindowIdentity) -> Option<u32> {
-        self.by_window
-            .get(identity)?
-            .iter()
-            .next()
-            .map(|(pid, _)| *pid)
+            .is_some_and(|keys| keys.iter().any(|key| self.formats.contains_key(key)))
     }
 
     /// Forget every key of a window that left the catalog.
@@ -361,6 +411,7 @@ impl LayerMap {
         };
         for (pid, key) in keys {
             self.mapped.remove(&(pid, key));
+            self.formats.remove(&(pid, key));
             self.pending.retain(|(p, k)| !(*p == pid && *k == key));
         }
         true
@@ -384,6 +435,18 @@ mod tests {
         LayerSurfaceKey {
             kind: LayerSurfaceKind::X11,
             id,
+        }
+    }
+
+    /// A picture an encoder announced in these tests.
+    fn format(width: u32, height: u32, fps: u16) -> LayerFormat {
+        LayerFormat {
+            codec_id: nesprotocol::v4::codec::CODEC_ID_H264,
+            width,
+            height,
+            fps,
+            bit_depth: 8,
+            chroma: 0,
         }
     }
 
@@ -425,6 +488,11 @@ mod tests {
             "the window opening consumes the pending key"
         );
         assert_eq!(map.pending().count(), 0, "nothing is left waiting");
+        assert!(
+            !map.has_layer(&identity),
+            "a named surface with no announced picture is not a source"
+        );
+        assert!(map.set_format(4242, wayland_key(7), format(1920, 1080, 60)));
         assert!(map.has_layer(&identity));
         assert_eq!(
             map.take_resolved(4242, wayland_key(7), &identity),
@@ -511,6 +579,7 @@ mod tests {
             map.resolve(4242, x11_key(0x2a), &identity),
             Some(identity.clone())
         );
+        assert!(map.set_format(4242, x11_key(0x2a), format(1920, 1080, 60)));
         assert_eq!(
             compose_sources(CaptureSources::COMPOSITOR, map.has_layer(&identity), false),
             CaptureSources::COMPOSITOR | CaptureSources::LAYER,

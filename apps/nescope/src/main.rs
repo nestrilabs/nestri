@@ -441,7 +441,7 @@ fn main() {
                 // left stays level-triggered and wakes the loop again. Each
                 // message is attributed by the pid the kernel credentialed the
                 // datagram with, never by anything the sender wrote.
-                let mut buf = [0u8; nesprotocol::v4::layer_ipc::LAYER_IPC_HEADER_LEN];
+                let mut buf = [0u8; nesprotocol::v4::layer_ipc::LAYER_FORMAT_LEN];
                 for _ in 0..layer_ipc::MESSAGES_PER_WAKE {
                     match server.recv(&mut buf) {
                         Ok(Some(layer_ipc::LayerIpcEvent::Message { pid, message })) => {

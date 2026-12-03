@@ -7,5 +7,7 @@
 pub mod encoder;
 pub mod session;
 
-pub use encoder::{CapturedFrame, EncodeError, EncodedFrame, EncoderFactory, FrameEncoder};
+pub use encoder::{
+    CaptureFormat, CapturedFrame, EncodeError, EncodedFrame, EncoderFactory, FrameEncoder,
+};
 pub use session::{HostError, HostInput, HostOutput, HostSession, SessionInfo, WindowCatalog};

@@ -13,7 +13,9 @@ use nesprotocol::v4::media::{
 };
 use nesprotocol::v4::report::{ReceiverReport, StreamSample};
 
-use crate::encoder::{CapturedFrame, EncodeError, EncodedFrame, EncoderFactory, FrameEncoder};
+use crate::encoder::{
+    CaptureFormat, CapturedFrame, EncodeError, EncodedFrame, EncoderFactory, FrameEncoder,
+};
 
 /// Why the host refused one client's request.
 ///
@@ -409,6 +411,25 @@ impl HostSession {
             next_session: 1,
             next_stream: 1,
         }
+    }
+
+    /// Register the picture the layer in `window`'s process produces.
+    ///
+    /// Forwarded to the factory, which is the only thing that can choose the
+    /// layer branch: the host knows a binding when it sees one, but the encoder
+    /// belongs to the factory. Returns whether an entry is now held.
+    pub fn register_layer(
+        &mut self,
+        window: WindowId,
+        codec_id: u16,
+        format: CaptureFormat,
+    ) -> bool {
+        self.factory.register_layer(window, codec_id, format)
+    }
+
+    /// Whether the factory holds a layer entry for `window`.
+    pub fn layer_registered(&self, window: WindowId) -> bool {
+        self.factory.layer_registered(window)
     }
 
     /// Add a window, or replace one with the same id.

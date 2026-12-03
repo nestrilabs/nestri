@@ -614,6 +614,22 @@ mod tests {
         ) -> Result<Box<dyn FrameEncoder>, EncodeError> {
             Ok(Box::new(NullEncoder))
         }
+
+        /// This fake serves every window from one encoder, so a layer entry is
+        /// always present. The missing-entry refusal is exercised in the host
+        /// tests, where the factory is the real one.
+        fn register_layer(
+            &mut self,
+            _window: WindowId,
+            _codec_id: u16,
+            _format: CaptureFormat,
+        ) -> bool {
+            true
+        }
+
+        fn layer_registered(&self, _window: WindowId) -> bool {
+            true
+        }
     }
 
     fn config() -> V4HostConfig {

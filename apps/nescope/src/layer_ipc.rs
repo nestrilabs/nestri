@@ -68,7 +68,7 @@ use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 
 use nesprotocol::v4::layer_ipc::{
-    LAYER_IPC_HEADER_LEN, LayerMessage, decode_layer_message, default_socket_path,
+    LAYER_FORMAT_LEN, LayerMessage, decode_layer_message, default_socket_path,
 };
 
 /// The most client connections this registry keeps at once.
@@ -286,7 +286,9 @@ impl LayerIpcServer {
     /// peer pid was never available produces none, because there is nothing to
     /// attribute it to.
     ///
-    /// `buf` must hold at least [`LAYER_IPC_HEADER_LEN`] bytes. The socket is
+    /// `buf` must hold at least [`LAYER_FORMAT_LEN`] bytes: the widest message
+    /// is a `Format`, and a buffer that fits only the header would drop it. The
+    /// socket is
     /// non-blocking, so a caller polls [`AsFd`] and drains until this returns
     /// `None`.
     ///
@@ -298,11 +300,11 @@ impl LayerIpcServer {
     /// client's socket must not stop the registry — but it does produce a
     /// `PeerGone` if the peer is known.
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<LayerIpcEvent>> {
-        if buf.len() < LAYER_IPC_HEADER_LEN {
+        if buf.len() < LAYER_FORMAT_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "layer registry receive buffer is {} bytes; a message is {LAYER_IPC_HEADER_LEN}",
+                    "layer registry receive buffer is {} bytes; a message is at most {LAYER_FORMAT_LEN}",
                     buf.len()
                 ),
             ));
@@ -545,7 +547,7 @@ fn read_connection(socket: &UnixDatagram, buf: &mut [u8]) -> io::Result<Read> {
     }
     if mhdr.msg_flags & libc::MSG_TRUNC != 0 || received as usize > buf.len() {
         tracing::debug!(
-            "layer registry — a message longer than {LAYER_IPC_HEADER_LEN} bytes was dropped"
+            "layer registry — a message longer than {LAYER_FORMAT_LEN} bytes was dropped"
         );
         return Ok(Read::Nothing);
     }
@@ -874,7 +876,7 @@ fn socket_address(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t
 mod tests {
     use super::*;
     use nesprotocol::v4::layer_ipc::{
-        LAYER_IPC_HEADER_LEN, LayerMessage, LayerSurfaceKey, LayerSurfaceKind, encode_layer_message,
+        LayerFormat, LayerMessage, LayerSurfaceKey, LayerSurfaceKind, encode_layer_message,
     };
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::PermissionsExt;
@@ -981,7 +983,7 @@ mod tests {
             .send(&encode_layer_message(&LayerMessage::Added(key)))
             .expect("announces the surface");
 
-        let mut buf = [0u8; LAYER_IPC_HEADER_LEN];
+        let mut buf = [0u8; LAYER_FORMAT_LEN];
         let (pid, message) = next_message(&server, &mut buf);
         assert_eq!(
             pid,
@@ -1004,6 +1006,36 @@ mod tests {
         assert_eq!(message, LayerMessage::Removed(x11));
     }
 
+    /// The picture announcement is a registry event like any other: it arrives
+    /// whole, with the sender's credentials, and decodes to the encoder's own
+    /// format. A receive buffer that held only the header would silently drop
+    /// it, so the registry's buffer is sized for this message.
+    #[test]
+    fn a_format_message_reaches_the_registry_whole() {
+        let dir = TempDir::new("format");
+        let path = dir.socket();
+        let server = LayerIpcServer::bind(&path).expect("binds");
+        let client = connect(&path);
+
+        let key = wayland(42);
+        let format = LayerFormat {
+            codec_id: nesprotocol::v4::codec::CODEC_ID_H265,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bit_depth: 10,
+            chroma: 1,
+        };
+        client
+            .send(&encode_layer_message(&LayerMessage::Format(key, format)))
+            .expect("announces the picture");
+
+        let mut buf = [0u8; LAYER_FORMAT_LEN];
+        let (pid, message) = next_message(&server, &mut buf);
+        assert_eq!(pid, std::process::id());
+        assert_eq!(message, LayerMessage::Format(key, format));
+    }
+
     /// Two clients on one registry are told apart by their pids, not by order
     /// of arrival or by anything in the message.
     #[test]
@@ -1021,7 +1053,7 @@ mod tests {
             .send(&encode_layer_message(&LayerMessage::Added(wayland(2))))
             .expect("announces");
 
-        let mut buf = [0u8; LAYER_IPC_HEADER_LEN];
+        let mut buf = [0u8; LAYER_FORMAT_LEN];
         let mut seen = Vec::new();
         while let Some(event) = server.recv(&mut buf).expect("receives") {
             match event {
@@ -1051,7 +1083,7 @@ mod tests {
         let dir = TempDir::new("hangup");
         let path = dir.socket();
         let server = LayerIpcServer::bind(&path).expect("binds");
-        let mut buf = [0u8; LAYER_IPC_HEADER_LEN];
+        let mut buf = [0u8; LAYER_FORMAT_LEN];
 
         {
             let client = connect(&path);
@@ -1092,7 +1124,7 @@ mod tests {
         let dir = TempDir::new("silent");
         let path = dir.socket();
         let server = LayerIpcServer::bind(&path).expect("binds");
-        let mut buf = [0u8; LAYER_IPC_HEADER_LEN];
+        let mut buf = [0u8; LAYER_FORMAT_LEN];
 
         drop(connect(&path));
         assert_eq!(
@@ -1113,7 +1145,7 @@ mod tests {
         let dir = TempDir::new("last-message");
         let path = dir.socket();
         let server = LayerIpcServer::bind(&path).expect("binds");
-        let mut buf = [0u8; LAYER_IPC_HEADER_LEN];
+        let mut buf = [0u8; LAYER_FORMAT_LEN];
 
         {
             let client = connect(&path);
@@ -1165,7 +1197,7 @@ mod tests {
         let dir = TempDir::new("empty");
         let path = dir.socket();
         let server = LayerIpcServer::bind(&path).expect("binds");
-        let mut buf = [0u8; LAYER_IPC_HEADER_LEN];
+        let mut buf = [0u8; LAYER_FORMAT_LEN];
         assert_eq!(
             server
                 .recv(&mut buf)
@@ -1182,7 +1214,7 @@ mod tests {
         let path = dir.socket();
         let server = LayerIpcServer::bind(&path).expect("binds");
         let client = connect(&path);
-        let mut buf = [0u8; LAYER_IPC_HEADER_LEN];
+        let mut buf = [0u8; LAYER_FORMAT_LEN];
 
         client.send(&[1, 2, 3]).expect("a short datagram");
         assert_eq!(
@@ -1282,7 +1314,7 @@ mod tests {
         let dir = TempDir::new("pollable");
         let path = dir.socket();
         let server = LayerIpcServer::bind(&path).expect("binds");
-        let mut buf = [0u8; LAYER_IPC_HEADER_LEN];
+        let mut buf = [0u8; LAYER_FORMAT_LEN];
 
         assert!(
             !readable(&server),
@@ -1345,7 +1377,7 @@ mod tests {
         sender
             .send(&encode_layer_message(&LayerMessage::Added(wayland(1))))
             .expect("a well-formed message is sent");
-        let mut buf = [0u8; LAYER_IPC_HEADER_LEN];
+        let mut buf = [0u8; LAYER_FORMAT_LEN];
         // `read_connection` is the real `recvmsg` path; the receiver never set
         // `SO_PASSCRED`, so the kernel stamped no `SCM_CREDENTIALS` on it.
         match read_connection(&receiver, &mut buf).expect("reads") {
@@ -1380,7 +1412,7 @@ mod tests {
         let dir = TempDir::new("full");
         let path = dir.socket();
         let server = LayerIpcServer::bind(&path).expect("binds");
-        let mut buf = [0u8; LAYER_IPC_HEADER_LEN];
+        let mut buf = [0u8; LAYER_FORMAT_LEN];
 
         // Fill the cap in batches: each `recv` accepts what is waiting, so the
         // listen backlog never has to hold the whole set at once.

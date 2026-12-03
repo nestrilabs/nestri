@@ -42,6 +42,7 @@ use nesprotocol::v4::control::{
 };
 use nesprotocol::v4::errors;
 use nesprotocol::v4::ids::{ClientId, WindowId};
+use nesprotocol::v4::layer_ipc::LayerFormat;
 use nesprotocol::v4::media::MAX_MEDIA_DATAGRAM_BYTES;
 use nesprotocol::v4::window_ipc::{BufferFrame, WindowIpc};
 use nesprotocol::v4::wire::{
@@ -54,7 +55,7 @@ use tokio::sync::mpsc;
 use super::capture::UNMAPPED_WINDOW;
 use super::capture_loop::LayerCapture;
 use super::compositor_import::{ImportError, ImportedWindow};
-use super::encoded::{EncodedSlot, PreEncodedFactory};
+use super::encoded::{CaptureFormat, EncodedSlot, PreEncodedFactory};
 use super::frame_store::{CompositorFrameStore, StoredFrame};
 use super::hybrid_factory::SourceMap;
 use super::window_ipc::WindowIpcServer;
@@ -1182,8 +1183,12 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             WindowIpc::Primary(window) => self.host.set_primary(window),
             // A layer binding is not a catalog change: it names whose
             // datagrams carry a window and produces no client output.
-            WindowIpc::LayerStream { window, pid } => {
-                self.bind_layer_stream(window, pid);
+            WindowIpc::LayerStream {
+                window,
+                pid,
+                format,
+            } => {
+                self.bind_layer_stream(window, pid, format);
                 return Vec::new();
             }
             WindowIpc::LayerGone { window } => {
@@ -1257,14 +1262,21 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         outputs
     }
 
-    /// Record that `pid`'s layer supplies `window`.
+    /// Record that `pid`'s layer supplies `window`, with the picture the
+    /// layer's encoder announced.
     ///
     /// Idempotent for a repeated binding: `LayerStream` is re-sent on every
     /// buffer request, so the same pair arrives repeatedly and must not count as
     /// a change. A different pid for the same window replaces the old binding,
     /// because one window has one layer stream and the previous pid's frames
     /// must stop naming it.
-    fn bind_layer_stream(&mut self, window: WindowId, pid: u32) {
+    ///
+    /// The format is registered with the encoder factory here, before any
+    /// subscription can see the `LAYER` bit: the factory is what turns a
+    /// selector into an encoder, and a window the map selects without an entry
+    /// has no bytes behind it. The values are the layer's own — never a
+    /// profile's — so a guessed codec cannot reach the factory.
+    fn bind_layer_stream(&mut self, window: WindowId, pid: u32, format: LayerFormat) {
         // 2A has one synthetic surface and no pid attribution: a binding names
         // a window the layer host does not serve, and accepting it would let a
         // compositor re-point the one window this host encodes.
@@ -1280,6 +1292,25 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             );
             return;
         }
+        // The picture travels with the binding. Registering it is what lets a
+        // subscription choose LAYER rather than learn at encode time that no
+        // encoder exists.
+        let picture = CaptureFormat {
+            width: format.width,
+            height: format.height,
+            fps: format.fps,
+            bit_depth: format.bit_depth,
+            chroma: format.chroma,
+        };
+        let registered = self.host.register_layer(window, format.codec_id, picture);
+        tracing::debug!(
+            window,
+            pid,
+            codec_id = format.codec_id,
+            ?picture,
+            registered,
+            "bound the layer's picture to its window"
+        );
         let stale = self
             .layer_windows
             .iter()
@@ -1691,7 +1722,21 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 };
                 let compositor = entry.sources.contains(CaptureSources::COMPOSITOR);
                 let layer = entry.sources.intersects(CaptureSources::LAYER) && !entry.has_overlays;
-                (!compositor && !layer).then_some(HostError::CaptureUnavailable)
+                if !compositor && !layer {
+                    return Some(HostError::CaptureUnavailable);
+                }
+                // The map can select the layer before the factory can make an
+                // encoder for it: the binding and the registration arrive
+                // together, but a `Changed` that advertises `LAYER` first (or
+                // one whose `LayerStream` was lost) leaves a selected branch
+                // with no entry behind it. `CAPTURE_UNAVAILABLE` is the honest
+                // answer — the window exists, but nothing can encode it. A
+                // registered entry that disagrees with the profile is a
+                // different refusal, and is left to the factory.
+                if !compositor && !self.host.layer_registered(window) {
+                    return Some(HostError::CaptureUnavailable);
+                }
+                None
             }
         }
     }
@@ -2341,6 +2386,18 @@ mod tests {
     /// synthetic window advertises.
     fn capture_format() -> super::super::encoded::CaptureFormat {
         super::super::encoded::CaptureFormat {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bit_depth: 8,
+            chroma: 0,
+        }
+    }
+
+    /// The picture a layer binding carries in these tests.
+    fn layer_format() -> nesprotocol::v4::layer_ipc::LayerFormat {
+        nesprotocol::v4::layer_ipc::LayerFormat {
+            codec_id: CODEC_ID_H264,
             width: 1920,
             height: 1080,
             fps: 60,
@@ -3435,6 +3492,22 @@ mod tests {
                 encodes: Arc::clone(&self.encodes),
             }))
         }
+
+        /// This fake host has one window per test and a binding is enough to
+        /// make it a layer source: the catalog tests are about the host's
+        /// bookkeeping, not about which factory branch encodes the bytes.
+        fn register_layer(
+            &mut self,
+            _window: WindowId,
+            _codec_id: u16,
+            _format: CaptureFormat,
+        ) -> bool {
+            true
+        }
+
+        fn layer_registered(&self, _window: WindowId) -> bool {
+            true
+        }
     }
 
     struct FrameFixture {
@@ -4111,6 +4184,7 @@ mod tests {
         fixture.host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 1,
             pid: 9001,
+            format: layer_format(),
         }));
         subscribe_client(&mut fixture, 1);
         fixture.importer.state.fail.store(true, Ordering::SeqCst);
@@ -4248,6 +4322,166 @@ mod tests {
         assert_eq!(outputs.last(), Some(&ack(1, 4)));
     }
 
+    /// A factory that records the layer entries the host registers.
+    ///
+    /// The two facts this test needs are what the factory was told and when:
+    /// a `LayerStream` must leave an entry the next subscription can use, and
+    /// the host must not create an encoder for a window nobody registered.
+    #[derive(Clone, Default)]
+    struct RegisteringFactory {
+        entries: Arc<Mutex<std::collections::BTreeMap<WindowId, (u16, CaptureFormat)>>>,
+        creates: Arc<AtomicUsize>,
+    }
+
+    impl RegisteringFactory {
+        fn registered(&self, window: WindowId) -> Option<(u16, CaptureFormat)> {
+            self.entries
+                .lock()
+                .expect("unpoisoned")
+                .get(&window)
+                .copied()
+        }
+    }
+
+    struct QuietEncoder;
+
+    impl FrameEncoder for QuietEncoder {
+        fn encode(&mut self, _frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError> {
+            Ok(Vec::new())
+        }
+
+        fn set_bitrate_kbps(&mut self, _kbps: u32) -> Result<(), EncodeError> {
+            Ok(())
+        }
+    }
+
+    impl EncoderFactory for RegisteringFactory {
+        fn create(
+            &mut self,
+            _profile: &ClientProfile,
+            _window: WindowId,
+        ) -> Result<Box<dyn FrameEncoder>, EncodeError> {
+            self.creates.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(QuietEncoder))
+        }
+
+        fn register_layer(
+            &mut self,
+            window: WindowId,
+            codec_id: u16,
+            format: CaptureFormat,
+        ) -> bool {
+            self.entries
+                .lock()
+                .expect("unpoisoned")
+                .insert(window, (codec_id, format));
+            true
+        }
+
+        fn layer_registered(&self, window: WindowId) -> bool {
+            self.entries
+                .lock()
+                .expect("unpoisoned")
+                .contains_key(&window)
+        }
+    }
+
+    /// A catalog host whose factory is the registering one above.
+    fn registering_host() -> (V4Host<TestImage>, RegisteringFactory) {
+        let store: Arc<CompositorFrameStore<TestImage>> = Arc::new(CompositorFrameStore::new());
+        let factory = RegisteringFactory::default();
+        let host = V4Host::new_with_catalog(
+            factory.clone(),
+            store,
+            Box::new(TestImporter::default()),
+            Arc::new(SourceMap::new()),
+            V4HostConfig {
+                window: 0,
+                width: 0,
+                height: 0,
+                fps: 0,
+                codec_id: CODEC_ID_H264,
+            },
+        );
+        (host, factory)
+    }
+
+    /// A `LayerStream` is the host's one instruction to register the layer's
+    /// picture. It must land before any subscription can select the branch:
+    /// without it the factory refuses, and with it the subscription is served.
+    #[test]
+    fn a_layer_stream_registers_before_subscribe() {
+        let (mut host, factory) = registering_host();
+        host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+            sources: CaptureSources::LAYER,
+            has_overlays: false,
+            ..catalog_window(9, 1920, 1080)
+        })));
+        host.handle(control(envelope(&hello())));
+        assert!(
+            !factory.layer_registered(9),
+            "nothing has told the factory about the window yet"
+        );
+
+        host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 9,
+            pid: 4_242,
+            format: layer_format(),
+        }));
+        assert_eq!(
+            factory.registered(9),
+            Some((CODEC_ID_H264, capture_format())),
+            "the binding's codec and picture reached the factory"
+        );
+
+        let outputs = host.handle(control(envelope(&ControlMessage::Subscribe {
+            window: 9,
+            profile: profile(),
+        })));
+        assert_eq!(
+            error_codes(&outputs),
+            Vec::<u16>::new(),
+            "the registered layer is a source the subscription can use"
+        );
+        assert_eq!(host.session_count(), 1);
+        assert_eq!(
+            factory.creates.load(Ordering::SeqCst),
+            1,
+            "the session was created on the layer factory"
+        );
+    }
+
+    /// A catalog can advertise `LAYER` before the layer's binding arrives, or
+    /// lose the binding with a datagram. The map then selects a branch no
+    /// factory has an entry for; the subscription must say the window is not
+    /// capturable rather than promise a session that can never encode.
+    #[test]
+    fn a_missing_layer_entry_is_capture_unavailable() {
+        let (mut host, factory) = registering_host();
+        host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+            sources: CaptureSources::LAYER,
+            has_overlays: false,
+            ..catalog_window(9, 1920, 1080)
+        })));
+        host.handle(control(envelope(&hello())));
+        assert!(
+            !factory.layer_registered(9),
+            "no LayerStream arrived, so the factory has no entry"
+        );
+
+        let outputs = host.handle(control(envelope(&ControlMessage::Subscribe {
+            window: 9,
+            profile: profile(),
+        })));
+
+        assert_eq!(
+            error_codes(&outputs),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "a selected layer branch with no encoder is not capturable"
+        );
+        assert_eq!(host.session_count(), 0);
+    }
+
     #[test]
     fn subscribing_to_a_window_with_no_source_is_refused() {
         let mut fixture = frame_host();
@@ -4321,6 +4555,7 @@ mod tests {
         fixture.host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 1,
             pid: 4321,
+            format: layer_format(),
         }));
         assert_eq!(
             fixture
@@ -4370,6 +4605,7 @@ mod tests {
         fixture.host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 1,
             pid: 7000,
+            format: layer_format(),
         }));
         subscribe_client(&mut fixture, 1);
         assert_eq!(fixture.host.session_count(), 1);

@@ -58,65 +58,45 @@ pub trait CaptureCommands: Send {
     fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError>;
 }
 
-/// What the layer's encoder produces, beyond its codec.
+/// What the layer produces, beyond its codec.
 ///
-/// The v4 profile is a promise about the picture a client can decode: codec,
-/// size, rate, component depth and chroma format. The layer's IPC frame names
-/// only the codec and the size, so the rest is configuration the host must
-/// state rather than infer. A profile is refused when it disagrees with this
-/// value, before a session exists, because the host cannot transcode, resize or
-/// drop from 10 bits to 8 — it can only carry the bytes the layer made.
-///
-/// Size is also checked per frame by the host: the IPC carries a picture size
-/// and a layer reconfigured to another resolution would otherwise be advertised
-/// as the one the catalog promised.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CaptureFormat {
-    /// Encoded picture width in pixels.
-    pub width: u32,
-    /// Encoded picture height in pixels.
-    pub height: u32,
-    /// Frames per second the layer is configured to produce.
-    pub fps: u16,
-    /// Bits per component the layer encodes: 8, 10 or 12.
-    pub bit_depth: u8,
-    /// The chroma format id the layer encodes, opaque to the host.
-    pub chroma: u8,
-}
+/// [`CaptureFormat`] now lives with the [`EncoderFactory`] trait, because a
+/// factory has to be told the picture a layer encoder will carry. It is
+/// re-exported here so the host's existing imports keep naming one type.
+pub use nessession::CaptureFormat;
 
-impl CaptureFormat {
-    /// The first field that disagrees with `profile`, if any.
-    ///
-    /// Named field-by-field so a refusal says which promise the profile broke
-    /// rather than "profile mismatch"; a client author needs to know whether to
-    /// ask for another size, rate or depth.
-    fn mismatch(&self, profile: &ClientProfile) -> Option<String> {
-        if profile.width != self.width || profile.height != self.height {
-            return Some(format!(
-                "profile asks for {}x{} but the layer captures {}x{}",
-                profile.width, profile.height, self.width, self.height
-            ));
-        }
-        if profile.fps != self.fps {
-            return Some(format!(
-                "profile asks for {} fps but the layer captures {} fps",
-                profile.fps, self.fps
-            ));
-        }
-        if profile.bit_depth != self.bit_depth {
-            return Some(format!(
-                "profile asks for {}-bit components but the layer captures {}-bit",
-                profile.bit_depth, self.bit_depth
-            ));
-        }
-        if profile.chroma != self.chroma {
-            return Some(format!(
-                "profile asks for chroma {} but the layer captures chroma {}",
-                profile.chroma, self.chroma
-            ));
-        }
-        None
+/// The first field of `format` that disagrees with `profile`, if any.
+///
+/// Named field-by-field so a refusal says which promise the profile broke
+/// rather than "profile mismatch"; a client author needs to know whether to ask
+/// for another size, rate, depth or chroma. This is host policy, not wire
+/// shape, so it stays beside the factory that applies it.
+fn format_mismatch(format: &CaptureFormat, profile: &ClientProfile) -> Option<String> {
+    if profile.width != format.width || profile.height != format.height {
+        return Some(format!(
+            "profile asks for {}x{} but the layer captures {}x{}",
+            profile.width, profile.height, format.width, format.height
+        ));
     }
+    if profile.fps != format.fps {
+        return Some(format!(
+            "profile asks for {} fps but the layer captures {} fps",
+            profile.fps, format.fps
+        ));
+    }
+    if profile.bit_depth != format.bit_depth {
+        return Some(format!(
+            "profile asks for {}-bit components but the layer captures {}-bit",
+            profile.bit_depth, format.bit_depth
+        ));
+    }
+    if profile.chroma != format.chroma {
+        return Some(format!(
+            "profile asks for chroma {} but the layer captures chroma {}",
+            profile.chroma, format.chroma
+        ));
+    }
+    None
 }
 
 /// The command sink shared by every encoder one factory creates.
@@ -429,7 +409,7 @@ impl EncoderFactory for PreEncodedFactory {
             });
         }
 
-        if let Some(reason) = format.mismatch(profile) {
+        if let Some(reason) = format_mismatch(&format, profile) {
             // The layer's picture is fixed for the life of this process, so a
             // profile that names another size, rate, depth or chroma would be
             // attached to bytes its decoder cannot use. Refuse it now, with
@@ -450,6 +430,19 @@ impl EncoderFactory for PreEncodedFactory {
             sink: Arc::clone(&self.sink),
             awaiting_keyframe: true,
         }))
+    }
+
+    fn register_layer(&mut self, window: WindowId, codec_id: u16, format: CaptureFormat) -> bool {
+        // The entry now exists, so the next subscription can be checked
+        // against the layer's own codec and picture rather than refused for
+        // want of one. A changed entry replaces the slot; a publisher still
+        // holding the old one cannot refill the new codec's cell.
+        self.register(window, codec_id, format);
+        true
+    }
+
+    fn layer_registered(&self, window: WindowId) -> bool {
+        self.codec_id(window).is_some()
     }
 }
 

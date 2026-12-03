@@ -13,7 +13,9 @@
 //! missing or unreachable socket disables announcing for the rest of the
 //! process with one warning. Surface creation, swapchain creation and the
 //! picture are untouched by a compositor that is not listening; the calls here
-//! allocate nothing per frame and send one twelve-byte datagram per surface.
+//! allocate nothing per frame and send one datagram per registry event — twelve
+//! bytes for a surface appearing or leaving, twenty-eight for the picture its
+//! encoder produces.
 //!
 //! The socket is non-blocking, so a registry that has stopped reading cannot
 //! stall a `vkCreate*SurfaceKHR` call either: the datagram is dropped and the
@@ -430,6 +432,39 @@ mod tests {
         );
 
         assert_eq!(next_datagram(&server), None, "exactly two datagrams");
+    }
+
+    /// The encoder's picture is announced on the same connection as the
+    /// surface, as its own datagram: a format message is 28 bytes, and the
+    /// compositor can decode it from the bytes alone.
+    #[test]
+    fn a_format_announcement_reaches_the_registry() {
+        let dir = TempDir::new("format");
+        let path = dir.socket();
+        let registry = bind(&path);
+        let client = LayerIpcClient::connect(&path).expect("connects to the registry");
+        let server = accept(&registry);
+
+        let key = wayland(42);
+        let format = nesprotocol::v4::layer_ipc::LayerFormat {
+            codec_id: nesprotocol::v4::codec::CODEC_ID_H265,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bit_depth: 10,
+            chroma: 1,
+        };
+        client
+            .announce(&LayerMessage::Format(key, format))
+            .expect("announces the encoder's picture");
+
+        let bytes = next_datagram(&server).expect("one datagram arrived");
+        assert_eq!(bytes.len(), 28, "header plus the format body");
+        assert_eq!(
+            decode_layer_message(&bytes),
+            Some(LayerMessage::Format(key, format))
+        );
+        assert_eq!(next_datagram(&server), None, "exactly one datagram");
     }
 
     /// Nothing listening is an error the caller can log, not a panic and not a

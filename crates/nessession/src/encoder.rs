@@ -70,6 +70,34 @@ pub enum EncodeError {
     },
 }
 
+/// What a layer's encoder produces, beyond its codec.
+///
+/// The v4 profile is a promise about the picture a client can decode: size,
+/// rate, component depth and chroma format. The layer's IPC frame names the
+/// codec, and the registry and window IPC now carry this record too — the host
+/// must state what the encoder actually made rather than infer it. A profile
+/// is refused when it disagrees with this value, before a session exists,
+/// because the host cannot transcode, resize or drop from 10 bits to 8 — it can
+/// only carry the bytes the layer made.
+///
+/// The type lives here because [`EncoderFactory`] is the seam that receives it:
+/// a factory that can hand out a layer encoder has to be told the picture it
+/// will carry. The host-side policy of comparing it with a profile stays with
+/// the factory implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureFormat {
+    /// Encoded picture width in pixels.
+    pub width: u32,
+    /// Encoded picture height in pixels.
+    pub height: u32,
+    /// Frames per second the layer is configured to produce.
+    pub fps: u16,
+    /// Bits per component the layer encodes: 8, 10 or 12.
+    pub bit_depth: u8,
+    /// The chroma format id the layer encodes, opaque to the host.
+    pub chroma: u8,
+}
+
 /// Creates one concrete encoder per encode session.
 ///
 /// The factory is the budget's owner: it is the only place that knows whether
@@ -86,6 +114,29 @@ pub trait EncoderFactory {
         profile: &ClientProfile,
         window: WindowId,
     ) -> Result<Box<dyn FrameEncoder>, EncodeError>;
+
+    /// Register that the layer in `window`'s process produces `codec_id` and
+    /// `format`, so a later subscription can choose the layer path.
+    ///
+    /// The values come from the layer's own announcement, never from a client
+    /// profile: a guessed codec would attach a decoder to bytes it cannot
+    /// decode. Returns whether the factory now holds an entry for `window`; the
+    /// default refuses, for a factory with no layer branch.
+    fn register_layer(&mut self, window: WindowId, codec_id: u16, format: CaptureFormat) -> bool {
+        let _ = (window, codec_id, format);
+        false
+    }
+
+    /// Whether a layer entry for `window` has been registered.
+    ///
+    /// The host asks this before promising a layer session: a window the map
+    /// selects for `LAYER` but no factory has an entry for has no encoder to
+    /// create, and the refusal is `CAPTURE_UNAVAILABLE`, not a profile refusal.
+    /// The default is `false`, matching [`Self::register_layer`]'s default.
+    fn layer_registered(&self, window: WindowId) -> bool {
+        let _ = window;
+        false
+    }
 }
 
 /// One concrete encoder, owned by exactly one client's session.

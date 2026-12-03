@@ -54,6 +54,7 @@ use std::sync::Arc;
 use calloop::PostAction;
 use nesprotocol::v4::control::{CaptureSources, WindowRole};
 use nesprotocol::v4::ids::WindowId;
+use nesprotocol::v4::layer_ipc::LayerFormat;
 use nesprotocol::v4::window_ipc::{
     BufferFrame, MAX_WINDOW_IPC, WindowIpc, recv_window_ipc, send_window_ipc,
 };
@@ -696,11 +697,15 @@ impl<S: CatalogSink> CatalogPublisher<S> {
     /// `Changed` says the window now advertises `LAYER`; this says whose layer
     /// datagrams carry it, which the catalog record does not carry and must not:
     /// a pid is capture transport, not window metadata.
-    pub fn announce_layer(&mut self, identity: &WindowIdentity, pid: u32) {
+    pub fn announce_layer(&mut self, identity: &WindowIdentity, pid: u32, format: LayerFormat) {
         let Some(window) = self.window_id(identity) else {
             return;
         };
-        self.send_one(WindowIpc::LayerStream { window, pid });
+        self.send_one(WindowIpc::LayerStream {
+            window,
+            pid,
+            format,
+        });
     }
 
     /// Tell the hub the window no longer has a layer surface.
@@ -989,6 +994,18 @@ mod catalog_tests {
             },
             sent,
         )
+    }
+
+    /// The picture a layer binding carries in these tests.
+    fn layer_format() -> LayerFormat {
+        LayerFormat {
+            codec_id: nesprotocol::v4::codec::CODEC_ID_H264,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bit_depth: 8,
+            chroma: 0,
+        }
     }
 
     fn meta(title: &str, width: u32, height: u32) -> WindowMeta {
@@ -1304,11 +1321,15 @@ mod catalog_tests {
             &identity,
             CaptureSources::COMPOSITOR | CaptureSources::LAYER,
         );
-        publisher.announce_layer(&identity, 4_242);
+        publisher.announce_layer(&identity, 4_242, layer_format());
         match sent.borrow().as_slice() {
             [
                 WindowIpc::Changed(info),
-                WindowIpc::LayerStream { window, pid },
+                WindowIpc::LayerStream {
+                    window,
+                    pid,
+                    format,
+                },
             ] => {
                 assert_eq!(info.id, id);
                 assert_eq!(
@@ -1318,6 +1339,7 @@ mod catalog_tests {
                 );
                 assert_eq!(*window, id);
                 assert_eq!(*pid, 4_242, "the process the layer runs in");
+                assert_eq!(*format, layer_format(), "and the picture it produces");
             }
             other => panic!("expected the record then the attribution, got {other:?}"),
         }
@@ -1334,7 +1356,7 @@ mod catalog_tests {
         // sent for it — there is nothing a hub could retract.
         publisher.close(&identity);
         sent.borrow_mut().clear();
-        publisher.announce_layer(&identity, 4_242);
+        publisher.announce_layer(&identity, 4_242, layer_format());
         publisher.announce_layer_gone(&identity);
         assert!(sent.borrow().is_empty());
     }

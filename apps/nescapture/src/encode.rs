@@ -53,6 +53,8 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Instant;
 
+use nesprotocol::v4::codec::codec_id_from_ipc;
+use nesprotocol::v4::layer_ipc::{LayerFormat, LayerMessage, LayerSurfaceKey};
 use nesprotocol::{
     CODEC_AV1, CODEC_H264, CODEC_H265, CODEC_KEEP, CODEC_PYROWAVE, ClientCaps, FLAG_KEYFRAME,
     FLAG_RECONFIG, MSG_CLIENT_CAPS, MSG_ENCODE_SETTINGS, MSG_IDR_REQUEST, STREAM_VIDEO,
@@ -1859,6 +1861,11 @@ fn encoder_thread(
                         // and the held slot's point is on the old converter's
                         // timeline.
                         drop_encoder(&mut encoder_state, &mut pyro_state, &mut held);
+                        // The surface's name as the swapchain tracked it. The
+                        // format announced below is this encoder's, not a
+                        // profile's; a device that is not the one carrying the
+                        // swapchain has no key and announces nothing.
+                        let layer = *ds.layer_surface.lock().unwrap();
                         match PerFrameEncoder::new(
                             ctx,
                             hw.to_pixelforge(),
@@ -1874,6 +1881,7 @@ fn encoder_thread(
                             out_fmt,
                             frame_colorspace,
                             matches!(source, FrameSource::Shared { .. }),
+                            layer,
                         ) {
                             Ok(s) => {
                                 init_failed_at = None;
@@ -2133,6 +2141,82 @@ impl Hold for HeldSlot {
     }
 }
 
+/// The chroma id for a pixel format, or `None` when there is none this build
+/// names.
+///
+/// Four-two-two has no PyroWave chroma id, and inventing one would describe a
+/// picture the compositor cannot match to a decode format. The layer loses its
+/// announcement, not the encoder: the surface still exists and still presents.
+fn chroma_id(pixel_format: PixelFormat) -> Option<u8> {
+    match pixel_format {
+        PixelFormat::Yuv420 => Some(nesprotocol::pyrowave::CHROMA_420),
+        PixelFormat::Yuv444 => Some(nesprotocol::pyrowave::CHROMA_444),
+        PixelFormat::Yuv422 => None,
+    }
+}
+
+/// The picture this encoder actually produces, as the registry's record.
+///
+/// Every field is the encoder's own construction argument: the codec it was
+/// built for, the extent its session is pinned to, the frame rate it was
+/// configured with, the component depth it writes and the chroma its pixel
+/// format names. `None` for a value this build cannot state — a frame rate that
+/// does not fit the wire, a codec with no v4 id, a chroma with no id — because
+/// the alternative is announcing a picture nobody produced.
+fn announced_format(
+    codec: Codec,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bit_depth: EncodeBitDepth,
+    pixel_format: PixelFormat,
+) -> Option<LayerFormat> {
+    let codec_id = codec_id_from_ipc(match codec {
+        Codec::H264 => CODEC_H264,
+        Codec::H265 => CODEC_H265,
+        Codec::AV1 => CODEC_AV1,
+    })?;
+    Some(LayerFormat {
+        codec_id,
+        width,
+        height,
+        fps: u16::try_from(fps).ok()?,
+        bit_depth: match bit_depth {
+            EncodeBitDepth::Eight => 8,
+            EncodeBitDepth::Ten => 10,
+        },
+        chroma: chroma_id(pixel_format)?,
+    })
+}
+
+/// Tell the compositor what the encoder that just started produces.
+///
+/// Best effort, like `Added`: a registry that is absent or has gone away costs
+/// the catalog this surface's picture, not the encoder or the surface. Called
+/// from the encoder's own constructor, so a re-init with another codec, size,
+/// rate or depth announces the new picture and a failed init announces nothing.
+fn announce_layer_format(
+    layer: Option<LayerSurfaceKey>,
+    codec: Codec,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bit_depth: EncodeBitDepth,
+    pixel_format: PixelFormat,
+) {
+    let Some(key) = layer else {
+        return;
+    };
+    let Some(format) = announced_format(codec, width, height, fps, bit_depth, pixel_format) else {
+        log::debug!(
+            "layer ipc — {codec:?} {width}x{height}@{fps} {bit_depth:?} {pixel_format:?} has no \
+             registry format; the surface is not announced with a picture"
+        );
+        return;
+    };
+    crate::layer_ipc::announce(&LayerMessage::Format(key, format));
+}
+
 struct PerFrameEncoder {
     encoder: Encoder,
     /// The colour space this encoder and its converter were built for.
@@ -2180,6 +2264,7 @@ impl PerFrameEncoder {
         out_fmt: OutputFormat,
         vk_colorspace: u32,
         in_place: bool,
+        layer: Option<LayerSurfaceKey>,
     ) -> Result<Self, String> {
         let source = source_spec(vk_colorspace, input_fmt);
         log::info!(
@@ -2283,6 +2368,15 @@ impl PerFrameEncoder {
                         log::info!(
                             "the encoder converts {rgb:?} to full-range YUV itself; no conversion shader"
                         );
+                        announce_layer_format(
+                            layer,
+                            codec,
+                            width,
+                            height,
+                            fps,
+                            bit_depth,
+                            pixel_format,
+                        );
                         return Ok(Self {
                             encoder,
                             colorspace: vk_colorspace,
@@ -2308,6 +2402,8 @@ impl PerFrameEncoder {
             ColorConverter::new(ctx.clone(), conv_cfg)
                 .map_err(|e| format!("ColorConverter::new: {e}"))?,
         );
+
+        announce_layer_format(layer, codec, width, height, fps, bit_depth, pixel_format);
 
         Ok(Self {
             encoder,
@@ -4887,5 +4983,75 @@ mod pyrowave_tests {
         ]);
         release_done(&mut held);
         assert!(released.borrow().is_empty());
+    }
+}
+
+/// The registry picture is the encoder's own arguments, in the wire's terms.
+#[cfg(test)]
+mod announced_layer_format_tests {
+    use super::*;
+
+    #[test]
+    fn the_announced_format_is_the_encoders_own_picture() {
+        assert_eq!(
+            announced_format(
+                Codec::H265,
+                1280,
+                720,
+                30,
+                EncodeBitDepth::Ten,
+                PixelFormat::Yuv444,
+            ),
+            Some(LayerFormat {
+                codec_id: nesprotocol::v4::codec::CODEC_ID_H265,
+                width: 1280,
+                height: 720,
+                fps: 30,
+                bit_depth: 10,
+                chroma: nesprotocol::pyrowave::CHROMA_444,
+            })
+        );
+
+        assert_eq!(
+            announced_format(
+                Codec::H264,
+                1920,
+                1080,
+                60,
+                EncodeBitDepth::Eight,
+                PixelFormat::Yuv420,
+            )
+            .map(|format| (format.codec_id, format.bit_depth, format.chroma)),
+            Some((nesprotocol::v4::codec::CODEC_ID_H264, 8, 0))
+        );
+    }
+
+    /// A value this build cannot name is not announced at all: 4:2:2 has no
+    /// chroma id and a frame rate past `u16` has no wire form.
+    #[test]
+    fn an_unnameable_picture_is_not_announced() {
+        assert_eq!(chroma_id(PixelFormat::Yuv422), None);
+        assert_eq!(
+            announced_format(
+                Codec::H264,
+                1920,
+                1080,
+                60,
+                EncodeBitDepth::Eight,
+                PixelFormat::Yuv422,
+            ),
+            None
+        );
+        assert_eq!(
+            announced_format(
+                Codec::H264,
+                1920,
+                1080,
+                u32::from(u16::MAX) + 1,
+                EncodeBitDepth::Eight,
+                PixelFormat::Yuv420,
+            ),
+            None
+        );
     }
 }

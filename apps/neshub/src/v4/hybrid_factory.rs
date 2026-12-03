@@ -253,6 +253,18 @@ impl<F: StoredFrame + 'static, B: EncodeBackend<F> + 'static> EncoderFactory
             reason: format!("window {window} has no capture source"),
         })
     }
+
+    fn register_layer(&mut self, window: WindowId, codec_id: u16, format: CaptureFormat) -> bool {
+        // The layer branch's entry, not the source map: selecting the branch
+        // and having an encoder for it are different facts, and this one says
+        // an encoder exists.
+        self.layer.register(window, codec_id, format);
+        true
+    }
+
+    fn layer_registered(&self, window: WindowId) -> bool {
+        self.layer.codec_id(window).is_some()
+    }
 }
 
 #[cfg(test)]

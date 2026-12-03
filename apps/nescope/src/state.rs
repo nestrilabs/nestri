@@ -24,7 +24,7 @@ use std::time::Duration;
 use calloop::channel::Sender;
 use nesprotocol::v4::control::CaptureSources;
 use nesprotocol::v4::ids::WindowId;
-use nesprotocol::v4::layer_ipc::{LayerMessage, LayerSurfaceKey, LayerSurfaceKind};
+use nesprotocol::v4::layer_ipc::{LayerFormat, LayerMessage, LayerSurfaceKey, LayerSurfaceKind};
 use smithay::desktop::utils::{
     OutputPresentationFeedback, send_frames_surface_tree,
     surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
@@ -691,8 +691,8 @@ impl NescopeState {
         let Some(identity) = identity_of(&window) else {
             return;
         };
-        if let Some(pid) = self.layer_map.pid_of(&identity) {
-            self.catalog.announce_layer(&identity, pid);
+        if let Some((pid, format)) = self.layer_map.layer_binding(&identity) {
+            self.catalog.announce_layer(&identity, pid, format);
             self.layer_binding.insert(identity);
         }
     }
@@ -797,14 +797,14 @@ impl NescopeState {
         let layer_turned_on =
             sources.contains(CaptureSources::LAYER) && !current.contains(CaptureSources::LAYER);
         self.catalog.set_sources(identity, sources);
-        if layer_turned_on && let Some(pid) = self.layer_map.pid_of(identity) {
+        if layer_turned_on && let Some((pid, format)) = self.layer_map.layer_binding(identity) {
             tracing::debug!(
                 window = id,
                 pid,
                 ?sources,
                 "the layer bit is on; binding the window to the layer's process"
             );
-            self.catalog.announce_layer(identity, pid);
+            self.catalog.announce_layer(identity, pid, format);
             // Remembered so a retraction only sends `LayerGone` to a hub that
             // was actually told about this window's binding.
             self.layer_binding.insert(identity.clone());
@@ -990,6 +990,7 @@ impl NescopeState {
         match message {
             LayerMessage::Added(key) => self.layer_surface_added(pid, key),
             LayerMessage::Removed(key) => self.layer_surface_removed(pid, key),
+            LayerMessage::Format(key, format) => self.layer_surface_formatted(pid, key, format),
         }
     }
 
@@ -1028,6 +1029,41 @@ impl NescopeState {
             return;
         };
         self.publish_layer_retraction(&identity);
+    }
+
+    /// A surface's encoder announced the picture its frames carry.
+    ///
+    /// This is what makes a named surface a layer *source*: `Added` said the
+    /// surface exists, but not what the bytes are. A window that was not
+    /// advertised before is advertised now, which re-emits its `Changed` and
+    /// sends the first `LayerStream`. A layer that re-inits announces again:
+    /// the binding's picture moves with it, and a hub holding the old entry is
+    /// told the new one so a re-subscribe sees a picture that matches the
+    /// frames.
+    fn layer_surface_formatted(&mut self, pid: u32, key: LayerSurfaceKey, format: LayerFormat) {
+        if !self.layer_map.set_format(pid, key, format) {
+            return;
+        }
+        let Some(identity) = self.layer_map.identity_for(pid, key) else {
+            // The surface is still waiting for its window. The format is kept
+            // with the key; `publish_layer_sources` will find it when the
+            // window opens.
+            tracing::debug!(
+                pid,
+                ?key,
+                ?format,
+                "a layer format arrived before its window; keeping it pending"
+            );
+            return;
+        };
+        let bound_before = self.layer_binding.contains(&identity);
+        self.publish_layer_sources(&identity);
+        if bound_before && let Some((pid, format)) = self.layer_map.layer_binding(&identity) {
+            // The picture changed under a binding the hub already holds. The
+            // catalog record did not move (`LAYER` was already set), so the
+            // binding itself is what has to say the stream is different.
+            self.catalog.announce_layer(&identity, pid, format);
+        }
     }
 
     /// A client that announced layer surfaces has left.
@@ -1768,6 +1804,128 @@ mod tests {
         }
     }
 
+    /// A picture the layer's encoder announced in these tests.
+    fn layer_format(width: u32, height: u32, fps: u16) -> LayerFormat {
+        LayerFormat {
+            codec_id: nesprotocol::v4::codec::CODEC_ID_H264,
+            width,
+            height,
+            fps,
+            bit_depth: 8,
+            chroma: 0,
+        }
+    }
+
+    /// `Added` names a surface; only `Format` says what its encoder produces.
+    /// A window whose surface has no picture yet must not advertise `LAYER`:
+    /// the hub would have nothing to register and no codec for the bytes.
+    #[test]
+    fn a_layer_without_a_format_is_not_advertised() {
+        let (_display, mut state) = headless();
+        let identity = WindowIdentity::X11(0x30);
+
+        state.catalog.open(&identity, WindowMeta::default(), false);
+        state.layer_map.note(4242, layer_key(0x30));
+        assert!(
+            state
+                .layer_map
+                .resolve(4242, layer_key(0x30), &identity)
+                .is_some(),
+            "the surface names the window"
+        );
+
+        state.publish_layer_sources(&identity);
+        assert_eq!(
+            state.catalog.sources(&identity),
+            Some(CaptureSources::NONE),
+            "a surface with no announced picture is not a layer source"
+        );
+        assert_eq!(
+            state.layer_map.layer_binding(&identity),
+            None,
+            "there is no picture to carry on a LayerStream"
+        );
+
+        // The encoder's announcement is what makes it a source.
+        let format = layer_format(1920, 1080, 60);
+        assert!(
+            state.layer_map.set_format(4242, layer_key(0x30), format),
+            "the first format for a known surface is a change"
+        );
+        state.publish_layer_sources(&identity);
+        assert_eq!(
+            state.catalog.sources(&identity),
+            Some(CaptureSources::LAYER),
+            "the window now has a layer producer with a picture"
+        );
+        assert_eq!(
+            state.layer_map.layer_binding(&identity),
+            Some((4242, format)),
+            "the binding carries the process and the picture"
+        );
+    }
+
+    /// A layer that re-inits its encoder announces a new picture. The stored
+    /// binding is updated, not left describing the old stream, and a surface
+    /// that goes away takes its picture with it.
+    #[test]
+    fn a_late_format_updates_the_binding() {
+        let (_display, mut state) = headless();
+        let identity = WindowIdentity::X11(0x31);
+
+        state.catalog.open(&identity, WindowMeta::default(), false);
+        state.layer_map.note(4242, layer_key(0x31));
+        state
+            .layer_map
+            .resolve(4242, layer_key(0x31), &identity)
+            .expect("the surface names the window");
+        state.publish_layer_sources(&identity);
+
+        let first = layer_format(1280, 720, 30);
+        state.note_layer_surface(4242, LayerMessage::Format(layer_key(0x31), first));
+        assert_eq!(
+            state.layer_map.layer_binding(&identity),
+            Some((4242, first))
+        );
+        assert_eq!(
+            state.catalog.sources(&identity),
+            Some(CaptureSources::LAYER),
+            "the format is what advertises the layer source"
+        );
+
+        // The encoder re-initialises at another size: the record and the
+        // binding both move, and an identical re-announcement is not a change.
+        let second = layer_format(1920, 1080, 60);
+        state.note_layer_surface(4242, LayerMessage::Format(layer_key(0x31), second));
+        assert!(
+            !state.layer_map.set_format(4242, layer_key(0x31), second),
+            "the same picture announced again changes nothing"
+        );
+        assert_eq!(
+            state.layer_map.layer_binding(&identity),
+            Some((4242, second)),
+            "a re-init replaces the picture the binding carries"
+        );
+        assert_eq!(
+            state.catalog.sources(&identity),
+            Some(CaptureSources::LAYER),
+            "the window is still a layer source across the re-init"
+        );
+
+        // Removed drops both the mapping and its picture.
+        assert_eq!(
+            state.layer_map.forget(4242, layer_key(0x31)),
+            Some(identity.clone())
+        );
+        state.publish_layer_retraction(&identity);
+        assert_eq!(state.layer_map.layer_binding(&identity), None);
+        assert_eq!(
+            state.catalog.sources(&identity),
+            Some(CaptureSources::NONE),
+            "the record loses the layer with its picture"
+        );
+    }
+
     /// The catalogued-but-unmapped case, which is where a retraction used to
     /// leave `LAYER` in the record: there is no window in `space` to probe, and
     /// a layer surface destroyed while a window is hidden (or after its
@@ -1833,6 +1991,9 @@ mod tests {
                 .resolve(4242, layer_key(0x2b), &identity)
                 .is_some()
         );
+        state
+            .layer_map
+            .set_format(4242, layer_key(0x2b), layer_format(1920, 1080, 60));
 
         state.publish_export_refusal(&identity, false);
         assert_eq!(

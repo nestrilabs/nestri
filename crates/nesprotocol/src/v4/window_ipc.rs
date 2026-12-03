@@ -40,7 +40,8 @@
 //! BufferFrame         window u64, seq u32, width u32, height u32, fourcc u32,
 //!                     modifier u64, plane_count u16,
 //!                     plane_count × (offset u32, stride u32)
-//! LayerStream         window u64, pid u32
+//! LayerStream         window u64, pid u32, codec u16, reserved u16, width u32,
+//!                     height u32, fps u16, bit_depth u8, chroma u8
 //! LayerGone           window u64
 //! ```
 //!
@@ -111,6 +112,7 @@ use thiserror::Error;
 use super::WireError;
 use super::control::{WindowInfo, check_window_id, decode_window_info, window_info_value};
 use super::ids::WindowId;
+use super::layer_ipc::LayerFormat;
 
 /// `"N4W1"` little-endian: the first four bytes of every datagram.
 pub const WINDOW_IPC_MAGIC: u32 = 0x4E34_5731;
@@ -193,6 +195,10 @@ const FRAME_FIXED_LEN: usize = 34;
 /// One plane record: `offset u32, stride u32`.
 const PLANE_LEN: usize = 8;
 
+/// A layer binding body: `window(8) + pid(4) + codec(2) + reserved(2) +
+/// width(4) + height(4) + fps(2) + bit_depth(1) + chroma(1)`.
+const LAYER_STREAM_BODY_LEN: usize = 28;
+
 /// One plane of a DMA-BUF: where its pixels start and how far apart its rows
 /// are, both in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,7 +261,8 @@ pub enum WindowIpc {
     /// This is a **pid binding, not a source claim**: whether the window can be
     /// encoded from the layer is the catalog's `sources`, and whether the hub
     /// chooses it is `SourceMap`'s. This message only says whose layer
-    /// datagrams carry the window.
+    /// datagrams carry the window, and what picture that layer's encoder
+    /// produces.
     ///
     /// Sent when the `LAYER` bit turns on, and re-sent whenever the hub asks for
     /// the window with a [`Self::BufferRequest`] — a re-subscribe is what
@@ -263,11 +270,17 @@ pub enum WindowIpc {
     /// catalog change. The pid is the credential pid the registry attributed
     /// the surface to, never a value a client wrote for itself. It holds until
     /// the matching [`Self::LayerGone`].
+    ///
+    /// `format` is required because the host cannot choose a codec or a picture
+    /// from a profile: it can only carry the bytes the layer made, and a
+    /// binding that named none would be an invitation to guess.
     LayerStream {
         /// The window the layer names.
         window: WindowId,
         /// The process the layer runs in.
         pid: u32,
+        /// The picture the layer's encoder produces.
+        format: LayerFormat,
     },
     /// The window no longer has a layer surface.
     LayerGone {
@@ -563,11 +576,23 @@ fn message_body(message: &WindowIpc) -> Result<Vec<u8>, WindowIpcError> {
             body.extend_from_slice(&seq.to_le_bytes());
             body
         }
-        WindowIpc::LayerStream { window, pid } => {
+        WindowIpc::LayerStream {
+            window,
+            pid,
+            format,
+        } => {
             check_window(*window)?;
-            let mut body = Vec::with_capacity(12);
+            let mut body = Vec::with_capacity(LAYER_STREAM_BODY_LEN);
             body.extend_from_slice(&window.to_le_bytes());
             body.extend_from_slice(&pid.to_le_bytes());
+            body.extend_from_slice(&format.codec_id.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&format.width.to_le_bytes());
+            body.extend_from_slice(&format.height.to_le_bytes());
+            body.extend_from_slice(&format.fps.to_le_bytes());
+            body.push(format.bit_depth);
+            body.push(format.chroma);
+            debug_assert_eq!(body.len(), LAYER_STREAM_BODY_LEN);
             body
         }
         WindowIpc::LayerGone { window } => {
@@ -640,18 +665,37 @@ fn decode_body(kind: u8, body: &[u8]) -> Result<WindowIpc, WindowIpcError> {
             Ok(WindowIpc::BufferAck { window, seq })
         }
         KIND_LAYER_STREAM => {
-            // window u64, pid u32: twelve bytes, the same fixed width as an ack.
-            if body.len() != 12 {
+            // window u64, pid u32, then the layer's picture: twenty-eight bytes
+            // in all, so a body without the format is a `LayerGone` mistake,
+            // not a `LayerStream` with an unknown picture.
+            if body.len() != LAYER_STREAM_BODY_LEN {
                 return Err(WindowIpcError::BadBodyLength {
                     kind: kind_name(kind),
-                    expected: 12,
+                    expected: LAYER_STREAM_BODY_LEN,
                     got: body.len(),
                 });
             }
             let window = u64_at(body, 0);
             check_window(window)?;
-            let pid = u32_at(body, 8);
-            Ok(WindowIpc::LayerStream { window, pid })
+            if body[14] != 0 || body[15] != 0 {
+                return Err(WindowIpcError::ReservedField {
+                    field: "layer stream reserved",
+                    value: u64::from(u16::from_le_bytes([body[14], body[15]])),
+                });
+            }
+            let format = LayerFormat {
+                codec_id: u16::from_le_bytes([body[12], body[13]]),
+                width: u32_at(body, 16),
+                height: u32_at(body, 20),
+                fps: u16::from_le_bytes([body[24], body[25]]),
+                bit_depth: body[26],
+                chroma: body[27],
+            };
+            Ok(WindowIpc::LayerStream {
+                window,
+                pid: u32_at(body, 8),
+                format,
+            })
         }
         KIND_LAYER_GONE => Ok(WindowIpc::LayerGone {
             window: window_of(kind, body)?,
@@ -1143,6 +1187,18 @@ mod tests {
         }
     }
 
+    /// The picture a layer binding carries in these tests.
+    fn layer_format() -> LayerFormat {
+        LayerFormat {
+            codec_id: crate::v4::codec::CODEC_ID_H264,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bit_depth: 8,
+            chroma: 0,
+        }
+    }
+
     /// A connected `SOCK_SEQPACKET` pair. `UnixDatagram::pair` is
     /// `SOCK_DGRAM`, which does not preserve a message's ancillary fds with the
     /// message, so the tests use the real socket type the transport names.
@@ -1535,6 +1591,7 @@ mod tests {
             WindowIpc::LayerStream {
                 window: 7,
                 pid: 4_242,
+                format: layer_format(),
             },
             WindowIpc::LayerGone { window: 7 },
         ];
@@ -1666,7 +1723,11 @@ mod tests {
                 ..frame()
             }),
             WindowIpc::BufferAck { window: 0, seq: 1 },
-            WindowIpc::LayerStream { window: 0, pid: 9 },
+            WindowIpc::LayerStream {
+                window: 0,
+                pid: 9,
+                format: layer_format(),
+            },
             WindowIpc::LayerGone { window: 0 },
         ] {
             assert_eq!(
@@ -1685,25 +1746,28 @@ mod tests {
         assert!(encode_window_ipc(&WindowIpc::Primary(None)).is_ok());
     }
 
-    /// The layer messages: a pid beside a window id, at the documented offsets,
-    /// with no descriptors. The pid is capture transport, so it is its own
-    /// field rather than part of the catalog record.
+    /// The layer messages: a pid and the layer's picture beside a window id,
+    /// at the documented offsets, with no descriptors. The pid is capture
+    /// transport, so it is its own field rather than part of the catalog
+    /// record.
     #[test]
     fn layer_messages_round_trip_and_name_their_bodies() {
         let stream = WindowIpc::LayerStream {
             window: 7,
             pid: 4_242,
+            format: layer_format(),
         };
         let gone = WindowIpc::LayerGone { window: 7 };
 
         let bytes = encode_window_ipc(&stream).expect("encodes");
         assert_eq!(
             bytes.len(),
-            WINDOW_IPC_HEADER_LEN + 12,
-            "window u64, pid u32"
+            WINDOW_IPC_HEADER_LEN + LAYER_STREAM_BODY_LEN,
+            "window, pid, then the layer's picture"
         );
         assert_eq!(bytes[6], KIND_LAYER_STREAM);
         let body = &bytes[WINDOW_IPC_HEADER_LEN..];
+        assert_eq!(body.len(), 28, "the documented body width");
         assert_eq!(&body[0..8], &7u64.to_le_bytes(), "window at offset 0");
         assert_eq!(&body[8..12], &4_242u32.to_le_bytes(), "pid at offset 8");
         assert_eq!(stream.fd_count(), 0, "a layer message carries no fds");
@@ -1727,15 +1791,15 @@ mod tests {
 
         // A body the wrong width is refused in the decoder, not padded or
         // read past: an eight-byte body is a `LayerGone`, not a `LayerStream`
-        // missing its pid.
+        // missing its picture.
         let mut short = encode_window_ipc(&stream).expect("encodes");
-        short.truncate(short.len() - 4);
+        short.truncate(short.len() - 20);
         short[8..12].copy_from_slice(&8u32.to_le_bytes());
         assert_eq!(
             decode_window_ipc(&short),
             Err(WindowIpcError::BadBodyLength {
                 kind: "layer stream",
-                expected: 12,
+                expected: 28,
                 got: 8,
             })
         );
@@ -1747,6 +1811,65 @@ mod tests {
         let (got, fds) = recv_window_ipc(&receiver, &mut buf).expect("receives");
         assert_eq!(got, stream);
         assert!(fds.is_empty());
+    }
+
+    /// A layer binding names the picture its encoder produces: codec, size,
+    /// rate, component depth and chroma all travel, at their documented
+    /// offsets. A body without them is refused rather than read as a binding
+    /// whose picture is unknown.
+    #[test]
+    fn a_layer_stream_carries_the_format() {
+        let format = LayerFormat {
+            codec_id: crate::v4::codec::CODEC_ID_H265,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bit_depth: 10,
+            chroma: 1,
+        };
+        let stream = WindowIpc::LayerStream {
+            window: 7,
+            pid: 4_242,
+            format,
+        };
+        let bytes = encode_window_ipc(&stream).expect("encodes");
+        assert_eq!(bytes.len(), WINDOW_IPC_HEADER_LEN + 28);
+        let body = &bytes[WINDOW_IPC_HEADER_LEN..];
+        assert_eq!(&body[0..8], &7u64.to_le_bytes(), "window");
+        assert_eq!(&body[8..12], &4_242u32.to_le_bytes(), "pid");
+        assert_eq!(&body[12..14], &2u16.to_le_bytes(), "codec id");
+        assert_eq!(&body[14..16], &[0, 0], "reserved is zero");
+        assert_eq!(&body[16..20], &1280u32.to_le_bytes(), "width");
+        assert_eq!(&body[20..24], &720u32.to_le_bytes(), "height");
+        assert_eq!(&body[24..26], &30u16.to_le_bytes(), "fps");
+        assert_eq!(body[26], 10, "bit depth");
+        assert_eq!(body[27], 1, "chroma");
+        assert_eq!(decode_window_ipc(&bytes).expect("decodes"), stream);
+
+        // A body that stops after the pid is refused, not filled in with a
+        // guessed picture.
+        let mut short = bytes.clone();
+        short.truncate(WINDOW_IPC_HEADER_LEN + 12);
+        short[8..12].copy_from_slice(&12u32.to_le_bytes());
+        assert_eq!(
+            decode_window_ipc(&short),
+            Err(WindowIpcError::BadBodyLength {
+                kind: "layer stream",
+                expected: 28,
+                got: 12,
+            })
+        );
+
+        // The reserved word is refused when set.
+        let mut reserved = bytes.clone();
+        reserved[WINDOW_IPC_HEADER_LEN + 14] = 1;
+        assert!(matches!(
+            decode_window_ipc(&reserved),
+            Err(WindowIpcError::ReservedField {
+                field: "layer stream reserved",
+                ..
+            })
+        ));
     }
 
     #[test]
