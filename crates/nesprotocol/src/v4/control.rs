@@ -780,7 +780,11 @@ fn message_body(message: &ControlMessage) -> Result<Vec<u8>, WireError> {
 }
 
 /// Build one [`WindowInfo`]'s nested value.
-fn window_info_value(info: &WindowInfo) -> Result<Vec<u8>, WireError> {
+///
+/// Shared with `v4::window_ipc`, which frames the same record with its own
+/// body length instead of the [`TAG_WINDOW_INFO`] wrapper: the two wires
+/// describe one catalog, so the field tags are defined once, here.
+pub(crate) fn window_info_value(info: &WindowInfo) -> Result<Vec<u8>, WireError> {
     check_window_id(info.id)?;
     check_text_len("title", &info.title)?;
     if let Some(app_id) = &info.app_id {
@@ -872,7 +876,9 @@ fn check_profile(profile: &ClientProfile) -> Result<(), WireError> {
 }
 
 /// Window id 0 names nothing.
-fn check_window_id(window: WindowId) -> Result<(), WireError> {
+///
+/// Shared with `v4::window_ipc`, which refuses the same id on its own wire.
+pub(crate) fn check_window_id(window: WindowId) -> Result<(), WireError> {
     if window == 0 {
         Err(WireError::ZeroWindowId)
     } else {
@@ -944,7 +950,10 @@ fn put_nested(
 }
 
 /// Read one [`WindowInfo`] from its nested value.
-fn decode_window_info(value: &[u8]) -> Result<WindowInfo, WireError> {
+///
+/// The window IPC reads the same record without the [`TAG_WINDOW_INFO`]
+/// wrapper; the refusal rules are therefore the control wire's own.
+pub(crate) fn decode_window_info(value: &[u8]) -> Result<WindowInfo, WireError> {
     let tlvs = read_tlvs(value)?;
     let id = u64_field(&tlvs, TAG_WINDOW_ID, "window id")?;
     check_window_id(id)?;

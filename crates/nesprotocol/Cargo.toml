@@ -13,6 +13,7 @@ repository.workspace = true
 lifecycle = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
+nix.workspace = true
 reed-solomon-erasure.workspace = true
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

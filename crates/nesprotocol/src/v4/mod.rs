@@ -9,7 +9,12 @@
 //!
 //! Scope here is the framing itself — IDs, [`Envelope`], [`Tlv`] — so that
 //! media, FEC, audio and the session layers can be built on one definition of
-//! where a message starts and ends.
+//! where a message starts and ends. [`window_ipc`] is the one wire beside it
+//! that is not an `Envelope`: the compositor's window catalog and exported
+//! buffers travel over a Unix `SOCK_SEQPACKET` socket with `SCM_RIGHTS`
+//! descriptors, so that wire has its own 16-byte header and reuses this
+//! module's [`WindowInfo`](control::WindowInfo) record rather than the
+//! envelope.
 
 pub mod audio;
 pub mod clock;
@@ -20,6 +25,7 @@ pub mod fec;
 pub mod ids;
 pub mod media;
 pub mod report;
+pub mod window_ipc;
 pub mod wire;
 
 pub use ids::{ClientId, SessionId, StreamId, WIRE_VERSION, WindowId};
@@ -38,6 +44,14 @@ pub use wire::{
     control_frame_len, decode_control_frame, decode_envelope, decode_envelope_prefix,
     encode_control_frame, encode_envelope, find_tlv, missing_features, put_tlv, read_tlvs,
     validate_tlvs,
+};
+
+pub use window_ipc::{
+    BufferFrame, BufferPlane, KIND_BUFFER_ACK, KIND_BUFFER_CANCEL, KIND_BUFFER_FRAME,
+    KIND_BUFFER_REQUEST, KIND_CHANGED, KIND_CLOSED, KIND_OPENED, KIND_PRIMARY, MAX_WINDOW_IPC,
+    MAX_WINDOW_IPC_BODY, MAX_WINDOW_IPC_FDS, MAX_WINDOW_IPC_PLANES, WINDOW_IPC_HEADER_LEN,
+    WINDOW_IPC_MAGIC, WINDOW_IPC_VERSION, WindowIpc, WindowIpcError, decode_window_ipc,
+    encode_window_ipc, recv_window_ipc, send_window_ipc,
 };
 
 use self::audio::AudioError;

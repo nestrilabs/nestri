@@ -3093,6 +3093,7 @@ dependencies = [
 name = "nesprotocol"
 version = "0.1.0"
 dependencies = [
+ "nix 0.31.3",
  "reed-solomon-erasure",
  "serde",
  "serde_json",
