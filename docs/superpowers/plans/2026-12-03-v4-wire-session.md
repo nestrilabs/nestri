@@ -737,12 +737,12 @@ git commit -m "feat(client): v4 session and window subscriptions"
 fn two_clients_decode_the_same_window_with_independent_sessions()
 ```
 
-Create a mock `EncoderFactory` that records created sessions. Client A advertises AV1, client B H.264. Both subscribe to window 7. Assert:
+Create a mock `EncoderFactory` that records created sessions. Client A advertises AV1, client B H.264. Both clients receive the window catalog, then call `ClientSession::select(7)`. Assert:
 
 - two sessions with distinct `session_id`s are created;
 - changing A’s bitrate calls `set_bitrate_kbps` only on A’s encoder;
-- a frame reaches both clients;
-- dropping one repair packet for B is recovered by B’s FEC without changing A’s stream;
+- a frame reaches both clients with its media header and extensions intact;
+- a Reed-Solomon group built for B’s encoded frame survives one lost data shard and is recovered without changing A’s stream (the real sender’s dynamic per-frame FEC is Plan 3; this harness proves the codec and per-client stream separation);
 - no media bytes go through the control envelope path.
 
 - [ ] **Step 2: Run the test**
@@ -752,7 +752,7 @@ Expected: FAIL because the harness and wire paths are incomplete.
 
 - [ ] **Step 3: Implement the mock factory and byte loop**
 
-Encode control messages with `encode_envelope`, decode them in each `ClientSession`, and route media with `encode_media_header`. The mock encoder returns two data packets per frame. Feed one client’s datagrams through a loss filter that drops one packet and supplies the repair packet.
+Encode control messages with `encode_envelope`, decode them in each `ClientSession`, and route media with `encode_media_header`. The mock encoder returns two data packets per frame. Feed each client’s control/media bytes separately; build B’s FEC group from the encoded packets with `encode_repair`, drop one data shard, and call `recover`. Assert the recovered shard equals the original and A’s stream/encoder calls are untouched.
 
 - [ ] **Step 4: Run the loopback test**
 
