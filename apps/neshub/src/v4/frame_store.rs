@@ -22,10 +22,10 @@
 //! is reading, so the store and each in-flight encode hold the same `Arc`; the
 //! image is freed when the last of them is done with it.
 
-// Task 8 wires the store into the host; until it does, a non-test build has no
-// caller for it. Every item below is exercised by these tests.
-#![cfg_attr(not(test), allow(dead_code))]
-
+// Nothing in the binary imports a compositor frame yet: Task 8 wires the host's
+// frame path and constructs the pool. Each item with no caller until then is
+// marked where it is defined, so an item that becomes dead for another reason
+// is still reported.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -41,6 +41,7 @@ use super::compositor_import::ImportedWindow;
 /// against them. `ImportedWindow` is the production implementation; the unit
 /// tests use a stand-in so the store and the encoder pool can be exercised
 /// without a GPU.
+#[allow(dead_code)] // Task 8: the frame path is the store's only producer.
 pub trait StoredFrame {
     /// The window the frame shows.
     fn window(&self) -> WindowId;
@@ -54,6 +55,7 @@ pub trait StoredFrame {
     fn format(&self) -> vk::Format;
 }
 
+#[allow(dead_code)] // Task 8: the frame path is the store's only producer.
 impl StoredFrame for ImportedWindow {
     fn window(&self) -> WindowId {
         self.window
@@ -81,6 +83,7 @@ impl StoredFrame for ImportedWindow {
 /// A negotiated profile promises a picture, and the encoder is made for the
 /// picture the compositor actually committed. Both are compared as this value,
 /// so a refusal can name what differed.
+#[allow(dead_code)] // Task 8: read by the pool that the host constructs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FramePicture {
     /// Width in pixels.
@@ -91,6 +94,7 @@ pub struct FramePicture {
     pub format: vk::Format,
 }
 
+#[allow(dead_code)] // Task 8: read by the pool that the host constructs.
 impl FramePicture {
     /// The picture `frame` holds.
     pub fn of<F: StoredFrame + ?Sized>(frame: &F) -> Self {
@@ -102,11 +106,21 @@ impl FramePicture {
     }
 }
 
+impl std::fmt::Display for FramePicture {
+    /// `1920x1080 B8G8R8A8_UNORM`: size and layout together, for a refusal
+    /// that has to name the picture a client asked for and the one the
+    /// compositor actually committed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}x{} {:?}", self.width, self.height, self.format)
+    }
+}
+
 /// The latest imported frame per window.
 ///
 /// Cloning is not allowed: one store is shared by the host that imports and the
 /// encoders that read, through an `Arc`.
 pub struct CompositorFrameStore<F: StoredFrame = ImportedWindow> {
+    #[allow(dead_code)] // Task 8: the frame path is the store's only producer.
     latest: Mutex<BTreeMap<WindowId, (u32, Arc<F>)>>,
 }
 
@@ -118,6 +132,7 @@ impl<F: StoredFrame> Default for CompositorFrameStore<F> {
     }
 }
 
+#[allow(dead_code)] // Task 8: `insert`/`remove` are its calls; the rest waits with them.
 impl<F: StoredFrame> CompositorFrameStore<F> {
     /// An empty store: no window has a frame yet.
     pub fn new() -> Self {
@@ -126,15 +141,36 @@ impl<F: StoredFrame> CompositorFrameStore<F> {
 
     /// Publish `frame` as its window's newest frame.
     ///
-    /// A later insert replaces it, and the frame it replaced stays alive for as
-    /// long as any encode still holds it. The compositor exports one frame per
-    /// window at a time — it holds the buffer until the hub acks the frame — so
-    /// a frame older than the stored one cannot arrive here through the wire;
-    /// the newest publish is the newest frame.
-    pub fn insert(&self, frame: Arc<F>) {
+    /// Returns whether it became the newest: a frame whose sequence is not
+    /// newer than the stored one is **not** stored. The compositor exports one
+    /// frame per window at a time and holds the buffer until the hub acks it,
+    /// so a late frame for the same or an earlier sequence is a duplicate or a
+    /// reordering, and letting it replace the newer picture would move the
+    /// window's image backwards.
+    ///
+    /// A later, newer insert replaces the stored frame, and the frame it
+    /// replaced stays alive for as long as any encode still holds it.
+    pub fn insert(&self, frame: Arc<F>) -> bool {
         let window = frame.window();
         let seq = frame.seq();
-        self.lock().insert(window, (seq, frame));
+        let mut latest = self.lock();
+        match latest.get(&window) {
+            Some((stored, _)) if seq <= *stored => false,
+            _ => {
+                latest.insert(window, (seq, frame));
+                true
+            }
+        }
+    }
+
+    /// Forget the window's frame, handing back the store's handle.
+    ///
+    /// Used when the compositor closes a window: the image is released as soon
+    /// as the last encode reading it is done, and a later frame for the same id
+    /// starts from a clean store. Removing a window with no frame is `None`,
+    /// which is not an error — a close may arrive before any buffer did.
+    pub fn remove(&self, window: WindowId) -> Option<Arc<F>> {
+        self.lock().remove(&window).map(|(_, frame)| frame)
     }
 
     /// The frame for exactly `(window, seq)`, or `None`.
@@ -174,14 +210,23 @@ impl<F: StoredFrame> CompositorFrameStore<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[derive(Debug)]
     struct TestFrame {
         window: WindowId,
         seq: u32,
         width: u32,
         height: u32,
         format: vk::Format,
+        /// Set when this frame is dropped, so a test can see when its image is
+        /// freed.
+        alive: Arc<AtomicBool>,
+    }
+
+    impl Drop for TestFrame {
+        fn drop(&mut self) {
+            self.alive.store(false, Ordering::SeqCst);
+        }
     }
 
     impl StoredFrame for TestFrame {
@@ -213,6 +258,7 @@ mod tests {
             width: 1920,
             height: 1080,
             format: vk::Format::B8G8R8A8_UNORM,
+            alive: Arc::new(AtomicBool::new(true)),
         })
     }
 
@@ -262,6 +308,78 @@ mod tests {
                 height: 1080,
                 format: vk::Format::B8G8R8A8_UNORM,
             })
+        );
+    }
+
+    /// A frame older than the stored one cannot become the newest: the
+    /// compositor exports one frame per window at a time and holds it until the
+    /// hub acks it, so a late delivery is a duplicate or a reordering, never a
+    /// picture that should replace a newer one.
+    #[test]
+    fn an_older_sequence_cannot_replace_a_newer_one() {
+        let store: CompositorFrameStore<TestFrame> = CompositorFrameStore::new();
+        let newer = frame(1, 5);
+        assert!(store.insert(Arc::clone(&newer)), "5 is the first frame");
+
+        assert!(!store.insert(frame(1, 4)), "4 is older than 5");
+        assert!(!store.insert(frame(1, 5)), "5 is a duplicate of 5");
+
+        assert!(
+            store.get_matching(1, 5).is_some(),
+            "the newer frame is still the one the store holds"
+        );
+        assert!(store.get_matching(1, 4).is_none(), "4 was never stored");
+        assert!(
+            Arc::ptr_eq(&newer, &store.get_matching(1, 5).expect("still there")),
+            "the frame that was already stored is the one that stayed"
+        );
+
+        let mut resized = frame(1, 6);
+        Arc::get_mut(&mut resized).expect("one handle").width = 1280;
+        assert!(store.insert(resized), "6 is newer, even at another size");
+        assert_eq!(
+            store.picture(1).map(|picture| picture.width),
+            Some(1280),
+            "the newest frame's picture is the window's picture"
+        );
+    }
+
+    /// Closing a window releases its image, and a handle an encode took keeps
+    /// that image alive until the encode is done with it.
+    #[test]
+    fn closing_a_window_releases_its_stored_frame() {
+        let store: CompositorFrameStore<TestFrame> = CompositorFrameStore::new();
+        let stored = frame(1, 1);
+        let alive = Arc::clone(&stored.alive);
+        store.insert(Arc::clone(&stored));
+
+        // An encode that is reading the frame holds its own `Arc`.
+        let in_flight = store.get_matching(1, 1).expect("the frame is stored");
+        let removed = store.remove(1).expect("the window had a frame");
+        assert!(
+            Arc::ptr_eq(&removed, &stored),
+            "remove hands back the frame it released"
+        );
+        drop(removed);
+        assert!(
+            alive.load(Ordering::SeqCst),
+            "the encode's handle keeps the image alive"
+        );
+        assert!(
+            store.get_matching(1, 1).is_none(),
+            "the window has no frame"
+        );
+        assert_eq!(store.picture(1), None);
+
+        drop(in_flight);
+        drop(stored);
+        assert!(
+            !alive.load(Ordering::SeqCst),
+            "the last handle frees the closed window's image"
+        );
+        assert!(
+            store.remove(1).is_none(),
+            "removing a window with no frame is not an error"
         );
     }
 }

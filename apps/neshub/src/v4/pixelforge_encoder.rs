@@ -35,6 +35,15 @@
 //! [`EncodeError::BudgetExhausted`]; it is never attached to another client's
 //! encoder. The refusal is the one refusal a client can resolve by waiting.
 //!
+//! # Bitrate
+//!
+//! A pixelforge stream is made for a peak and its rate control can only be
+//! lowered from there, so the pool makes each stream for the host's ceiling
+//! (`with_bitrate_ceiling_kbps`) and starts it at the negotiated rate. A
+//! profile that negotiated above the ceiling is refused at create; a later
+//! request above the peak is clamped to it, because the session layer treats a
+//! bitrate error as a dead session.
+//!
 //! # Threads
 //!
 //! `FrameEncoder::encode` is synchronous, so the encode waits for the GPU
@@ -42,13 +51,16 @@
 //! for one encode's duration per frame; that is the trait's shape, and the
 //! alternative — holding a future across host events — would keep the imported
 //! image and its pipeline slot alive on behalf of a session that may be gone.
+//! The cost is measured: an encode that outlasts one frame at the profile's
+//! rate is counted and logged (see `PixelforgeFactory::slow_encodes`).
 
-// Task 8 wires the pool into the host; until it does, a non-test build has no
-// caller for it. Every item below is exercised by this module's tests.
-#![cfg_attr(not(test), allow(dead_code))]
+// Nothing in the binary constructs this pool yet: Task 8 wires the host's frame
+// path and creates the factory. Each item with no caller until then is marked
+// where it is defined, so an item that becomes dead for another reason is still
+// reported.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use nesprotocol::v4::codec::{CODEC_ID_AV1, CODEC_ID_H264, CODEC_ID_H265, CODEC_ID_PYROWAVE};
 use nesprotocol::v4::control::ClientProfile;
@@ -62,6 +74,7 @@ use super::compositor_import::ImportedWindow;
 use super::frame_store::{CompositorFrameStore, FramePicture, StoredFrame};
 
 /// One encoded picture, before it is cut into media payloads.
+#[allow(dead_code)] // Task 8: produced by the pool the host constructs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedPicture {
     /// The codec's bitstream for the picture.
@@ -75,6 +88,7 @@ pub struct EncodedPicture {
 /// This is the GPU boundary, narrowed to the three calls a session can make so
 /// the pool, the keyframe gate and the budget can be tested without a device.
 /// The production implementation is [`PixelforgeBackend`].
+#[allow(dead_code)] // Task 8: the GPU boundary of the pool it constructs.
 pub trait EncodeBackend<F: StoredFrame> {
     /// Encode one imported frame and wait for its packet.
     ///
@@ -90,6 +104,7 @@ pub trait EncodeBackend<F: StoredFrame> {
 }
 
 /// The pixelforge encoder behind one session.
+#[allow(dead_code)] // Task 8: made by `PixelforgeFactory::new`.
 pub struct PixelforgeBackend {
     encoder: pixelforge::Encoder,
     context: VideoContext,
@@ -101,6 +116,7 @@ pub struct PixelforgeBackend {
 ///
 /// The two formats the compositor importer accepts are the same two layouts
 /// pixelforge's colour converter takes, in the order the bytes are in memory.
+#[allow(dead_code)] // Task 8: reached from the pool it constructs.
 fn rgb_format(format: vk::Format) -> Result<pixelforge::RgbFormat, EncodeError> {
     match format {
         vk::Format::B8G8R8A8_UNORM => Ok(pixelforge::RgbFormat::BGRA),
@@ -114,6 +130,7 @@ fn rgb_format(format: vk::Format) -> Result<pixelforge::RgbFormat, EncodeError> 
 }
 
 /// The pixelforge codec a v4 codec id names.
+#[allow(dead_code)] // Task 8: reached from the pool it constructs.
 fn codec_for(codec_id: u16) -> Result<pixelforge::Codec, EncodeError> {
     match codec_id {
         CODEC_ID_H264 => Ok(pixelforge::Codec::H264),
@@ -136,6 +153,7 @@ fn codec_for(codec_id: u16) -> Result<pixelforge::Codec, EncodeError> {
 /// compositor's buffers are 8-bit 4:2:0 BGRA/RGBA — the two layouts the
 /// importer accepts — and a profile that asks for another depth or chroma
 /// describes a picture this path cannot make.
+#[allow(dead_code)] // Task 8: reached from the pool it constructs.
 fn profile_refusal(profile: &ClientProfile) -> Result<pixelforge::Codec, EncodeError> {
     let codec = codec_for(profile.codec_id)?;
     if profile.width == 0 || profile.height == 0 {
@@ -180,10 +198,12 @@ fn profile_refusal(profile: &ClientProfile) -> Result<pixelforge::Codec, EncodeE
 /// The slot is owned by the encoder, not by the session: a session that is
 /// being replaced drops its encoder before it asks the factory for another, and
 /// the dropped slot is what lets the replacement fit under the same cap.
+#[allow(dead_code)] // Task 8: the pool's budget is taken when it creates encoders.
 struct BudgetSlot {
     active: Arc<AtomicUsize>,
 }
 
+#[allow(dead_code)] // Task 8: the pool's budget is taken when it creates encoders.
 impl BudgetSlot {
     /// Take a slot, or report the budget as exhausted.
     fn reserve(active: &Arc<AtomicUsize>, limit: usize) -> Result<Self, EncodeError> {
@@ -219,6 +239,7 @@ impl Drop for BudgetSlot {
 }
 
 /// Creates one pixelforge encoder per session.
+#[allow(dead_code)] // Task 8: `new` is its call site.
 pub struct PixelforgeFactory<
     F: StoredFrame = ImportedWindow,
     B: EncodeBackend<F> = PixelforgeBackend,
@@ -228,12 +249,17 @@ pub struct PixelforgeFactory<
     active: Arc<AtomicUsize>,
     /// The highest bitrate any encoder of this factory may be told to use.
     bitrate_ceiling_kbps: Option<u32>,
+    /// Encodes that outlasted one frame, shared by every encoder this factory
+    /// made. The host loop is blocked for each of them, so the count is the
+    /// one number that says whether the synchronous encode is costing frames.
+    slow_encodes: Arc<AtomicU64>,
     /// Whether the device can encode the profile at all.
     support: Box<dyn Fn(&ClientProfile) -> Result<(), EncodeError>>,
     /// Makes one backend for a profile, a picture and the stream's peak.
     make: Box<dyn Fn(&ClientProfile, &FramePicture, u32) -> Result<B, EncodeError>>,
 }
 
+#[allow(dead_code)] // Task 8: constructs the pool and sets its ceiling.
 impl<F: StoredFrame, B: EncodeBackend<F>> PixelforgeFactory<F, B> {
     /// A pool over `store`, at most `max_encoders` at a time.
     ///
@@ -253,6 +279,7 @@ impl<F: StoredFrame, B: EncodeBackend<F>> PixelforgeFactory<F, B> {
             max_encoders,
             active: Arc::new(AtomicUsize::new(0)),
             bitrate_ceiling_kbps: None,
+            slow_encodes: Arc::new(AtomicU64::new(0)),
             support: Box::new(support),
             make: Box::new(make),
         }
@@ -274,32 +301,53 @@ impl<F: StoredFrame, B: EncodeBackend<F>> PixelforgeFactory<F, B> {
         self.active.load(Ordering::Acquire)
     }
 
+    /// How many encodes outlasted one frame's budget, across every encoder
+    /// this factory made.
+    ///
+    /// One is a slow frame, and a rate of them is a host that cannot keep up:
+    /// each one blocked the host loop, so the media behind it waited too.
+    pub fn slow_encodes(&self) -> u64 {
+        self.slow_encodes.load(Ordering::Acquire)
+    }
+
     /// The picture this window's encoder will be made for.
     ///
     /// Once the window has a frame, the profile must name that picture: a
     /// profile of another size would be encoded at a size its client did not
     /// negotiate, and a profile of another format would read the pixels wrong.
-    /// Before the first frame arrives the negotiated picture stands in; if the
-    /// window's buffer turns out to be the other RGB layout, the first encode
-    /// refuses once and the session layer's one replacement remakes the encoder
-    /// for the format the store now holds.
+    /// Before the first frame arrives the negotiated picture stands in, which
+    /// is a guess about the compositor's buffer — it is logged, and the first
+    /// frame is checked against it.
     fn picture_for(
         &self,
         window: WindowId,
         profile: &ClientProfile,
     ) -> Result<FramePicture, EncodeError> {
         let Some(picture) = self.store.picture(window) else {
-            return Ok(FramePicture {
+            // No frame has been imported yet, so the compositor's buffer size
+            // is unknown: the encoder is made for the negotiated picture and the
+            // first frame is checked against it. A buffer of another size (a
+            // HiDPI window whose catalog entry carries the logical size) fails
+            // that check once, and the remade encoder is refused; Task 8
+            // publishes catalog geometry from the imported buffer and retires
+            // the session for a re-subscribe on a size change.
+            let guessed = FramePicture {
                 width: profile.width,
                 height: profile.height,
                 format: vk::Format::B8G8R8A8_UNORM,
-            });
+            };
+            tracing::info!(
+                window,
+                picture = %guessed,
+                "no imported frame for this window yet; making the encoder for the negotiated picture"
+            );
+            return Ok(guessed);
         };
         if picture.width != profile.width || picture.height != profile.height {
             return Err(EncodeError::Refused {
                 reason: format!(
-                    "profile asks for {}x{} but the imported picture is {}x{}",
-                    profile.width, profile.height, picture.width, picture.height
+                    "profile asks for {}x{} but the imported picture is {picture}",
+                    profile.width, profile.height
                 ),
             });
         }
@@ -309,16 +357,18 @@ impl<F: StoredFrame, B: EncodeBackend<F>> PixelforgeFactory<F, B> {
 
     /// The peak bitrate an encoder for `profile` is made with, in kbit/s.
     ///
-    /// The ceiling when one was set, and never below the negotiated rate: a
-    /// client that negotiated above the ceiling gets its own rate as the peak,
-    /// because the stream cannot be made for less than it starts at.
+    /// Exactly the configured ceiling when one is set: a stream is never made
+    /// larger than the box it runs on was sized for. `create` refuses a profile
+    /// whose negotiated rate is above the ceiling, so the peak is never below
+    /// the rate the stream starts at, and the pool never silently gives the
+    /// client more than the host's ceiling.
     fn peak_kbps(&self, profile: &ClientProfile) -> u32 {
         self.bitrate_ceiling_kbps
             .unwrap_or(profile.initial_bitrate_kbps)
-            .max(profile.initial_bitrate_kbps)
     }
 }
 
+#[allow(dead_code)] // Task 8: constructs the process's one pool.
 impl PixelforgeFactory<ImportedWindow, PixelforgeBackend> {
     /// The process's encoder pool: one `VideoContext`, one store, one encoder
     /// per session.
@@ -362,6 +412,19 @@ impl<F: StoredFrame + 'static, B: EncodeBackend<F> + 'static> EncoderFactory
         window: WindowId,
     ) -> Result<Box<dyn FrameEncoder>, EncodeError> {
         profile_refusal(profile)?;
+        // The ceiling is the stream's peak, so a profile that starts above it
+        // cannot be given the rate it negotiated. Refused before a budget slot
+        // is taken and before any GPU session exists.
+        if let Some(ceiling_kbps) = self.bitrate_ceiling_kbps
+            && profile.initial_bitrate_kbps > ceiling_kbps
+        {
+            return Err(EncodeError::Refused {
+                reason: format!(
+                    "profile asks for {} kbit/s but this host's ceiling is {ceiling_kbps} kbit/s",
+                    profile.initial_bitrate_kbps
+                ),
+            });
+        }
         let picture = self.picture_for(window, profile)?;
         (self.support)(profile)?;
         let peak_kbps = self.peak_kbps(profile);
@@ -387,12 +450,16 @@ impl<F: StoredFrame + 'static, B: EncodeBackend<F> + 'static> EncoderFactory
             picture,
             peak_kbps,
             awaiting_keyframe: true,
+            clamped: false,
+            slow_encodes: Arc::clone(&self.slow_encodes),
+            encode_budget: frame_budget(profile.fps),
             _budget: budget,
         }))
     }
 }
 
 /// One session's pixelforge encoder.
+#[allow(dead_code)] // Task 8: made by the pool it constructs.
 pub struct PixelforgeEncoder<
     F: StoredFrame = ImportedWindow,
     B: EncodeBackend<F> = PixelforgeBackend,
@@ -404,6 +471,15 @@ pub struct PixelforgeEncoder<
     picture: FramePicture,
     /// The highest bitrate, in kbit/s, this encoder's stream was made for.
     peak_kbps: u32,
+    /// Whether a bitrate request above the peak has already been reported.
+    ///
+    /// One warning per encoder: a controller that keeps asking for more would
+    /// otherwise fill the log at the rate it samples.
+    clamped: bool,
+    /// Encodes that outlasted one frame, shared with the factory.
+    slow_encodes: Arc<AtomicU64>,
+    /// How long one encode may take before it is reported and counted.
+    encode_budget: std::time::Duration,
     /// No packets leave until an independently decodable frame arrives.
     ///
     /// A session created mid-stream would otherwise start a client on a delta
@@ -430,36 +506,29 @@ impl<F: StoredFrame, B: EncodeBackend<F>> FrameEncoder for PixelforgeEncoder<F, 
         let Some(image) = self.store.get_matching(frame.window, frame.seq) else {
             return Ok(Vec::new());
         };
-        if image.width() != self.picture.width || image.height() != self.picture.height {
-            // The window was resized since this session negotiated its picture.
-            // Encoding the new size under the old promise would make the client
-            // scale or crop a picture it was told was another size, and 2B1 has
-            // no renegotiation: the session layer remakes a failed encoder
-            // once, and the remake refuses a profile that no longer matches the
-            // picture the store holds.
+        // The window's picture is not the one this session negotiated: it was
+        // resized, or the compositor committed the other RGB layout. Encoding
+        // it would make the client scale or crop a picture it was told was
+        // another size, or read the bytes as the wrong colours. 2B1 has no
+        // renegotiation — the session layer remakes a failed encoder once, and
+        // the remake refuses a profile that no longer matches the picture the
+        // store holds.
+        let buffer = FramePicture {
+            width: image.width(),
+            height: image.height(),
+            format: image.format(),
+        };
+        if buffer != self.picture {
             return Err(EncodeError::Failed {
                 reason: format!(
-                    "the window's buffer is {}x{} but this encoder was made for {}x{}",
-                    image.width(),
-                    image.height(),
-                    self.picture.width,
-                    self.picture.height
+                    "the window's buffer is {buffer} but this encoder was made for {}",
+                    self.picture
                 ),
             });
         }
-        if image.format() != self.picture.format {
-            // The other RGB layout reads as the wrong colours, not as a worse
-            // picture. The session layer remakes a failed encoder once, and the
-            // replacement is made for the format the store now holds.
-            return Err(EncodeError::Failed {
-                reason: format!(
-                    "the window's buffer is {:?} but this encoder was made for {:?}",
-                    image.format(),
-                    self.picture.format
-                ),
-            });
-        }
+        let started = std::time::Instant::now();
         let encoded = self.backend.encode(image.as_ref())?;
+        self.report_if_slow(started.elapsed(), frame.seq);
         // A packet with no bitstream is not a frame, and it must not open the
         // keyframe gate: the client would be told a keyframe is on its way and
         // then be sent deltas against a picture it never received.
@@ -484,16 +553,25 @@ impl<F: StoredFrame, B: EncodeBackend<F>> FrameEncoder for PixelforgeEncoder<F, 
                 reason: "a bitrate of 0 kbit/s".to_owned(),
             });
         }
-        if kbps > self.peak_kbps {
-            // The stream header states a level for its peak; a rate above it is
-            // outside what this stream was made for, and pixelforge refuses it.
-            return Err(EncodeError::Refused {
-                reason: format!(
-                    "{kbps} kbit/s is above the {} kbit/s this stream was made for",
-                    self.peak_kbps
-                ),
-            });
-        }
+        // The stream header states a level for its peak, and pixelforge can only
+        // lower the rate from there. A request above it is clamped rather than
+        // refused: `HostSession::on_bitrate` turns any error into a session
+        // death, and a controller asking for a little more must not cost the
+        // client its picture.
+        let kbps = if kbps > self.peak_kbps {
+            if !self.clamped {
+                self.clamped = true;
+                tracing::warn!(
+                    window = self.window,
+                    requested_kbps = kbps,
+                    peak_kbps = self.peak_kbps,
+                    "a bitrate request above this stream's peak is clamped to it"
+                );
+            }
+            self.peak_kbps
+        } else {
+            kbps
+        };
         self.backend.set_bitrate_kbps(kbps)
     }
 
@@ -507,10 +585,46 @@ impl<F: StoredFrame, B: EncodeBackend<F>> FrameEncoder for PixelforgeEncoder<F, 
     }
 }
 
+/// How long one encode may take before it is reported, from the profile's rate.
+///
+/// One frame at `fps`, and never under a millisecond: an encode that takes
+/// longer than a frame has already delayed the next one, and a floor keeps a
+/// very high frame rate from turning ordinary jitter into a warning.
+#[allow(dead_code)] // Task 8: reached from the pool it constructs.
+fn frame_budget(fps: u16) -> std::time::Duration {
+    let frame_nanos = 1_000_000_000 / u64::from(fps.max(1));
+    std::time::Duration::from_nanos(frame_nanos).max(std::time::Duration::from_millis(1))
+}
+
+#[allow(dead_code)] // Task 8: reached from the pool it constructs.
+impl<F: StoredFrame, B: EncodeBackend<F>> PixelforgeEncoder<F, B> {
+    /// Count and report one encode that outlasted a frame.
+    ///
+    /// 2B1 keeps the synchronous encode — the alternative is holding a future,
+    /// and the imported image, across host events — so the cost is measured
+    /// instead of hidden: every over-budget encode increments the factory's
+    /// counter and says so, because each one held the host loop and every media
+    /// datagram behind it.
+    fn report_if_slow(&self, elapsed: std::time::Duration, seq: u32) {
+        if elapsed <= self.encode_budget {
+            return;
+        }
+        self.slow_encodes.fetch_add(1, Ordering::AcqRel);
+        tracing::warn!(
+            window = self.window,
+            seq,
+            elapsed_us = elapsed.as_micros().min(u128::from(u64::MAX)) as u64,
+            budget_us = self.encode_budget.as_micros() as u64,
+            "one compositor encode outlasted a frame and held the host loop"
+        );
+    }
+}
+
 /// Cut one packet into payloads that fit one media datagram.
 ///
 /// Exactly as Plan 2A's capture loop does: `packetise` sends one datagram per
 /// element and never fragments, so the only place a frame is cut is here.
+#[allow(dead_code)] // Task 8: reached from the pool it constructs.
 fn split_payload(data: &[u8]) -> Vec<Vec<u8>> {
     data.chunks(MAX_MEDIA_PAYLOAD).map(<[u8]>::to_vec).collect()
 }
@@ -724,6 +838,10 @@ mod tests {
         /// Whether the frame was alive when the encode read it.
         tag_read: Mutex<Option<u8>>,
         next_id: AtomicUsize,
+        /// Makes the next encoder construction fail, for the budget test.
+        factory_fails: AtomicBool,
+        /// How long one encode takes, in milliseconds.
+        encode_delay_ms: AtomicUsize,
     }
 
     impl Script {
@@ -739,6 +857,14 @@ mod tests {
 
         fn payload(&self, bytes: usize) {
             self.payload.store(bytes, Ordering::SeqCst);
+        }
+
+        fn factory_fails(&self, fails: bool) {
+            self.factory_fails.store(fails, Ordering::SeqCst);
+        }
+
+        fn encode_delay_ms(&self, millis: usize) {
+            self.encode_delay_ms.store(millis, Ordering::SeqCst);
         }
 
         fn bitrates(&self) -> Vec<(usize, u32)> {
@@ -779,6 +905,10 @@ mod tests {
                 .take();
             if let Some(hook) = hook {
                 hook();
+            }
+            let delay = self.script.encode_delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay as u64));
             }
             Ok(EncodedPicture {
                 data: vec![0xA5; self.script.payload.load(Ordering::SeqCst)],
@@ -832,6 +962,11 @@ mod tests {
     }
 
     fn pool(max_encoders: usize) -> Pool {
+        pool_with_ceiling(max_encoders, None)
+    }
+
+    /// A pool, optionally with the host's bitrate ceiling.
+    fn pool_with_ceiling(max_encoders: usize, ceiling_kbps: Option<u32>) -> Pool {
         let store: Arc<CompositorFrameStore<TestImage>> = Arc::new(CompositorFrameStore::new());
         let script = Arc::new(Script::default());
         script.payload(1_000);
@@ -842,6 +977,11 @@ mod tests {
             max_encoders,
             |_profile: &ClientProfile| Ok(()),
             move |_profile: &ClientProfile, _picture: &FramePicture, _peak: u32| {
+                if maker.factory_fails.load(Ordering::SeqCst) {
+                    return Err(EncodeError::Failed {
+                        reason: "the test's encoder construction fails".to_owned(),
+                    });
+                }
                 let id = maker.next_id.fetch_add(1, Ordering::SeqCst);
                 Ok(FakeBackend {
                     id,
@@ -849,6 +989,10 @@ mod tests {
                 })
             },
         );
+        let factory = match ceiling_kbps {
+            Some(kbps) => factory.with_bitrate_ceiling_kbps(kbps),
+            None => factory,
+        };
         Pool {
             factory,
             store,
@@ -1170,27 +1314,42 @@ mod tests {
         );
     }
 
-    /// A rate above the peak the stream header was made for is refused before
-    /// the encoder sees it.
+    /// A rate above this stream's peak is clamped to the peak, not refused:
+    /// `HostSession::on_bitrate` turns any error into a session death, and a
+    /// controller asking for a little more than the stream can carry must not
+    /// cost the client its picture. Zero still names no rate.
     #[test]
-    fn a_bitrate_above_the_stream_header_is_refused() {
+    fn a_bitrate_above_the_peak_is_clamped_to_it() {
+        // No configured ceiling: the peak is the negotiated rate.
         let mut pool = pool(4);
         let mut encoder = pool
             .factory
             .create(&profile(), WINDOW)
             .expect("one encoder");
-
-        match encoder.set_bitrate_kbps(20_000) {
-            Err(EncodeError::Refused { reason }) => assert!(
-                reason.contains("20_000") || reason.contains("20000"),
-                "the refusal names the rate: {reason}"
-            ),
-            Ok(()) => panic!("a rate above the peak must be refused"),
-            Err(other) => panic!("the rate is refused, but not as a refusal: {other:?}"),
-        }
-        assert!(
-            pool.script.bitrates().is_empty(),
-            "a refused rate never reaches the encoder"
+        encoder
+            .set_bitrate_kbps(20_000)
+            .expect("an over-peak rate is clamped, not an error");
+        assert_eq!(
+            pool.script.bitrates(),
+            vec![(0, 8_000)],
+            "the backend was told the stream's 8000 kbit/s peak, not the 20000 asked for"
+        );
+        encoder
+            .set_bitrate_kbps(4_500)
+            .expect("a lower rate passes");
+        assert_eq!(
+            pool.script.bitrates(),
+            vec![(0, 8_000), (0, 4_500)],
+            "a rate below the peak reaches the backend unchanged"
+        );
+        // A second clamp is still a success, and still the peak.
+        encoder
+            .set_bitrate_kbps(9_000)
+            .expect("still clamped, still not an error");
+        assert_eq!(
+            pool.script.bitrates().last().copied(),
+            Some((0, 8_000)),
+            "later clamps also ask for the peak"
         );
         assert!(
             matches!(
@@ -1198,6 +1357,121 @@ mod tests {
                 Err(EncodeError::Refused { .. })
             ),
             "0 kbit/s names no rate"
+        );
+
+        // With a configured ceiling, the clamp is the ceiling even when the
+        // negotiated rate is far below it.
+        let mut bounded = pool_with_ceiling(4, Some(4_000));
+        let mut small = profile();
+        small.initial_bitrate_kbps = 800;
+        let mut encoder = bounded
+            .factory
+            .create(&small, WINDOW)
+            .expect("800 is under the 4000 ceiling");
+        encoder
+            .set_bitrate_kbps(5_000)
+            .expect("clamped to the host's ceiling");
+        assert_eq!(
+            bounded.script.bitrates(),
+            vec![(0, 4_000)],
+            "a 4000 kbit/s ceiling clamps 5000 to 4000, not to the request"
+        );
+    }
+
+    /// The configured ceiling is the stream peak, and a profile that asks for
+    /// more than the box was sized for is refused at create — before it takes a
+    /// budget slot.
+    #[test]
+    fn a_profile_above_the_ceiling_is_refused() {
+        let mut pool = pool_with_ceiling(4, Some(4_000));
+        assert_eq!(
+            profile().initial_bitrate_kbps,
+            8_000,
+            "the profile asks for 8000"
+        );
+
+        match pool.factory.create(&profile(), WINDOW) {
+            Err(EncodeError::Refused { reason }) => assert!(
+                reason.contains("8000") && reason.contains("4000"),
+                "the refusal names the request and the ceiling: {reason}"
+            ),
+            Err(other) => panic!("an over-ceiling profile is refused, not failed: {other:?}"),
+            Ok(_) => panic!(
+                "an 8000 kbit/s profile must not build an 8000 kbit/s stream on a 4000 ceiling"
+            ),
+        }
+        assert_eq!(
+            pool.factory.active_encoders(),
+            0,
+            "a refused profile takes no budget slot"
+        );
+
+        // At the ceiling is fine: the stream is made for exactly the ceiling.
+        let mut at_ceiling = profile();
+        at_ceiling.initial_bitrate_kbps = 4_000;
+        let _encoder = pool
+            .factory
+            .create(&at_ceiling, WINDOW)
+            .expect("a profile at the ceiling is encodable");
+        assert_eq!(pool.factory.active_encoders(), 1);
+    }
+
+    /// An encoder that could not be constructed gives its slot back: the
+    /// factory takes the slot before the GPU session exists, and a failed
+    /// session must not leak it.
+    #[test]
+    fn a_failed_encoder_construction_frees_its_budget_slot() {
+        let mut pool = pool(1);
+        pool.script.factory_fails(true);
+
+        assert!(
+            pool.factory.create(&profile(), WINDOW).is_err(),
+            "the test's construction fails"
+        );
+        assert_eq!(
+            pool.factory.active_encoders(),
+            0,
+            "a failed construction leaves no slot taken"
+        );
+
+        pool.script.factory_fails(false);
+        let _encoder = pool
+            .factory
+            .create(&profile(), WINDOW)
+            .expect("the same budget still has its one slot");
+        assert_eq!(pool.factory.active_encoders(), 1);
+    }
+
+    /// One encode that outlasts a frame is counted and reported: the host loop
+    /// blocks for it in 2B1, so the cost has to be visible.
+    #[test]
+    fn a_slow_encode_is_counted() {
+        let mut pool = pool(4);
+        insert(&pool, TestImage::new(WINDOW, 1, 1));
+        // 240 fps leaves a 4.1 ms frame budget; the fake encode takes 12 ms.
+        let mut fast_profile = profile();
+        fast_profile.fps = 240;
+        let mut encoder = pool
+            .factory
+            .create(&fast_profile, WINDOW)
+            .expect("one encoder");
+
+        assert_eq!(pool.factory.slow_encodes(), 0);
+        encoder
+            .encode(&captured(WINDOW, 1))
+            .expect("a quick encode");
+        assert_eq!(
+            pool.factory.slow_encodes(),
+            0,
+            "an encode inside a frame is not counted"
+        );
+
+        pool.script.encode_delay_ms(12);
+        encoder.encode(&captured(WINDOW, 1)).expect("a slow encode");
+        assert_eq!(
+            pool.factory.slow_encodes(),
+            1,
+            "the over-budget encode was counted"
         );
     }
 
@@ -1471,16 +1745,27 @@ mod tests {
             encoded[0].data.len()
         );
 
-        // The rate change reaches this encoder, and the stream's own peak is
-        // the cap: a rate above it never reaches the codec.
+        // The rate change reaches this encoder, and the stream continues at the
+        // new rate: lowered to 400, then raised back to 2000, under the 4000
+        // peak the stream was made for.
         encoder.set_bitrate_kbps(400).expect("lower than the peak");
-        assert!(
-            matches!(
-                encoder.set_bitrate_kbps(5_000),
-                Err(EncodeError::Refused { .. })
-            ),
-            "the stream was made for 800 kbit/s of headroom; 5 Mbit/s is outside it"
+        encoder
+            .set_bitrate_kbps(2_000)
+            .expect("raising to 2000, under the 4000 peak");
+        let raised = encoder
+            .encode(&event)
+            .expect("encode after the rate change");
+        assert_eq!(raised.len(), 1, "the stream continues after a rate change");
+        println!(
+            "one packet after 400 -> 2000 kbit/s: {} bytes",
+            raised[0].data.iter().map(Vec::len).sum::<usize>()
         );
+
+        // Above the stream's peak is clamped, not an error: the session layer
+        // would turn an error into a session death.
+        encoder
+            .set_bitrate_kbps(5_000)
+            .expect("an over-peak rate is clamped to the 4000 peak");
 
         drop(encoder);
         assert_eq!(
