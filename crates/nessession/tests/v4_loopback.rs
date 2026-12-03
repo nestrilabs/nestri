@@ -62,12 +62,13 @@ const H264: u16 = 2;
 const MEDIA_MAGIC: &[u8] = b"NESFLOW-MEDIA-PAYLOAD";
 
 /// The FEC policy the host announces in a stream descriptor before per-frame
-/// parity exists: Reed-Solomon over at most 256 packets, zero repair now.
-/// Mirrors `DESCRIPTOR_FEC` in `nessession::session`, which is private.
+/// parity exists: Reed-Solomon over the field's 256 shards, split 224 data +
+/// 32 repair. Mirrors `DESCRIPTOR_FEC` in `nessession::session`, which is
+/// private.
 const ANNOUNCED_FEC: FecParams = FecParams {
     scheme_id: FEC_SCHEME_RS,
-    data_packets: 256,
-    repair_packets: 0,
+    data_packets: 224,
+    repair_packets: 32,
     group: 0,
 };
 
@@ -100,12 +101,18 @@ fn window_info() -> WindowInfo {
     }
 }
 
+/// A capture timestamp the host must copy into every media header unchanged.
+fn capture_sent_us(seq: u32) -> u64 {
+    1_700_000_000_000_000 + u64::from(seq)
+}
+
 fn captured(seq: u32) -> CapturedFrame {
     CapturedFrame {
         window: WINDOW,
         seq,
         width: 1920,
         height: 1080,
+        sent_us: capture_sent_us(seq),
         bytes: vec![seq as u8; 32],
     }
 }
@@ -137,6 +144,8 @@ struct FactoryLog {
     bitrate_calls: Vec<(u64, u16, u32)>,
     /// `(encoder id, capture seq)` per `encode` call.
     encodes: Vec<(u64, u32)>,
+    /// Encoder id per `request_keyframe` call, in call order.
+    keyframe_requests: Vec<u64>,
 }
 
 impl FactoryLog {
@@ -201,6 +210,11 @@ impl FrameEncoder for MockEncoder {
             .borrow_mut()
             .bitrate_calls
             .push((self.id, self.codec_id, kbps));
+        Ok(())
+    }
+
+    fn request_keyframe(&mut self) -> Result<(), EncodeError> {
+        self.log.borrow_mut().keyframe_requests.push(self.id);
         Ok(())
     }
 }
@@ -314,24 +328,41 @@ impl Loopback {
         self.log.borrow()
     }
 
-    /// Join one client: handshake, catalog replay, then select window 7.
+    /// Join one client: the client core's own handshake, catalog replay, then
+    /// select window 7.
     fn join(&mut self, client: ClientId, codec_id: u16, bitrate_kbps: u32) {
         let profile = profile(codec_id, bitrate_kbps);
         self.clients
             .insert(client, ClientSession::new(profile.clone()));
 
-        let outputs = self.host.handle(HostInput::Control {
-            client,
-            message: ControlMessage::Hello {
-                version: WIRE_VERSION,
-                features: 0,
-                profile,
-            },
-        });
-        let delivered = self.deliver_control(outputs);
+        // The handshake is the client core's, not the harness's: ask the
+        // session for it and put its bytes on the connection like any other
+        // control output.
+        let hello = self.client(client).hello();
+        assert_eq!(hello.len(), 1, "the client core owns the handshake");
+        let host_outputs = self.send_client_outputs(client, hello);
+        assert!(
+            matches!(
+                decode_control(
+                    self.client_control_bytes
+                        .last()
+                        .expect("the handshake went through the byte loop")
+                ),
+                ControlMessage::Hello {
+                    version: WIRE_VERSION,
+                    ..
+                }
+            ),
+            "the handshake survived the byte loop as a Hello"
+        );
+        let delivered = self.deliver_control(host_outputs);
         assert!(
             delivered.contains_key(&client),
             "the handshake must replay the catalog to its client"
+        );
+        assert!(
+            self.client(client).hello().is_empty(),
+            "the client core greets the host exactly once"
         );
 
         // The catalog is metadata; it must not have subscribed anything.
@@ -364,6 +395,15 @@ impl Loopback {
         let mut host_outputs = Vec::new();
         for output in outputs {
             let message = match output {
+                ClientOutput::Hello {
+                    version,
+                    features,
+                    profile,
+                } => ControlMessage::Hello {
+                    version,
+                    features,
+                    profile,
+                },
                 ClientOutput::Subscribe { window, profile } => {
                     ControlMessage::Subscribe { window, profile }
                 }
@@ -372,6 +412,9 @@ impl Loopback {
                     window,
                     bitrate_kbps: kbps,
                 },
+                ClientOutput::RequestKeyframe { window, stream } => {
+                    ControlMessage::RequestKeyframe { window, stream }
+                }
                 other => panic!("client emitted {other:?} on the control path"),
             };
             let bytes = encode_control(&message);
@@ -589,6 +632,22 @@ fn join_both(loopback: &mut Loopback) -> Sessions {
         "the clients hold distinct encoder instances"
     );
 
+    // A new session is born asking for a keyframe, so its first frame is
+    // independently decodable. Each client's encoder is asked exactly once.
+    {
+        let mut keyed = loopback.log().keyframe_requests.clone();
+        let mut expected = vec![
+            loopback.log().encoder_for(AV1),
+            loopback.log().encoder_for(H264),
+        ];
+        keyed.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            keyed, expected,
+            "the host requested a keyframe on both new sessions"
+        );
+    }
+
     // Each client routed its assignment to its own stream.
     assert_eq!(
         loopback
@@ -700,6 +759,58 @@ fn assert_bitrate_isolation(loopback: &mut Loopback, sessions: &Sessions) {
     );
 }
 
+/// Client A's receiver report must travel the control envelope and land on A's
+/// session only. B has measured nothing, so B acquires no sample.
+fn assert_feedback_reaches_only_a(loopback: &mut Loopback) {
+    let output = loopback.client(CLIENT_A).report(0);
+    let ClientOutput::Feedback(report) = output else {
+        panic!("report() emits a feedback output");
+    };
+    assert_eq!(report.sample_seq, 0);
+    assert_eq!(report.samples.len(), 1, "A has exactly one assigned stream");
+    let stream = report.samples[0].stream_id;
+    assert_eq!(
+        stream,
+        loopback
+            .host
+            .session(CLIENT_A, WINDOW)
+            .expect("A's session")
+            .stream_id
+    );
+
+    // The report is evidence, so it travels as a control envelope and is
+    // decoded back before the host sees it.
+    let bytes = encode_control(&ControlMessage::ReceiverReport(report));
+    loopback.client_control_bytes.push(bytes.clone());
+    let decoded = decode_control(&bytes);
+    assert!(matches!(decoded, ControlMessage::ReceiverReport(_)));
+
+    let outputs = loopback.host.handle(HostInput::Control {
+        client: CLIENT_A,
+        message: decoded,
+    });
+    assert!(outputs.is_empty(), "a report needs no reply");
+
+    assert_eq!(
+        loopback.host.latest_sample_seq(CLIENT_A, WINDOW),
+        Some(0),
+        "A's session accepted report 0"
+    );
+    assert_eq!(
+        loopback
+            .host
+            .latest_sample(CLIENT_A, WINDOW)
+            .map(|sample| sample.stream_id),
+        Some(stream)
+    );
+    assert_eq!(
+        loopback.host.latest_sample_seq(CLIENT_B, WINDOW),
+        None,
+        "B has measured nothing and acquires no sample"
+    );
+    assert!(loopback.host.latest_sample(CLIENT_B, WINDOW).is_none());
+}
+
 /// The packets each client received for one captured frame, ordered.
 struct FramePair {
     a: Vec<ReceivedFrame>,
@@ -764,6 +875,11 @@ fn assert_frame_reaches_both(loopback: &mut Loopback, sessions: &Sessions) -> Fr
             assert_eq!(frame.header.stream_id, stream);
             assert_eq!(frame.header.frame_seq, 0, "each session starts at 0");
             assert_eq!(frame.header.packet_count, 2);
+            assert_eq!(
+                frame.header.sent_us,
+                capture_sent_us(1),
+                "client {client} sees the caller's capture timestamp, not a zero"
+            );
             assert!(
                 frame.header.is_keyframe(),
                 "capture sequence 1 is a keyframe"
@@ -1071,6 +1187,11 @@ fn assert_second_frame_is_isolated(loopback: &mut Loopback, sessions: &Sessions)
             assert_eq!(frame.stream, stream);
             assert_eq!(frame.header.frame_seq, 1, "the session's second frame");
             assert_eq!(frame.header.packet_count, 2);
+            assert_eq!(
+                frame.header.sent_us,
+                capture_sent_us(2),
+                "client {client} sees the second capture's timestamp"
+            );
             assert!(!frame.header.is_keyframe(), "capture sequence 2 is a delta");
             assert!(
                 frame.extensions.is_empty(),
@@ -1185,6 +1306,7 @@ fn two_clients_decode_the_same_window_with_independent_sessions() {
     let sessions = join_both(&mut loopback);
     assert_descriptors(&mut loopback, &sessions);
     assert_bitrate_isolation(&mut loopback, &sessions);
+    assert_feedback_reaches_only_a(&mut loopback);
 
     let frames = assert_frame_reaches_both(&mut loopback, &sessions);
     let mut media_payloads = assert_fec_and_extensions(&mut loopback, &sessions, &frames);
