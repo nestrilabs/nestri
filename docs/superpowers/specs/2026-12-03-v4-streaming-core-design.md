@@ -209,19 +209,22 @@ Media datagrams use a compact fixed base header plus an optional extension:
 version: u8
 kind: u8             video | audio
 flags: u8            keyframe | fec_data | fec_repair | extension_present
+reserved: u8         zero for now
 stream_id: u16       per-window or audio stream
 frame_seq: u32
 packet_index: u16
-packet_count: u16
+packet_count: u16    K + R; data 0..K, repair K..K+R
 sent_us: u64
 ext_len: u16         zero when no extension
 [extensions: same TLV list]
 payload
 ```
 
-Codec, depth, chroma, resolution and FEC parameters are stream descriptors on
-the control channel, not repeated in every packet. The extension area carries
-only per-packet needs, such as an FEC group id or a capture timestamp.
+The fixed header is 24 bytes. Codec, depth, chroma, resolution and the stream's
+initial FEC policy are stream descriptors on the control channel. Each frame's
+FEC group parameters (scheme, K, R, group id) travel in the extension because R
+is chosen per frame from measured loss. The extension area carries only
+per-frame needs, such as those FEC parameters or a capture timestamp.
 
 ### Control channel
 
