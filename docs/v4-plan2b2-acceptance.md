@@ -15,9 +15,9 @@ from the new source.
 - compositor frames / layer frames: `15` compositor frames (stream 1) before the
   first switch, `878` layer frames on stream 2 after it; `16` compositor frames
   on stream 3 after switching back
-- keyframe seen after switch: yes — nescapture logged `IDR requested by client`
-  at `17:31:13Z` and again at `17:31:45Z`; the client decoded the layer at
-  58–59 fps with `decoder_discarded=0`
+- keyframe requested after switch: yes — `IDR requested by client` at
+  `17:31:13Z` and again at `17:31:45Z`; the gate itself is proved by
+  `v4::host` tests, the live run shows the request and zero decoder discards
 - codec/profile: layer H.264, 8-bit 4:2:0, 1920×1080@60, CBR 10000 kbps; the
   client negotiated H.264, 8-bit 4:2:0, 1920×1080@60, initial 4000 kbps
 - CPU copy: no readback; layer path is encoded by nescapture
@@ -62,7 +62,7 @@ XDG_RUNTIME_DIR="$BASE/run" \
     --window-ipc "$BASE/window.sock" --video-ipc "$BASE/video.sock" \
   >"$BASE/neshub.log" 2>&1 &
 
-# 2. The compositor: it binds the window IPC (dials the hub) and the layer
+# 2. The compositor: it dials the hub's window IPC and binds the layer
 #    registry at $XDG_RUNTIME_DIR/nestri-layer.sock.
 XDG_RUNTIME_DIR="$BASE/run" RUST_LOG=nescope=debug \
   ./target/debug/nescope --socket task8-wayland --width 1920 --height 1080 \
@@ -152,8 +152,9 @@ INFO  nesvideo::v4: v4 counters received_fps=58 ... decoded_fps=58 decoder_overw
 
 The refusal is written before the catalog broadcast (the client drops its local
 subscription, then the `WindowChanged` asks it back); the host retires exactly
-one session, nescope cancels exactly one request and receives exactly one new
-one, and one `StreamAssigned` follows. There is no second `StreamAssigned`.
+one session and writes one `BufferCancel` and one `BufferRequest`. nescope
+receives both — the two `window IPC:` lines above are its side of the wire — and
+one `StreamAssigned` follows. There is no second `StreamAssigned`.
 
 The catalog while the window is unmapped — read after stopping the client
 (`--list-windows` cannot run while the one client is connected):
@@ -206,20 +207,21 @@ branch's request is the logged `IDR requested by client`.
 ### A second cycle, for the catalog bits
 
 A second unmap at `17:31:45.589Z` repeated the same sequence (retire → one
-cancel → one request → one re-subscribe → `stream=4` → `IDR requested by client`
-at `17:31:45Z`), and stream 4 delivered 875 layer frames in 15.0 s (58.3 fps)
-before the client was stopped. The catalog then read `sources=0x02`; mapping the
-window restored `sources=0x03` without a new window id.
+`BufferCancel` → one `BufferRequest` → one re-subscribe → `stream=4` → `IDR
+requested by client` at `17:31:45Z`), and stream 4 delivered 875 layer frames
+in 15.0 s (58.3 fps) before the client was stopped. The catalog then read
+`sources=0x02`; mapping the window restored `sources=0x03` without a new window
+id.
 
 ### What the switch proves, and what it does not
 
-The live run proves the wire order and the counts: one `WindowChanged` carrying
-the new sources, one refusal, one `BufferCancel`, one re-subscribe, one
-`StreamAssigned`, an IDR request in the capture process, and layer frames at
-58–59 fps with zero decoder discards. The client does not log a per-frame
-keyframe flag, so the live run cannot point at "the first delivered frame is a
-keyframe" in the log; it shows the IDR request that satisfies the gate, and the
-gate itself is proved by
+The live run proves the wire order and the counts: one source `WindowChanged`
+carrying the new sources, one refusal, one `BufferCancel`, one re-subscribe, one
+`BufferRequest`, one `StreamAssigned`, an IDR request in the capture process, and
+layer frames at 58–59 fps with zero decoder discards. The client does not log a
+per-frame keyframe flag, so the live run cannot point at "the first delivered
+frame is a keyframe" in the log; it shows the IDR request that satisfies the
+gate, and the gate itself is proved by
 `v4::host::a_switched_session_waits_for_a_keyframe` and
 `a_source_switch_emits_window_changed_then_one_re_subscribe`.
 
@@ -271,9 +273,9 @@ The 29 ignored tests are the pre-existing live/GPU/device suites, unchanged by
   `...::a_window_dmabuf_encodes_one_frame`,
   `v4::pixelforge_encoder::tests::a_real_pixelforge_encoder_encodes_an_imported_frame`,
   `v4::two_window_tests::two_windows_are_catalogued_and_one_is_subscribed`
-- nesgamepad (9): the eight `kernel_tests::*` uhid tests,
-  `udev::tests::a_broadcast_for_a_monitor`, and the HID template test — all
-  need real kernel devices
+- nesgamepad (9): eight `kernel_tests::*` tests (including the HID template
+  test) and `udev::tests::a_broadcast_for_a_monitor` — all need real kernel
+  devices
 - nesrecon (1): `decode::video::decoder_vaapi::tests::av1_keeps_decoding_across_a_size_change`
 - nespyro (14): the encoder/decoder quality, rate-control, reference and
   transport tests that need a Vulkan Video device

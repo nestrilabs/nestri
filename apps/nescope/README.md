@@ -209,12 +209,15 @@ would omit the overlay. An unmapped X11 window keeps its catalog entry and id,
 loses `COMPOSITOR`, and keeps `LAYER` while the swapchain exists — that is the
 source-switch trigger recorded in the acceptance run.
 
-When the selected source changes, nescope sends `Changed` with the new bits and,
-for a layer picture, the layer's own width/height rather than the retired
-buffer's size. It cancels the old `BufferRequest` when the last session goes and
-serves the re-subscribe with a new `BufferRequest`; a `LAYER`-only window still
-receives that request because it is what re-sends a possibly lost `LayerStream`
-binding. The hub retires the old session and starts the new one on a keyframe.
+When the selected source changes, nescope publishes `Changed` with the new
+`sources`; the record's width and height are the window's geometry. The hub
+substitutes the registered layer `CaptureFormat` before broadcasting when the
+selection moves to the layer, so the client re-subscribes at the picture the
+layer actually produces rather than the retired compositor's buffer size. nescope
+receives one `BufferCancel` and one `BufferRequest` from the hub; on the request
+it re-sends a possibly lost `LayerStream` binding, which is why a `LAYER`-only
+window still receives the request it cannot answer with a compositor buffer.
+The hub retires the old session and starts the new one on a keyframe.
 
 See [`docs/v4-plan2b2.md`](../../docs/v4-plan2b2.md) and
 [`docs/v4-plan2b2-acceptance.md`](../../docs/v4-plan2b2-acceptance.md).

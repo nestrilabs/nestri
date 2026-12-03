@@ -128,8 +128,10 @@ When the selected source changes, the hub:
    subscription still exists, so the reverse order would stall the switch;
 2. retires only that window's sessions and removes its stored frame and layer
    slot; the next `Subscribe` creates the other branch;
-3. relies on nescope's `BufferCancel` and the client's re-subscribe
-   (`BufferRequest`) to move the request;
+3. drops the asked-for window with one `BufferCancel` when the last session
+   leaves, and sends one `BufferRequest` when the client re-subscribes; nescope
+   only receives both, and re-sends its `LayerStream` pid binding on the
+   request;
 4. starts the new session with `awaiting_keyframe = true`: the layer branch
    forwards `request_keyframe` to the capture process, the compositor branch
    asks its pixelforge encoder for an IDR, and no delta is emitted until an

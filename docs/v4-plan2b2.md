@@ -53,18 +53,20 @@ The acceptance run and its exact numbers are in
 | a layer codec or picture that disagrees with the catalog is dropped, not published | `v4::host::a_layer_frame_with_another_codec_is_not_published`, `..._picture...` |
 | a source change retires only that window's sessions | `v4::host::a_source_change_does_not_touch_another_window` |
 | the refusal precedes the `WindowChanged` that asks for a re-subscribe | `v4::host::a_switch_refusal_precedes_the_catalog_broadcast` |
-| one switch is one `WindowChanged`, one `BufferCancel`, one re-subscribe | `v4::host::a_source_switch_emits_window_changed_then_one_re_subscribe` |
+| one switch event is one `WindowChanged`, one `BufferCancel`, one re-subscribe (the live X11 unmap also emits a focus `Changed`; only the source record re-subscribes) | `v4::host::a_source_switch_emits_window_changed_then_one_re_subscribe` |
 | a switched session emits no delta before a keyframe | `v4::host::a_switched_session_waits_for_a_keyframe` |
 | a switch to the layer advertises the layer's picture, not the retired buffer's size | `v4::host::a_switch_to_the_layer_advertises_the_layer_picture` |
 
 The switch sequence, in wire order:
 
-1. nescope composes a new record and sends `Changed` with the new `sources`.
+1. nescope composes a new record and sends `Changed` to the hub with the new
+   `sources`.
 2. neshub retires that window's sessions and writes one `CAPTURE_UNAVAILABLE`
    per watching client **before** the catalog broadcast.
-3. nescope sees the last session leave and cancels the old buffer request
-   (`BufferCancel`); the client's next `Subscribe` asks for the window again
-   (`BufferRequest`), which also re-sends the layer pid binding.
+3. neshub drops the asked-for window with one `BufferCancel` when the last
+   session leaves, and sends one `BufferRequest` when the client re-subscribes.
+   nescope only receives both; on the request it re-sends the layer pid
+   binding, so a lost `LayerStream` heals on the next subscription.
 4. The new session starts with `awaiting_keyframe = true`. The compositor
    branch asks its pixelforge encoder for an IDR; the layer branch forwards
    `request_keyframe` to the capture process. No delta is emitted until an
@@ -92,8 +94,8 @@ fallback with one warning and never the compositor.
 ```sh
 cargo build -p nescope -p neshub -p nesvideo -p nescapture
 
-# nescope binds both the window IPC and the layer registry; the hub binds the
-# catalog and the layer's video socket.
+# nescope dials the hub's window IPC and binds the layer registry; the hub
+# binds the catalog and the layer's video socket.
 ./target/debug/neshub --v4 --relay none \
   --window-ipc "$XDG_RUNTIME_DIR/nestri-window.sock" \
   --video-ipc "$XDG_RUNTIME_DIR/nestri-video.sock"
