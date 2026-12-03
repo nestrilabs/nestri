@@ -730,7 +730,7 @@ git commit -m "feat(client): v4 session and window subscriptions"
 - Consumes: `nessession::{HostSession, HostInput, HostOutput, CapturedFrame, EncoderFactory}`, `nesclient::v4::{ClientSession, ClientInput, ClientOutput}`, `nesprotocol::v4`.
 - Produces: the Plan 1 acceptance harness.
 
-- [ ] **Step 1: Write the failing loopback test**
+- [x] **Step 1: Write the failing loopback test**
 
 ```rust
 #[test]
@@ -745,26 +745,26 @@ Create a mock `EncoderFactory` that records created sessions. Client A advertise
 - a Reed-Solomon group built for B’s encoded frame survives one lost data shard and is recovered without changing A’s stream (the real sender’s dynamic per-frame FEC is Plan 3; this harness proves the codec and per-client stream separation);
 - no media bytes go through the control envelope path.
 
-- [ ] **Step 2: Run the test**
+- [x] **Step 2: Run the test**
 
 Run: `cargo test -p nessession --test v4_loopback`
 Expected: FAIL because the harness and wire paths are incomplete.
 
-- [ ] **Step 3: Implement the mock factory and byte loop**
+- [x] **Step 3: Implement the mock factory and byte loop**
 
 Encode control messages with `encode_envelope`, decode them in each `ClientSession`, and route media with `encode_media_header`. The mock encoder returns two data packets per frame. Feed each client’s control/media bytes separately; build B’s FEC group from the encoded packets with `encode_repair`, drop one data shard, and call `recover`. Assert the recovered shard equals the original and A’s stream/encoder calls are untouched.
 
-- [ ] **Step 4: Run the loopback test**
+- [x] **Step 4: Run the loopback test**
 
 Run: `cargo test -p nessession --test v4_loopback`
 Expected: PASS.
 
-- [ ] **Step 5: Run the workspace tests**
+- [x] **Step 5: Run the workspace tests**
 
 Run: `cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add crates/nessession/tests crates/nessession/Cargo.toml
