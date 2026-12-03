@@ -16,6 +16,7 @@
 - Capture is the existing `nescapture` implicit layer. It is not compositor-first; Plan 2B adds the compositor path. Do not claim it captures overlays or non-Vulkan windows.
 - The v4 wire is used unchanged. No v2/v3 compatibility. Codec/profile are negotiated once; only bitrate moves.
 - FEC is absent in 2A (`repair_packets = 0`, no `FEC_EXT_TAG`). Dynamic FEC is Plan 3. Do not add a fake FEC extension.
+- PyroWave is a registered v4 codec id (`4`) because it is the preferred LAN-only codec, but 2A does not implement its v4 framing or client decoder. A PyroWave profile is refused explicitly until that implementation lands; do not silently treat it as H.264.
 - Media stays on datagrams; control, input and reports stay on the reliable control stream.
 - Keyframes are requested through the v4 `RequestKeyframe` control message and forwarded to `nescapture` as `MSG_IDR_REQUEST`.
 - A failed encoder/session is isolated to that client. One client never changes another client's target or profile.
@@ -50,6 +51,7 @@
 pub const CODEC_ID_H264: u16 = 1;
 pub const CODEC_ID_H265: u16 = 2;
 pub const CODEC_ID_AV1: u16 = 3;
+pub const CODEC_ID_PYROWAVE: u16 = 4;
 
 pub fn codec_id_from_ipc(codec: u8) -> Option<u16>;
 pub fn ipc_codec_from_id(codec_id: u16) -> Option<u8>;
@@ -72,7 +74,7 @@ pub fn parse_capture(datagram: &[u8]) -> Option<EncodedCapture>;
 
 ```rust
 #[test]
-fn v4_codec_ids_are_nonzero_and_round_trip_to_ipc()
+fn v4_codec_ids_are_nonzero_and_round_trip_to_ipc_including_pyrowave()
 #[test]
 fn an_ipc_video_frame_becomes_an_encoded_capture()
 #[test]
@@ -90,7 +92,7 @@ Expected: FAIL because the modules do not exist.
 
 - [ ] **Step 3: Implement**
 
-Map v2 IPC codec constants to nonzero v4 ids; reject PyroWave and unknown codecs for this slice. Parse only `stream_type == STREAM_VIDEO`; use `FLAG_KEYFRAME` for `keyframe`; ignore `FLAG_RECONFIG` for the boolean. Use `window = 1` and `seq = timestamp_ms` (the IPC has no separate sequence). `sent_us` is `timestamp_ms * 1000`; document that it is the encoder's monotonic timestamp, not wall-clock epoch.
+Map v2 IPC codec constants to nonzero v4 ids, including `CODEC_PYROWAVE` to `CODEC_ID_PYROWAVE = 4`; reject unknown codecs. Parse only `stream_type == STREAM_VIDEO`; use `FLAG_KEYFRAME` for `keyframe`; ignore `FLAG_RECONFIG` for the boolean. Use `window = 1` and `seq = timestamp_ms` (the IPC has no separate sequence). `sent_us` is `timestamp_ms * 1000`; document that it is the encoder's monotonic timestamp, not wall-clock epoch. The parser accepts PyroWave, but 2A's pre-encoded factory refuses a PyroWave profile until the v4 PyroWave framing/decoder exists.
 
 - [ ] **Step 4: Run the tests**
 
@@ -147,6 +149,8 @@ pub trait CaptureCommands: Send {
 fn a_published_frame_is_returned_by_the_session_encoder()
 #[test]
 fn a_profile_with_the_wrong_codec_is_refused()
+#[test]
+fn a_pyrowave_profile_is_refused_until_v4_pyrowave_exists()
 #[test]
 fn a_bitrate_change_reaches_only_the_command_sink()
 #[test]
@@ -411,7 +415,7 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut App) -> anyhow::Resul
 
 ```rust
 #[test]
-fn v4_codec_ids_map_to_nesrecon_codecs()
+fn v4_codec_ids_map_to_nesrecon_codecs_including_pyrowave()
 #[test]
 fn a_frame_output_carries_the_expected_codec()
 #[test]
@@ -425,7 +429,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-`--v4` bypasses the v2 `spawn_receiver` path. Connect `V4Client`, call `select(1)`, and feed `Frame.data` to `nesrecon::spawn_video_decode` with the descriptor's codec. Use the existing winit window and `PresentSurface`; no audio, overlay or lobby in this slice. On decoder `idr_tx`, call `V4Client::send(vec![ClientOutput::RequestKeyframe { window: 1, stream }])`. On `V4Event::Closed`, close the window cleanly. Keep the v2 path untouched when `--v4` is absent.
+`--v4` bypasses the v2 `spawn_receiver` path. Connect `V4Client`, call `select(1)`, and feed `Frame.data` to `nesrecon::spawn_video_decode` with the descriptor's codec. `codec_from_v4_id` maps id 4 to `VideoCodec::PyroWave` for registry completeness, but 2A does not select it because the host refuses a PyroWave profile until v4 PyroWave framing exists. Use the existing winit window and `PresentSurface`; no audio, overlay or lobby in this slice. On decoder `idr_tx`, call `V4Client::send(vec![ClientOutput::RequestKeyframe { window: 1, stream }])`. On `V4Event::Closed`, close the window cleanly. Keep the v2 path untouched when `--v4` is absent.
 
 - [ ] **Step 4: Run the tests**
 
