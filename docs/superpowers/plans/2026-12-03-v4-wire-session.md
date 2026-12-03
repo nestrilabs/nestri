@@ -408,7 +408,7 @@ pub fn encode_clock_probe(out: &mut Vec<u8>, probe: &ClockProbe) -> Result<(), W
 pub fn decode_clock_probe(buf: &[u8]) -> Result<ClockProbe, WireError>;
 ```
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 #[test]
@@ -419,21 +419,21 @@ fn a_report_with_no_samples_is_refused()
 fn a_clock_probe_round_trips_four_timestamps()
 ```
 
-- [ ] **Step 2: Run the tests**
+- [x] **Step 2: Run the tests**
 
-Run: `cargo test -p nesprotocol v4::report v4::clock`
+Run: `cargo test -p nesprotocol v4::report` and `cargo test -p nesprotocol v4::clock`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Reports carry sample counts and measured levels, not decisions. Report fields use `0x0240..=0x025F`; `sample_seq` is a `u64` sample number, never a scheduled tick or timeout. A report with zero samples or a zero stream id is refused. `PathKind` values are 0 Direct, 1 Relay, 2 Mixed, 3 Unknown; unknown values decode as `Unknown`. `ClockProbe` is a fixed 40-byte little-endian value: nonce plus four `u64` timestamps.
 
-- [ ] **Step 4: Run the tests**
+- [x] **Step 4: Run the tests**
 
-Run: `cargo test -p nesprotocol v4::report v4::clock`
+Run: `cargo test -p nesprotocol v4::report` and `cargo test -p nesprotocol v4::clock`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/nesprotocol/src/v4/report.rs crates/nesprotocol/src/v4/clock.rs
