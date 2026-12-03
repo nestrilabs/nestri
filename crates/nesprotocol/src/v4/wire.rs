@@ -324,8 +324,10 @@ pub fn encode_envelope(out: &mut Vec<u8>, message: &Envelope) -> Result<(), Wire
         });
     }
     // A body that does not read back as a TLV list is not a message this wire
-    // defines, and emitting it would push the failure onto the far end.
-    read_tlvs(&message.body)?;
+    // defines, and emitting it would push the failure onto the far end. The
+    // walk validates framing without collecting entries the sender will never
+    // read.
+    validate_tlvs(&message.body)?;
     out.reserve(ENVELOPE_HEADER_LEN + message.body.len());
     out.extend_from_slice(&message.kind.to_le_bytes());
     out.extend_from_slice(&message.flags.to_le_bytes());

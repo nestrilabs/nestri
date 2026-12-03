@@ -56,7 +56,7 @@
 //! 0x0279  PrimaryChanged::window (u64, absent for none)
 //! 0x027A  the window a message is about (u64)
 //! 0x027B  Subscribe::profile (one 20-byte fixed record)
-//! 0x027C  StreamAssigned::stream (u16)
+//! 0x027C  the stream a message is about (u16)
 //! 0x027D  StreamAssigned::descriptor (nested StreamDescriptor)
 //! 0x027E  BitrateUpdate::bitrate_kbps (u32)
 //! 0x027F  Error::code (u16)
@@ -88,8 +88,9 @@
 //! # What is refused
 //!
 //! Window id 0 and stream id 0 name nothing, so a message that carries either
-//! is refused on encode and decode. A [`ClientProfile`] with zero width, height
-//! or FPS describes no picture and is refused. A stream assignment whose
+//! is refused on encode and decode. A [`ClientProfile`] with zero codec, bit
+//! depth, width, height, frame rate or initial bitrate describes no picture and
+//! is refused. A stream assignment whose
 //! descriptor names a different stream, or a video descriptor whose window is
 //! not the message's window, is contradictory and refused. Flags are 0 or 1
 //! only. The reserved bit 0 of `audio_layouts` is masked off rather than
@@ -134,6 +135,8 @@ pub const KIND_BITRATE_UPDATE: u16 = 0x0109;
 pub const KIND_CLOCK_PROBE: u16 = 0x010A;
 /// `Error`: a typed refusal with a human-readable message.
 pub const KIND_ERROR: u16 = 0x010B;
+/// `RequestKeyframe`: a client asks for a keyframe on one assigned stream.
+pub const KIND_REQUEST_KEYFRAME: u16 = 0x010C;
 
 // ── General control fields, 0x0262..=0x7FFF ─────────────────────
 
@@ -495,6 +498,17 @@ pub enum ControlMessage {
         /// The message, as UTF-8.
         message: String,
     },
+    /// A client asks the host to emit a keyframe for one assigned stream.
+    ///
+    /// The stream is named in full — `(window, stream)` — so the host routes
+    /// the request to exactly one encode session and never to a sibling on the
+    /// same window. It changes no profile and no target.
+    RequestKeyframe {
+        /// The window whose stream should start with a keyframe.
+        window: WindowId,
+        /// The assigned stream id the request is about. Never zero.
+        stream: StreamId,
+    },
 }
 
 impl ControlMessage {
@@ -513,6 +527,7 @@ impl ControlMessage {
             Self::BitrateUpdate { .. } => KIND_BITRATE_UPDATE,
             Self::ClockProbe(_) => KIND_CLOCK_PROBE,
             Self::Error { .. } => KIND_ERROR,
+            Self::RequestKeyframe { .. } => KIND_REQUEST_KEYFRAME,
         }
     }
 
@@ -657,6 +672,14 @@ pub fn decode_control_message(envelope: &Envelope) -> Result<DecodedControl, Wir
                 code: u16_field(&tlvs, TAG_ERROR_CODE, "code")?,
                 message: text_field(&tlvs, TAG_ERROR_MESSAGE, "message")?,
             },
+            KIND_REQUEST_KEYFRAME => {
+                let window = window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?;
+                let stream = u16_field(&tlvs, TAG_MESSAGE_STREAM, "stream")?;
+                if stream == 0 {
+                    return Err(WireError::ZeroStreamId);
+                }
+                ControlMessage::RequestKeyframe { window, stream }
+            }
             kind => {
                 return Ok(DecodedControl::Unknown {
                     kind,
@@ -744,6 +767,14 @@ fn message_body(message: &ControlMessage) -> Result<Vec<u8>, WireError> {
             put_tlv(&mut body, TAG_ERROR_CODE, &code.to_le_bytes());
             put_tlv(&mut body, TAG_ERROR_MESSAGE, message.as_bytes());
         }
+        ControlMessage::RequestKeyframe { window, stream } => {
+            check_window_id(*window)?;
+            if *stream == 0 {
+                return Err(WireError::ZeroStreamId);
+            }
+            put_tlv(&mut body, TAG_MESSAGE_WINDOW, &window.to_le_bytes());
+            put_tlv(&mut body, TAG_MESSAGE_STREAM, &stream.to_le_bytes());
+        }
     }
     Ok(body)
 }
@@ -812,9 +843,17 @@ fn report_value(report: &ReceiverReport) -> Result<Vec<u8>, WireError> {
     Ok(value)
 }
 
-/// A profile must describe a picture. A stream with no width, height or frame
-/// rate is not a profile anyone negotiated and cannot be encoded.
+/// A profile must describe a picture and a picture budget.
+///
+/// A stream with no codec, no bit depth, no width, height or frame rate, or no
+/// initial bitrate is not a profile anyone negotiated and cannot be encoded.
 fn check_profile(profile: &ClientProfile) -> Result<(), WireError> {
+    if profile.codec_id == 0 {
+        return Err(WireError::ZeroProfileField { field: "codec_id" });
+    }
+    if profile.bit_depth == 0 {
+        return Err(WireError::ZeroProfileField { field: "bit_depth" });
+    }
     if profile.width == 0 {
         return Err(WireError::ZeroProfileField { field: "width" });
     }
@@ -823,6 +862,11 @@ fn check_profile(profile: &ClientProfile) -> Result<(), WireError> {
     }
     if profile.fps == 0 {
         return Err(WireError::ZeroProfileField { field: "fps" });
+    }
+    if profile.initial_bitrate_kbps == 0 {
+        return Err(WireError::ZeroProfileField {
+            field: "initial_bitrate_kbps",
+        });
     }
     Ok(())
 }
@@ -1223,6 +1267,10 @@ mod tests {
                 code: 0x0007,
                 message: "encoder budget exhausted".to_string(),
             },
+            ControlMessage::RequestKeyframe {
+                window: 7,
+                stream: 9,
+            },
         ]
     }
 
@@ -1259,7 +1307,7 @@ mod tests {
     #[test]
     fn every_control_message_round_trips() {
         let messages = every_message();
-        assert_eq!(messages.len(), 14, "one of every variant and branch");
+        assert_eq!(messages.len(), 15, "one of every variant and branch");
 
         for message in &messages {
             let envelope = encoded(message);
@@ -1360,6 +1408,10 @@ mod tests {
                 window: 0,
                 bitrate_kbps: 8_000,
             },
+            ControlMessage::RequestKeyframe {
+                window: 0,
+                stream: 9,
+            },
         ] {
             assert_eq!(
                 encode_control_message(&message),
@@ -1392,11 +1444,17 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_with_zero_size_or_fps_is_refused() {
-        let cases: [(&'static str, ClientProfile); 3] = [
+    fn a_profile_with_zero_codec_depth_size_fps_or_bitrate_is_refused() {
+        let cases: [(&'static str, ClientProfile); 6] = [
+            ("codec_id", profile_with(|profile| profile.codec_id = 0)),
+            ("bit_depth", profile_with(|profile| profile.bit_depth = 0)),
             ("width", profile_with(|profile| profile.width = 0)),
             ("height", profile_with(|profile| profile.height = 0)),
             ("fps", profile_with(|profile| profile.fps = 0)),
+            (
+                "initial_bitrate_kbps",
+                profile_with(|profile| profile.initial_bitrate_kbps = 0),
+            ),
         ];
 
         for (field, broken) in cases {
@@ -1708,6 +1766,36 @@ mod tests {
             })
             .is_ok(),
             "audio is one mix per session and carries no window"
+        );
+    }
+
+    #[test]
+    fn a_request_keyframe_needs_a_real_stream_and_window() {
+        assert_eq!(
+            encode_control_message(&ControlMessage::RequestKeyframe {
+                window: 7,
+                stream: 0,
+            }),
+            Err(WireError::ZeroStreamId),
+            "stream 0 names no stream to key"
+        );
+
+        let message = ControlMessage::RequestKeyframe {
+            window: 7,
+            stream: 9,
+        };
+        assert_eq!(message.kind(), KIND_REQUEST_KEYFRAME);
+        assert_eq!(round_trip(&message), message);
+
+        let envelope = encoded(&message);
+        let tlvs = read_tlvs(&envelope.body).expect("body is a TLV list");
+        assert_eq!(
+            find_tlv(&tlvs, TAG_MESSAGE_WINDOW),
+            Some(&7u64.to_le_bytes()[..])
+        );
+        assert_eq!(
+            find_tlv(&tlvs, TAG_MESSAGE_STREAM),
+            Some(&9u16.to_le_bytes()[..])
         );
     }
 

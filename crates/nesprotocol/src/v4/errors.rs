@@ -29,6 +29,16 @@ pub const ENCODE_FAILED: u16 = 0x0306;
 /// The client's wire version is not the one this build speaks.
 pub const UNSUPPORTED_WIRE_VERSION: u16 = 0x0307;
 
+/// A subscription arrived before the client's `Hello` was accepted.
+///
+/// The handshake is the client core's first message: it establishes the
+/// version and the profile a subscription is checked against. A subscribe that
+/// races ahead of it names nothing the host has agreed to.
+pub const HANDSHAKE_REQUIRED: u16 = 0x0308;
+
+/// A bitrate target of zero names no picture budget.
+pub const INVALID_BITRATE: u16 = 0x0309;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -46,6 +56,8 @@ mod tests {
             ENCODER_REFUSED,
             ENCODE_FAILED,
             UNSUPPORTED_WIRE_VERSION,
+            HANDSHAKE_REQUIRED,
+            INVALID_BITRATE,
         ];
         for (index, code) in codes.iter().enumerate() {
             assert!(

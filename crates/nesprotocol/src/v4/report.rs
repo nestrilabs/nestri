@@ -120,24 +120,29 @@ impl PathKind {
     }
 }
 
-/// What one stream delivered to the receiver over one sampling interval.
+/// What one stream delivered to the receiver since the stream was assigned.
 ///
 /// Every field is a count or a measured level. None is a target, a limit or a
 /// decision: `frames` and `bytes` say what arrived, `lost_packets` and
 /// `repaired_packets` say what did not and what FEC rebuilt, `queue_delay_us`
 /// and `rtt_us` say how the path behaved, and `decode_fps` says how much the
 /// client actually presented.
+///
+/// `frames` and `bytes` are **cumulative since the stream was assigned**, not
+/// per reporting interval. Building a report does not reset them, so a
+/// controller that wants a rate between two reports subtracts the earlier
+/// sample from the later one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StreamSample {
     /// Which stream these numbers are about. Never zero.
     pub stream_id: StreamId,
-    /// Frames delivered for this stream in the interval.
+    /// Frames delivered for this stream since it was assigned.
     pub frames: u64,
-    /// Payload bytes delivered for this stream in the interval.
+    /// Payload bytes delivered for this stream since it was assigned.
     pub bytes: u64,
-    /// Packets the receiver counted as lost in the interval.
+    /// Packets the receiver counted as lost since the stream was assigned.
     pub lost_packets: u64,
-    /// Lost packets FEC reconstructed in the interval.
+    /// Lost packets FEC reconstructed since the stream was assigned.
     pub repaired_packets: u64,
     /// Measured one-way queue delay, in microseconds.
     pub queue_delay_us: u32,
