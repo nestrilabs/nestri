@@ -265,6 +265,14 @@ impl<F: StoredFrame + 'static, B: EncodeBackend<F> + 'static> EncoderFactory
     fn layer_registered(&self, window: WindowId) -> bool {
         self.layer.codec_id(window).is_some()
     }
+
+    fn layer_entry(&self, window: WindowId) -> Option<(u16, CaptureFormat)> {
+        self.layer.layer_entry(window)
+    }
+
+    fn unregister_layer(&mut self, window: WindowId) -> bool {
+        self.layer.remove(window)
+    }
 }
 
 #[cfg(test)]

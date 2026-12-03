@@ -444,6 +444,14 @@ impl EncoderFactory for PreEncodedFactory {
     fn layer_registered(&self, window: WindowId) -> bool {
         self.codec_id(window).is_some()
     }
+
+    fn layer_entry(&self, window: WindowId) -> Option<(u16, CaptureFormat)> {
+        self.entries().get(&window).copied()
+    }
+
+    fn unregister_layer(&mut self, window: WindowId) -> bool {
+        self.remove(window)
+    }
 }
 
 /// One session's view of the layer's already-encoded output.

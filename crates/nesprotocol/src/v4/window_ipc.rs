@@ -431,6 +431,12 @@ pub enum WindowIpcError {
     #[error("window id 0 is not a window")]
     ZeroWindowId,
 
+    /// A layer binding field that names no picture: codec id 0, or a zero
+    /// width or height. A layer stream with no picture is not a smaller one;
+    /// it is an encoder the host would have to guess a decoder for.
+    #[error("window IPC layer stream {field} is zero; a layer stream names a picture")]
+    ZeroLayerField { field: &'static str },
+
     /// The nested [`WindowInfo`] record was refused. The control codec's own
     /// error is kept, so a title that is not UTF-8 or a zero field is named
     /// exactly as the control wire names it.
@@ -582,6 +588,7 @@ fn message_body(message: &WindowIpc) -> Result<Vec<u8>, WindowIpcError> {
             format,
         } => {
             check_window(*window)?;
+            check_layer_picture(format)?;
             let mut body = Vec::with_capacity(LAYER_STREAM_BODY_LEN);
             body.extend_from_slice(&window.to_le_bytes());
             body.extend_from_slice(&pid.to_le_bytes());
@@ -691,6 +698,7 @@ fn decode_body(kind: u8, body: &[u8]) -> Result<WindowIpc, WindowIpcError> {
                 bit_depth: body[26],
                 chroma: body[27],
             };
+            check_layer_picture(&format)?;
             Ok(WindowIpc::LayerStream {
                 window,
                 pid: u32_at(body, 8),
@@ -822,6 +830,24 @@ fn check_frame_fields(frame: &BufferFrame) -> Result<(), WindowIpcError> {
     }
     if frame.planes.iter().any(|plane| plane.stride == 0) {
         return Err(WindowIpcError::ZeroFrameField { field: "stride" });
+    }
+    Ok(())
+}
+
+/// A layer binding's picture must name a codec and an extent.
+///
+/// Zero is not a small picture: a codec id of 0 names no decoder, and a zero
+/// width or height has no rows to read. The encoder applies the same refusal as
+/// the decoder so this build cannot put a binding on the wire that its own
+/// reader would drop.
+fn check_layer_picture(format: &LayerFormat) -> Result<(), WindowIpcError> {
+    if format.codec_id == 0 {
+        return Err(WindowIpcError::ZeroLayerField { field: "codec id" });
+    }
+    for (field, value) in [("width", format.width), ("height", format.height)] {
+        if value == 0 {
+            return Err(WindowIpcError::ZeroLayerField { field });
+        }
     }
     Ok(())
 }
@@ -1870,6 +1896,45 @@ mod tests {
                 ..
             })
         ));
+
+        // A binding must name a codec and an extent: zero in any of them is a
+        // picture nothing can decode, refused by both directions.
+        for (codec_id, width, height, field) in [
+            (0u16, 1920u32, 1080u32, "codec id"),
+            (2, 0, 1080, "width"),
+            (2, 1920, 0, "height"),
+        ] {
+            let bad = WindowIpc::LayerStream {
+                window: 7,
+                pid: 4_242,
+                format: LayerFormat {
+                    codec_id,
+                    width,
+                    height,
+                    fps: 30,
+                    bit_depth: 8,
+                    chroma: 0,
+                },
+            };
+            assert_eq!(
+                encode_window_ipc(&bad),
+                Err(WindowIpcError::ZeroLayerField { field }),
+                "the sender refuses {field} 0"
+            );
+
+            let mut datagram = bytes.clone();
+            datagram[WINDOW_IPC_HEADER_LEN + 12..WINDOW_IPC_HEADER_LEN + 14]
+                .copy_from_slice(&codec_id.to_le_bytes());
+            datagram[WINDOW_IPC_HEADER_LEN + 16..WINDOW_IPC_HEADER_LEN + 20]
+                .copy_from_slice(&width.to_le_bytes());
+            datagram[WINDOW_IPC_HEADER_LEN + 20..WINDOW_IPC_HEADER_LEN + 24]
+                .copy_from_slice(&height.to_le_bytes());
+            assert_eq!(
+                decode_window_ipc(&datagram),
+                Err(WindowIpcError::ZeroLayerField { field }),
+                "the receiver refuses {field} 0"
+            );
+        }
     }
 
     #[test]

@@ -262,6 +262,12 @@ pub fn decode_layer_message(bytes: &[u8]) -> Option<LayerMessage> {
                 bit_depth: bytes[26],
                 chroma: bytes[27],
             };
+            // A picture has a codec, a width and a height. Zero in any of them
+            // names nothing a decoder could be attached to, so it is refused
+            // here rather than stored as a binding the hub must guess around.
+            if format.codec_id == 0 || format.width == 0 || format.height == 0 {
+                return None;
+            }
             Some(LayerMessage::Format(key, format))
         }
         _ => None,
@@ -540,6 +546,44 @@ mod tests {
         let mut no_surface = bytes.clone();
         no_surface[8..12].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(decode_layer_message(&no_surface), None);
+    }
+
+    /// A format must name a codec and a picture. Zero in any of those is not a
+    /// smaller picture — it is a binding with nothing behind it — so it is
+    /// refused, not stored.
+    #[test]
+    fn a_zero_codec_or_extent_is_refused() {
+        let key = LayerSurfaceKey {
+            kind: LayerSurfaceKind::Wayland,
+            id: 42,
+        };
+
+        for (codec_id, width, height) in [(0u16, 1920u32, 1080u32), (1, 0, 1080), (1, 1920, 0)] {
+            let bytes = encode_layer_message(&LayerMessage::Format(
+                key,
+                LayerFormat {
+                    codec_id,
+                    width,
+                    height,
+                    fps: 60,
+                    bit_depth: 8,
+                    chroma: 0,
+                },
+            ));
+            assert_eq!(
+                decode_layer_message(&bytes),
+                None,
+                "codec {codec_id}, {width}x{height} names no picture"
+            );
+        }
+
+        // The same fields, all non-zero, still decode: the refusals above are
+        // about the zero, not about the message shape.
+        let good = encode_layer_message(&LayerMessage::Format(key, format()));
+        assert_eq!(
+            decode_layer_message(&good),
+            Some(LayerMessage::Format(key, format()))
+        );
     }
 
     /// A message names its surface and its state without the reader having to

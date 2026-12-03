@@ -432,6 +432,20 @@ impl HostSession {
         self.factory.layer_registered(window)
     }
 
+    /// The codec and picture the factory holds for `window`, when it has one.
+    pub fn layer_entry(&self, window: WindowId) -> Option<(u16, CaptureFormat)> {
+        self.factory.layer_entry(window)
+    }
+
+    /// Drop the factory's layer entry for `window`.
+    ///
+    /// Called when the catalog closes the window, the layer binding goes away
+    /// or the compositor session ends, so `layer_registered` answers for a
+    /// window that can still produce rather than one that once did.
+    pub fn unregister_layer(&mut self, window: WindowId) -> bool {
+        self.factory.unregister_layer(window)
+    }
+
     /// Add a window, or replace one with the same id.
     ///
     /// Returns the catalog update for every connected client: `WindowOpened`

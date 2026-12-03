@@ -1728,7 +1728,8 @@ fn encoder_thread(
                         continue;
                     }
                     drop_encoder(&mut encoder_state, &mut pyro_state, &mut held);
-                    match PyroEncoder::new(pyro_ctx, key, settings.kbps, cfg.fps) {
+                    let layer = *ds.layer_surface.lock().unwrap();
+                    match PyroEncoder::new(pyro_ctx, key, settings.kbps, cfg.fps, layer) {
                         Ok(s) => {
                             init_failed_at = None;
                             last_init_error = None;
@@ -2019,7 +2020,13 @@ struct PyroEncoder {
 }
 
 impl PyroEncoder {
-    fn new(ctx: &nespyro::Context, key: PyroKey, kbps: u32, fps: u32) -> Result<Self, String> {
+    fn new(
+        ctx: &nespyro::Context,
+        key: PyroKey,
+        kbps: u32,
+        fps: u32,
+        layer: Option<LayerSurfaceKey>,
+    ) -> Result<Self, String> {
         let config = pyro_config(key, kbps, fps)?;
         log::info!(
             "(re)init PyroWave encoder: {}x{} {:?} {:?} {:?} → {:?}, {kbps} kbps, packets of {} bytes",
@@ -2037,6 +2044,10 @@ impl PyroEncoder {
         );
         let encoder = nespyro::Encoder::new(ctx.clone(), config)
             .map_err(|e| format!("nespyro::Encoder::new: {e}"))?;
+        // The encoder exists and produces frames from this key; the registry
+        // hears about it now, so a catalog that advertises the surface is
+        // describing the stream that actually runs.
+        announce_pyro_format(layer, &key, fps);
         Ok(Self { encoder, key })
     }
 }
@@ -2160,9 +2171,9 @@ fn chroma_id(pixel_format: PixelFormat) -> Option<u8> {
 /// Every field is the encoder's own construction argument: the codec it was
 /// built for, the extent its session is pinned to, the frame rate it was
 /// configured with, the component depth it writes and the chroma its pixel
-/// format names. `None` for a value this build cannot state — a frame rate that
-/// does not fit the wire, a codec with no v4 id, a chroma with no id — because
-/// the alternative is announcing a picture nobody produced.
+/// format names. `Err` names the field this build cannot state — a frame rate
+/// that does not fit the wire, a codec with no v4 id, a chroma with no id —
+/// because the alternative is announcing a picture nobody produced.
 fn announced_format(
     codec: Codec,
     width: u32,
@@ -2170,22 +2181,23 @@ fn announced_format(
     fps: u32,
     bit_depth: EncodeBitDepth,
     pixel_format: PixelFormat,
-) -> Option<LayerFormat> {
+) -> Result<LayerFormat, &'static str> {
     let codec_id = codec_id_from_ipc(match codec {
         Codec::H264 => CODEC_H264,
         Codec::H265 => CODEC_H265,
         Codec::AV1 => CODEC_AV1,
-    })?;
-    Some(LayerFormat {
+    })
+    .ok_or("the codec has no v4 id")?;
+    Ok(LayerFormat {
         codec_id,
         width,
         height,
-        fps: u16::try_from(fps).ok()?,
+        fps: u16::try_from(fps).map_err(|_| "the frame rate does not fit the wire's u16")?,
         bit_depth: match bit_depth {
             EncodeBitDepth::Eight => 8,
             EncodeBitDepth::Ten => 10,
         },
-        chroma: chroma_id(pixel_format)?,
+        chroma: chroma_id(pixel_format).ok_or("the pixel format has no chroma id")?,
     })
 }
 
@@ -2207,14 +2219,53 @@ fn announce_layer_format(
     let Some(key) = layer else {
         return;
     };
-    let Some(format) = announced_format(codec, width, height, fps, bit_depth, pixel_format) else {
-        log::debug!(
-            "layer ipc — {codec:?} {width}x{height}@{fps} {bit_depth:?} {pixel_format:?} has no \
-             registry format; the surface is not announced with a picture"
-        );
+    match announced_format(codec, width, height, fps, bit_depth, pixel_format) {
+        Ok(format) => crate::layer_ipc::announce(&LayerMessage::Format(key, format)),
+        Err(reason) => log::info!(
+            "layer ipc — {codec:?} {width}x{height}@{fps} {bit_depth:?} {pixel_format:?} cannot be \
+             announced: {reason}; the surface has no layer picture in the catalog"
+        ),
+    }
+}
+
+/// The picture a PyroWave encoder produces, as the registry's record.
+///
+/// `Err` names the one field the wire cannot carry (a frame rate past `u16`);
+/// every other value is the `PyroKey` the encoder was built with, so nothing is
+/// guessed from a profile.
+fn pyro_layer_format(key: &PyroKey, fps: u32) -> Result<LayerFormat, &'static str> {
+    Ok(LayerFormat {
+        codec_id: nesprotocol::v4::codec::CODEC_ID_PYROWAVE,
+        width: key.width,
+        height: key.height,
+        fps: u16::try_from(fps).map_err(|_| "the frame rate does not fit the wire's u16")?,
+        bit_depth: if key.ten_bit { 10 } else { 8 },
+        chroma: key.chroma,
+    })
+}
+
+/// Announce what the PyroWave encoder that just started produces.
+///
+/// PyroWave is the one codec whose frames do not come from
+/// [`PerFrameEncoder`]. Its settings are the `PyroKey` the encoder was built
+/// with — the full extent, the requested component depth and the chroma the
+/// packet format carries — so this states the same values the encoder was
+/// configured for, not a profile's. The host still refuses a PyroWave
+/// subscription; the announcement is what lets the catalog describe the
+/// surface honestly instead of silently having no layer source.
+fn announce_pyro_format(layer: Option<LayerSurfaceKey>, key: &PyroKey, fps: u32) {
+    let Some(key_surface) = layer else {
         return;
     };
-    crate::layer_ipc::announce(&LayerMessage::Format(key, format));
+    match pyro_layer_format(key, fps) {
+        Ok(format) => crate::layer_ipc::announce(&LayerMessage::Format(key_surface, format)),
+        Err(reason) => log::info!(
+            "layer ipc — PyroWave {}x{}@{fps} cannot be announced: {reason}; the surface has no \
+             layer picture in the catalog",
+            key.width,
+            key.height
+        ),
+    }
 }
 
 struct PerFrameEncoder {
@@ -5002,7 +5053,7 @@ mod announced_layer_format_tests {
                 EncodeBitDepth::Ten,
                 PixelFormat::Yuv444,
             ),
-            Some(LayerFormat {
+            Ok(LayerFormat {
                 codec_id: nesprotocol::v4::codec::CODEC_ID_H265,
                 width: 1280,
                 height: 720,
@@ -5022,7 +5073,7 @@ mod announced_layer_format_tests {
                 PixelFormat::Yuv420,
             )
             .map(|format| (format.codec_id, format.bit_depth, format.chroma)),
-            Some((nesprotocol::v4::codec::CODEC_ID_H264, 8, 0))
+            Ok((nesprotocol::v4::codec::CODEC_ID_H264, 8, 0))
         );
     }
 
@@ -5031,7 +5082,7 @@ mod announced_layer_format_tests {
     #[test]
     fn an_unnameable_picture_is_not_announced() {
         assert_eq!(chroma_id(PixelFormat::Yuv422), None);
-        assert_eq!(
+        assert!(
             announced_format(
                 Codec::H264,
                 1920,
@@ -5039,10 +5090,11 @@ mod announced_layer_format_tests {
                 60,
                 EncodeBitDepth::Eight,
                 PixelFormat::Yuv422,
-            ),
-            None
+            )
+            .is_err(),
+            "4:2:2 has no chroma id"
         );
-        assert_eq!(
+        assert!(
             announced_format(
                 Codec::H264,
                 1920,
@@ -5050,8 +5102,39 @@ mod announced_layer_format_tests {
                 u32::from(u16::MAX) + 1,
                 EncodeBitDepth::Eight,
                 PixelFormat::Yuv420,
-            ),
-            None
+            )
+            .is_err(),
+            "a frame rate past u16 has no wire form"
+        );
+    }
+
+    /// PyroWave's picture comes from the key its encoder was built with, not
+    /// from a profile: the full extent, the requested depth and that chroma.
+    #[test]
+    fn the_pyro_format_is_the_encoders_key() {
+        let key = PyroKey {
+            width: 2560,
+            height: 1440,
+            input_fmt: InputFormat::BGRA,
+            colorspace: VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+            ten_bit: true,
+            chroma: nesprotocol::pyrowave::CHROMA_420,
+            packet_size: 1_400,
+        };
+        assert_eq!(
+            pyro_layer_format(&key, 30),
+            Ok(LayerFormat {
+                codec_id: nesprotocol::v4::codec::CODEC_ID_PYROWAVE,
+                width: 2560,
+                height: 1440,
+                fps: 30,
+                bit_depth: 10,
+                chroma: nesprotocol::pyrowave::CHROMA_420,
+            })
+        );
+        assert!(
+            pyro_layer_format(&key, u32::from(u16::MAX) + 1).is_err(),
+            "a frame rate past u16 is not announced"
         );
     }
 }

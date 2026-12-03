@@ -137,6 +137,27 @@ pub trait EncoderFactory {
         let _ = window;
         false
     }
+
+    /// The codec and picture the layer entry for `window` currently holds.
+    ///
+    /// The host compares an incoming `LayerStream` with this before replacing
+    /// the entry: a changed picture replaces the window's slot, and a session
+    /// created on the old entry would read an empty cell forever. `None` for a
+    /// factory with no layer branch, or a window it has not been told about.
+    fn layer_entry(&self, window: WindowId) -> Option<(u16, CaptureFormat)> {
+        let _ = window;
+        None
+    }
+
+    /// Drop the layer entry for `window`, because its catalog entry or its
+    /// binding is gone.
+    ///
+    /// Returns whether an entry was removed. The default does nothing, for a
+    /// factory with no layer branch.
+    fn unregister_layer(&mut self, window: WindowId) -> bool {
+        let _ = window;
+        false
+    }
 }
 
 /// One concrete encoder, owned by exactly one client's session.
