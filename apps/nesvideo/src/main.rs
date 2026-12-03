@@ -26,6 +26,20 @@ struct Args {
     #[arg(long, conflicts_with = "from_file")]
     v4: bool,
 
+    /// Present this v4 catalog window, by id, instead of the primary hint.
+    ///
+    /// An id the host does not catalogue is an error; it is never silently
+    /// replaced by the primary window. Requires `--v4`.
+    #[arg(long, value_name = "ID", conflicts_with = "list_windows")]
+    window: Option<u64>,
+
+    /// Print the v4 host's window catalog, one entry per line, and exit.
+    ///
+    /// Connects, reads the catalog and closes without subscribing and without
+    /// starting a decoder. Requires `--v4` and `--ticket`.
+    #[arg(long)]
+    list_windows: bool,
+
     /// Replay an Annex-B elementary stream from disk instead of connecting.
     ///
     /// This is the deterministic input a measurement needs — a live stream is
@@ -140,14 +154,32 @@ struct Args {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let args = Args::parse();
+
+    // `--list-windows` prints data on stdout, so its logs go to stderr and a
+    // caller can read the catalog without filtering trace lines out of it. The
+    // interactive path keeps the subscriber's default writer.
+    let filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+    };
+    if args.list_windows {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter())
+            .with_writer(std::io::stderr)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter()).init();
+    }
+
+    // `--window` and `--list-windows` are selections in a v4 catalog; without
+    // `--v4` there is no catalog to select from.
+    if !args.v4 && (args.window.is_some() || args.list_windows) {
+        bail!("--window and --list-windows select a v4 catalog window; pass --v4");
+    }
+    if args.window == Some(0) {
+        bail!("window 0 is not a v4 window id: ids start at 1");
+    }
 
     // The v4 slice has no depth, chroma or frame-dump path: the profile is
     // fixed 8-bit 4:2:0 and there is no file source behind it. Accepting these
@@ -165,10 +197,10 @@ fn main() -> Result<()> {
     }
 
     let source = if args.v4 {
-        let Some(ticket) = args.ticket else {
+        let Some(ticket) = args.ticket.as_deref() else {
             bail!("--v4 needs --ticket: the v4 host is reached the same way a v2 one is");
         };
-        let ticket = nesclient::NestriTicket::decode(&ticket).ok_or_else(|| {
+        let ticket = nesclient::NestriTicket::decode(ticket).ok_or_else(|| {
             anyhow::anyhow!("that is not a Nestri ticket: it should start with \"nestri:\"")
         })?;
         let codec = match args.codec.as_deref() {
@@ -185,12 +217,90 @@ fn main() -> Result<()> {
             ),
             Some(other) => bail!("unknown codec `{other}`"),
         };
+        let bitrate_kbps = args
+            .bitrate_kbps
+            .unwrap_or(nesvideo::v4::V4_DEFAULT_BITRATE_KBPS);
+
+        // Discovery is its own connection because a v4 profile is fixed at the
+        // handshake; the streaming connection has to greet the host at the
+        // chosen window's buffer size. `--list-windows` needs only this half.
+        let discovery = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let catalog =
+            discovery.block_on(nesvideo::v4::fetch_catalog(&ticket, codec, bitrate_kbps))?;
+        // The streaming connection must not compete with discovery's worker
+        // threads or the host's one-client-at-a-time accept loop.
+        drop(discovery);
+
+        if args.list_windows {
+            if catalog.is_empty() {
+                tracing::warn!("the v4 host's window catalog is empty");
+            }
+            for info in &catalog {
+                println!("{}", nesvideo::v4::window_line(info));
+            }
+            return Ok(());
+        }
+
+        let chosen = nesvideo::v4::choose_window(&catalog, args.window);
+        if let Some(requested) = args.window
+            && chosen.is_none()
+        {
+            let ids = if catalog.is_empty() {
+                "none".to_owned()
+            } else {
+                catalog
+                    .iter()
+                    .map(|info| info.id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            bail!(
+                "window {requested} is not in the host's catalog; {} window(s) available: {ids}",
+                catalog.len()
+            );
+        }
+        match chosen {
+            Some(window) => {
+                let info = catalog
+                    .iter()
+                    .find(|info| info.id == window)
+                    .expect("choose_window returned a catalogued id");
+                tracing::info!(
+                    window,
+                    width = info.width,
+                    height = info.height,
+                    title = %info.title,
+                    "v4 window selected from the host catalog"
+                );
+            }
+            None if catalog.is_empty() => {
+                tracing::warn!(
+                    "the v4 host's window catalog is empty; the window will stay open without a subscription"
+                );
+            }
+            None => {
+                tracing::warn!(
+                    "the v4 host's catalog has no primary window; pass --window to select one; the window will stay open without a subscription"
+                );
+            }
+        }
+        let window_size = chosen.and_then(|window| {
+            catalog
+                .iter()
+                .find(|info| info.id == window)
+                .map(|info| (info.width, info.height))
+        });
+
         nesvideo::Source::V4(nesvideo::v4::V4SessionConfig {
             ticket,
             codec,
-            bitrate_kbps: args
-                .bitrate_kbps
-                .unwrap_or(nesvideo::v4::V4_DEFAULT_BITRATE_KBPS),
+            bitrate_kbps,
+            window: chosen,
+            window_explicit: args.window.is_some(),
+            window_size,
         })
     } else {
         match (args.ticket, args.from_file) {

@@ -1,4 +1,5 @@
-//! `nesvideo --v4`: one window, presented from the v4 client transport.
+//! `nesvideo --v4`: one selected window, presented from the v4 client
+//! transport.
 //!
 //! The v2 path in [`crate`] receives reassembled access units from
 //! `nesclient::spawn_receiver`; the v4 path owns its own transport. This module
@@ -6,11 +7,15 @@
 //! already owns, and adds a v4 session driver beside the v2 receiver rather
 //! than a second decoder stack.
 //!
-//! Plan 2A is one client, one window. The window id is a constant because the
-//! host's catalog has one synthetic window; selection, the profile and the
-//! stream assignment still go through the v4 session state machine.
+//! Plan 2B is one client and a real multi-window catalog, but still one
+//! presented window. The catalog is discovered before the streaming connection
+//! is opened, because a v4 profile is fixed at the handshake and must match the
+//! chosen window's committed buffer size. `--list-windows` prints that catalog
+//! and exits without subscribing; an explicit `--window` wins over the host's
+//! primary hint, and an explicit id the host does not catalogue is an error
+//! rather than a silent fallback.
 //!
-//! No audio, overlay or lobby here: those are the v2 slice's, and 2A's host
+//! No audio, overlay or lobby here: those are the v2 slice's, and 2B's host
 //! sends video only. The decoder is the same [`nesrecon::spawn_video_decode`]
 //! the v2 path uses, so the picture pipeline and its counters are not forked.
 
@@ -19,33 +24,47 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use nesclient::NestriTicket;
-use nesclient::v4::{ClientOutput, ClientSession, HostRefusal, V4Client, V4Event};
+use nesclient::v4::{ClientInput, ClientOutput, ClientSession, HostRefusal, V4Client, V4Event};
 use nesprotocol::v4::codec::{CODEC_ID_AV1, CODEC_ID_H264, CODEC_ID_H265, CODEC_ID_PYROWAVE};
-use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile};
+use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile, ControlMessage, WindowInfo};
+use nesprotocol::v4::errors::CAPTURE_UNAVAILABLE;
 use nesprotocol::v4::ids::{StreamId, WindowId};
 use nesprotocol::v4::media::{FEC_EXT_TAG, MediaHeader, StreamDescriptor};
-use nesprotocol::v4::wire::{find_tlv, read_tlvs};
+use nesprotocol::v4::wire::{encode_envelope, find_tlv, read_tlvs};
 use nesrecon::VideoCodec;
 use tokio::sync::mpsc;
 use winit::window::Window;
 
 use crate::NestriApp;
 
-/// The one window this slice presents. The 2A host publishes a synthetic
-/// catalog with exactly this id.
+/// Plan 2A's synthetic window id. 2B selects from the real catalog; this stays
+/// for the layer host's one-window tests and as the fallback when a caller has
+/// no catalog entry.
 pub const V4_WINDOW: WindowId = 1;
 
-/// The profile's decode geometry, fixed for 2A.
+/// The profile's default decode geometry when no catalog window is selected.
 ///
-/// The client decodes at the host's capture size; negotiation is one shot and
-/// stays for the session. A profile with a zero width, height or frame rate is
-/// refused by the host as invalid, so these are named here rather than defaulted
-/// to zero.
+/// A profile with a zero width, height or frame rate is refused by the host as
+/// invalid, so these are named here rather than defaulted to zero. A selected
+/// window's committed buffer size replaces them.
 const V4_WIDTH: u32 = 1920;
 const V4_HEIGHT: u32 = 1080;
 const V4_FPS: u16 = 60;
+
+/// How long the catalog may stay quiet before it is treated as complete.
+///
+/// The host writes every catalog entry in one burst after the hello, so the
+/// first gap after a catalog message is the end of the snapshot. A quiet gap is
+/// what makes an empty catalog distinguishable from one that has not started.
+const CATALOG_QUIET: Duration = Duration::from_millis(250);
+
+/// How long to wait for the first catalog message at all.
+///
+/// A host with no windows sends nothing after the hello; without this bound
+/// `--list-windows` would wait forever for an entry that does not exist.
+const CATALOG_WAIT: Duration = Duration::from_secs(3);
 
 /// The encoder default the v2 client offers when no bitrate is named.
 pub const V4_DEFAULT_BITRATE_KBPS: u32 = 10_000;
@@ -67,6 +86,16 @@ pub struct V4SessionConfig {
     pub codec: VideoCodec,
     /// The initial bitrate target, in kbit/s.
     pub bitrate_kbps: u32,
+    /// The catalog window this run presents, or `None` when the host has no
+    /// primary hint and the user did not name one.
+    pub window: Option<WindowId>,
+    /// Whether `window` came from `--window` rather than the host's primary
+    /// hint. It decides what a close does: an explicit window ends the run,
+    /// while a followed primary may move.
+    pub window_explicit: bool,
+    /// The chosen window's committed buffer size, used for the negotiated
+    /// profile. `None` keeps the default geometry.
+    pub window_size: Option<(u32, u32)>,
 }
 
 /// The running v4 session, kept so shutdown can stop it.
@@ -142,11 +171,21 @@ fn keyframe_request(window: WindowId, stream: Option<StreamId>) -> Option<Client
 
 /// The profile a v4 session negotiates, once, for the whole session.
 ///
-/// 2A is 8-bit 4:2:0 at the host's capture size. PyroWave is refused here as
-/// well as on the host: the v4 host rejects that profile until v4 PyroWave
-/// framing and a v4 PyroWave decoder exist, and a client that selected it would
-/// only get a typed refusal and a black window.
+/// 2B is 8-bit 4:2:0 at the selected window's committed buffer size. PyroWave
+/// is refused here as well as on the host: the v4 host rejects that profile
+/// until v4 PyroWave framing and a v4 PyroWave decoder exist, and a client that
+/// selected it would only get a typed refusal and a black window.
 fn profile_for(config: &V4SessionConfig) -> anyhow::Result<ClientProfile> {
+    let (width, height) = config.window_size.unwrap_or((V4_WIDTH, V4_HEIGHT));
+    profile_at(config, width, height)
+}
+
+/// [`profile_for`] at an explicit picture size.
+///
+/// A selected window's `WindowChanged` carries its new committed buffer size;
+/// the host retires the old session and expects a subscribe at that size, so
+/// the profile is rebuilt rather than carried across the change.
+fn profile_at(config: &V4SessionConfig, width: u32, height: u32) -> anyhow::Result<ClientProfile> {
     if config.codec == VideoCodec::PyroWave {
         bail!(
             "--v4 cannot select PyroWave: the v4 host refuses that profile until \
@@ -156,17 +195,190 @@ fn profile_for(config: &V4SessionConfig) -> anyhow::Result<ClientProfile> {
     if config.bitrate_kbps == 0 {
         bail!("a v4 bitrate target of zero names no budget");
     }
+    if width == 0 || height == 0 {
+        bail!(
+            "the selected v4 window has no picture size ({width}x{height}); \
+             the host catalog has not committed a buffer for it"
+        );
+    }
     Ok(ClientProfile {
         codec_id: v4_id_from_codec(config.codec),
         bit_depth: 8,
         chroma: 0,
-        width: V4_WIDTH,
-        height: V4_HEIGHT,
+        width,
+        height,
         fps: V4_FPS,
         initial_bitrate_kbps: config.bitrate_kbps,
         // One mix per session; a stereo device is the smallest honest answer.
         audio_layouts: AUDIO_LAYOUT_STEREO,
     })
+}
+
+/// Choose the window this run presents.
+///
+/// An explicit id is the caller's choice and is returned only when the catalog
+/// actually contains it: a missing explicit window is an error for the caller,
+/// never an invitation to fall back to the primary hint. Without one, the
+/// host's primary entry is the default; a catalog with no primary selects
+/// nothing rather than guessing.
+pub fn choose_window(catalog: &[WindowInfo], requested: Option<WindowId>) -> Option<WindowId> {
+    match requested {
+        Some(window) => catalog
+            .iter()
+            .any(|info| info.id == window)
+            .then_some(window),
+        None => catalog.iter().find(|info| info.primary).map(|info| info.id),
+    }
+}
+
+/// Select a catalog window and write its subscribe.
+///
+/// Selection is intent, not a round trip: the core emits the subscribe now if
+/// the window is already in its catalog, and otherwise when its `WindowOpened`
+/// arrives. Either way the transport writes the same control frame.
+pub async fn select_window(client: &mut V4Client, window: WindowId) -> anyhow::Result<()> {
+    let outputs = client.session.select(window);
+    if outputs.is_empty() {
+        return Ok(());
+    }
+    client.send(outputs).await
+}
+
+/// Read the host's catalog and leave the connection.
+///
+/// This is the discovery half of a selection, and the whole of
+/// `--list-windows`: the client says hello, reads the catalog burst the host
+/// replays, and closes without subscribing and without starting a decoder. A
+/// separate connection is deliberate — a v4 profile is fixed at the handshake,
+/// and the streaming connection must greet the host with the chosen window's
+/// committed buffer size.
+pub async fn fetch_catalog(
+    ticket: &NestriTicket,
+    codec: VideoCodec,
+    bitrate_kbps: u32,
+) -> anyhow::Result<Vec<WindowInfo>> {
+    let config = V4SessionConfig {
+        ticket: ticket.clone(),
+        codec,
+        bitrate_kbps,
+        window: None,
+        window_explicit: false,
+        window_size: None,
+    };
+    let profile = profile_for(&config)?;
+    let mut client = V4Client::connect(ticket, profile)
+        .await
+        .context("could not read the v4 host's window catalog")?;
+    let settled = settle_catalog(&mut client).await;
+    let entries = client.session.catalog().iter().cloned();
+    let mut entries: Vec<WindowInfo> = entries.collect();
+    entries.sort_by_key(|info| info.id);
+    client.close().await;
+    settled?;
+    Ok(entries)
+}
+
+/// Wait for the host's catalog snapshot to finish arriving.
+///
+/// The host replays every open window immediately after the accepted hello and
+/// sends nothing to mark the end, so the end is a quiet gap after the first
+/// catalog message. A host with no windows never starts a burst; [`CATALOG_WAIT`]
+/// bounds that case so listing an empty catalog still exits.
+async fn settle_catalog(client: &mut V4Client) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + CATALOG_WAIT;
+    let mut saw_catalog = false;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        let wait = if saw_catalog {
+            CATALOG_QUIET.min(deadline - now)
+        } else {
+            deadline - now
+        };
+        match tokio::time::timeout(wait, client.next()).await {
+            Ok(Ok(V4Event::Catalog(_))) => saw_catalog = true,
+            // The host closed while the catalog was being read. What arrived is
+            // the catalog; the caller can report an empty one honestly.
+            Ok(Ok(V4Event::Closed)) => return Ok(()),
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => return Err(error),
+            // Quiet after a catalog message, or no catalog at all by the
+            // deadline: either way the snapshot this connection will give us is
+            // what the session already holds.
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
+/// One line per catalog entry, for `--list-windows`.
+///
+/// Control characters are flattened so a title can never break the one-line
+/// contract; tabs and quotes are not interpreted by a terminal that reads this
+/// output.
+pub fn window_line(info: &WindowInfo) -> String {
+    let title = flatten(&info.title);
+    let app = info
+        .app_id
+        .as_deref()
+        .map(flatten)
+        .unwrap_or_else(|| "-".to_owned());
+    format!(
+        "id={id} title=\"{title}\" app={app} role={role:?} size={width}x{height} \
+         primary={primary} focused={focused} fullscreen={fullscreen} \
+         sources=0x{sources:02x} overlays={overlays}",
+        id = info.id,
+        role = info.role,
+        width = info.width,
+        height = info.height,
+        primary = info.primary,
+        focused = info.focused,
+        fullscreen = info.fullscreen,
+        sources = info.sources.bits(),
+        overlays = info.has_overlays,
+    )
+}
+
+/// Replace control characters with spaces, keeping the line one line.
+fn flatten(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+/// Rebuild the session's catalog and selection at a new profile.
+///
+/// A `ClientSession`'s profile is fixed for its lifetime, and the host ties the
+/// negotiated profile to the handshake. A window that commits a new buffer size
+/// retires the host's session and expects a subscribe at the new size, so this
+/// copies the catalog into a fresh session (the same metadata the host already
+/// sent), selects the window again and replaces the old view. The wire hello is
+/// untouched; this never greets the host twice.
+fn reselect_at(
+    session: &mut ClientSession,
+    catalog: &[WindowInfo],
+    profile: ClientProfile,
+    window: WindowId,
+) -> anyhow::Result<Vec<ClientOutput>> {
+    let mut fresh = ClientSession::new(profile);
+    for info in catalog {
+        let envelope = ControlMessage::WindowOpened(info.clone()).encode()?;
+        let mut bytes = Vec::new();
+        encode_envelope(&mut bytes, &envelope)?;
+        fresh
+            .handle(ClientInput::ControlBytes(bytes))
+            .context("replaying the catalog into a resized session")?;
+    }
+    let outputs = fresh.select(window);
+    *session = fresh;
+    Ok(outputs)
 }
 
 /// Whether `a` is newer than `b` in wrapping `frame_seq` space.
@@ -179,19 +391,26 @@ fn is_newer(a: u32, b: u32) -> bool {
     a.wrapping_sub(b) as i32 > 0
 }
 
-/// Whether a host refusal means this one-window slice can never show a picture.
+/// Whether a host refusal means this presented window can never show a picture.
 ///
 /// A refusal tied to the selected window ends it: the host will send no frames
 /// for a subscription it just retired, so waiting is a black window forever.
 /// A handshake refusal names no window (there was none to name) but retires the
 /// session just the same. A refusal of something else — an impossible bitrate,
 /// say — leaves the route alone and is only logged.
-fn refusal_closes_window(status: Option<&HostRefusal>) -> bool {
+fn refusal_closes_window(status: Option<&HostRefusal>, selected: Option<WindowId>) -> bool {
     let Some(status) = status else {
         return false;
     };
+    // A catalogued window the compositor has no complete buffer for is a
+    // retryable state, not the end of the presentation: the window stays open
+    // and can be subscribed again when a buffer appears. Closing here would
+    // turn an unmap or an import failure into a dead client.
+    if status.refusal.code() == CAPTURE_UNAVAILABLE {
+        return false;
+    }
     match status.window {
-        Some(window) => window == V4_WINDOW,
+        Some(window) => selected == Some(window),
         None => status.refusal.retires_subscription(),
     }
 }
@@ -200,9 +419,12 @@ fn refusal_closes_window(status: Option<&HostRefusal>) -> bool {
 ///
 /// Kept separate from the logging in [`notice_refusal`] so the decision and the
 /// text handed to the caller are the same function the test exercises.
-fn refusal_close_message(status: Option<&HostRefusal>) -> Option<String> {
+fn refusal_close_message(
+    status: Option<&HostRefusal>,
+    selected: Option<WindowId>,
+) -> Option<String> {
     let status = status?;
-    refusal_closes_window(Some(status)).then(|| status.message.clone())
+    refusal_closes_window(Some(status), selected).then(|| status.message.clone())
 }
 
 /// Notice a refusal the session has not reported before.
@@ -211,13 +433,17 @@ fn refusal_close_message(status: Option<&HostRefusal>) -> Option<String> {
 /// it as the reason; a refusal that leaves the route alone is logged here and
 /// `None` is returned. `seen` is the previous value, so an unchanged status is
 /// not reported again on every poll.
-fn notice_refusal(session: &ClientSession, seen: &mut Option<HostRefusal>) -> Option<String> {
+fn notice_refusal(
+    session: &ClientSession,
+    seen: &mut Option<HostRefusal>,
+    selected: Option<WindowId>,
+) -> Option<String> {
     let status = session.last_status()?;
     if seen.as_ref().is_some_and(|previous| previous == status) {
         return None;
     }
     *seen = Some(status.clone());
-    let message = refusal_close_message(Some(status));
+    let message = refusal_close_message(Some(status), selected);
     if message.is_none() {
         tracing::warn!(
             code = status.refusal.code(),
@@ -401,6 +627,7 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
         bail!("--v4 needs the renderer to have been created");
     };
     let profile = profile_for(&config)?;
+    let selected = config.window;
     let ticket = config.ticket.clone();
 
     // The decoder's input is whole access units, exactly as the v2 receiver's
@@ -434,6 +661,7 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
     let task = app._runtime.spawn(run_session(
         ticket,
         profile,
+        config.clone(),
         encoded_video_tx,
         idr_rx,
         stop,
@@ -441,7 +669,10 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
         decode_counts,
     ));
 
-    *app.stream_codec.blocking_lock() = Some(format!("{} (v4)", codec_name(config.codec)));
+    *app.stream_codec.blocking_lock() = Some(match selected {
+        Some(window) => format!("{} (v4 window {window})", codec_name(config.codec)),
+        None => format!("{} (v4, no window)", codec_name(config.codec)),
+    });
     if let Some(previous) = app.video_decode_handle.take() {
         previous.stop();
     }
@@ -450,7 +681,7 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
     tracing::info!(
         codec = codec_name(config.codec),
         kbps = config.bitrate_kbps,
-        window = V4_WINDOW,
+        window = selected,
         "v4 session starting"
     );
     Ok(())
@@ -492,9 +723,14 @@ impl Counters {
     /// frames the decoder published, from the decoder's own counter. The two
     /// differ by frames still being reassembled, frames refused by the decoder
     /// channel when it is behind, and units the decoder discarded.
-    fn log(&mut self, session: &ClientSession, decode: &nesrecon::FrameCounts) {
-        let stream = session
-            .subscription(V4_WINDOW)
+    fn log(
+        &mut self,
+        session: &ClientSession,
+        decode: &nesrecon::FrameCounts,
+        selected: Option<WindowId>,
+    ) {
+        let stream = selected
+            .and_then(|window| session.subscription(window))
             .and_then(|subscription| subscription.stream);
         let (datagrams, bytes, frames) = stream
             .and_then(|stream| session.stream(stream))
@@ -540,10 +776,12 @@ impl Counters {
 ///
 /// Control flows one way and media the other: the transport owns the wire, the
 /// session owns selection and assignment, and this loop is the only place they
-/// meet. A decoder keyframe request is the only control this slice originates.
+/// meet. Selection, a re-selection after a resize or close, and a decoder
+/// keyframe request are the control this slice originates.
 async fn run_session(
     ticket: NestriTicket,
     profile: ClientProfile,
+    config: V4SessionConfig,
     encoded_tx: mpsc::Sender<(Vec<u8>, VideoCodec)>,
     mut idr_rx: mpsc::Receiver<()>,
     app_stop: Arc<AtomicBool>,
@@ -560,21 +798,32 @@ async fn run_session(
         }
     };
 
+    let explicit = config.window_explicit;
+    let mut selected = config.window;
     let mut last_status: Option<HostRefusal> = None;
 
     // Selection is intent, not a round trip: if the catalog has not arrived yet
     // the core emits the subscribe when the window opens, and the transport
-    // writes it. The hello went out inside `connect`.
-    let outputs = client.session.select(V4_WINDOW);
-    if !outputs.is_empty()
-        && let Err(error) = client.send(outputs).await
-    {
-        tracing::error!("v4 subscribe: {error:#}");
-        app_stop.store(true, Ordering::SeqCst);
-        window.request_redraw();
-        return;
+    // writes it. The hello went out inside `connect`, at the size the discovery
+    // connection found for this window.
+    match selected {
+        Some(selected_window) => {
+            if let Err(error) = select_window(&mut client, selected_window).await {
+                tracing::error!("v4 subscribe: {error:#}");
+                app_stop.store(true, Ordering::SeqCst);
+                window.request_redraw();
+                return;
+            }
+            tracing::info!(window = selected_window, "v4 window selected");
+        }
+        // The brief's no-primary case: the window stays open, and nothing is
+        // subscribed. A later catalog change is reported but cannot invent a
+        // selection the user did not make.
+        None => tracing::warn!(
+            "the host's catalog has no primary window; leaving the window open without a subscription"
+        ),
     }
-    if let Some(message) = notice_refusal(&client.session, &mut last_status) {
+    if let Some(message) = notice_refusal(&client.session, &mut last_status, selected) {
         tracing::error!(
             message = %message,
             "the v4 host refused the subscription; closing the window"
@@ -615,7 +864,7 @@ async fn run_session(
         }
         tokio::select! {
             _ = status_tick.tick() => {
-                if let Some(message) = notice_refusal(&client.session, &mut last_status) {
+                if let Some(message) = notice_refusal(&client.session, &mut last_status, selected) {
                     tracing::error!(
                         message = %message,
                         "the v4 host refused the window; closing"
@@ -624,24 +873,24 @@ async fn run_session(
                 }
             }
             _ = counters_tick.tick() => {
-                counters.log(&client.session, &decode_counts);
+                counters.log(&client.session, &decode_counts, selected);
             }
             idr = idr_rx.recv() => {
                 if idr.is_none() {
                     tracing::info!("the v4 decoder is gone; ending the session");
                     break 'session;
                 }
-                let stream = client
-                    .session
-                    .subscription(V4_WINDOW)
+                let stream = selected
+                    .and_then(|window| client.session.subscription(window))
                     .and_then(|subscription| subscription.stream);
-                if let Some(output) = keyframe_request(V4_WINDOW, stream)
+                if let Some(selected_window) = selected
+                    && let Some(output) = keyframe_request(selected_window, stream)
                     && let Err(error) = client.send(vec![output]).await
                 {
                     tracing::warn!("v4 keyframe request: {error:#}");
                     break 'session;
                 }
-                if let Some(message) = notice_refusal(&client.session, &mut last_status) {
+                if let Some(message) = notice_refusal(&client.session, &mut last_status, selected) {
                     tracing::error!(
                         message = %message,
                         "the v4 host refused the window; closing"
@@ -650,7 +899,7 @@ async fn run_session(
                 }
             }
             event = client.next() => {
-                if let Some(message) = notice_refusal(&client.session, &mut last_status) {
+                if let Some(message) = notice_refusal(&client.session, &mut last_status, selected) {
                     tracing::error!(
                         message = %message,
                         "the v4 host refused the window; closing"
@@ -720,7 +969,117 @@ async fn run_session(
                             }
                         }
                     }
-                    // 2A has no audio; a datagram for it is not this slice's.
+                    Ok(V4Event::Catalog(message)) => match message {
+                        // A resize is a new picture size for the window this
+                        // client is presenting. The host has already retired the
+                        // old session; re-subscribe at the new size so the next
+                        // assignment matches the buffer that produced the change.
+                        ControlMessage::WindowChanged(info) if selected == Some(info.id) => {
+                            let current = client.session.profile().clone();
+                            if current.width != info.width || current.height != info.height {
+                                let resized = match profile_at(&config, info.width, info.height) {
+                                    Ok(profile) => profile,
+                                    Err(error) => {
+                                        tracing::error!(window = info.id, "v4 resize: {error:#}");
+                                        break 'session;
+                                    }
+                                };
+                                let catalog: Vec<WindowInfo> =
+                                    client.session.catalog().iter().cloned().collect();
+                                match reselect_at(&mut client.session, &catalog, resized, info.id) {
+                                    Ok(outputs) => {
+                                        if let Err(error) = client.send(outputs).await {
+                                            tracing::error!("v4 resize subscribe: {error:#}");
+                                            break 'session;
+                                        }
+                                        tracing::info!(
+                                            window = info.id,
+                                            width = info.width,
+                                            height = info.height,
+                                            "the selected window resized; re-subscribed at the new buffer size"
+                                        );
+                                        assembler = FrameAssembler::default();
+                                        announced_stream = None;
+                                        fec_shaped_streams.clear();
+                                        skipped_streams.clear();
+                                        last_status = None;
+                                    }
+                                    Err(error) => {
+                                        tracing::error!("v4 resize: {error:#}");
+                                        break 'session;
+                                    }
+                                }
+                            } else {
+                                tracing::debug!(
+                                    window = info.id,
+                                    "the selected window's metadata changed; its picture size did not"
+                                );
+                            }
+                        }
+                        // A closed selected window ends this stream. With an
+                        // explicit `--window`, the user asked for that window
+                        // and only that window, so the run exits. Without one,
+                        // follow the host's new primary hint if it has one.
+                        ControlMessage::WindowClosed(id) if selected == Some(id) => {
+                            tracing::warn!(window = id, "the selected window closed");
+                            if explicit {
+                                break 'session;
+                            }
+                            let catalog: Vec<WindowInfo> =
+                                client.session.catalog().iter().cloned().collect();
+                            match choose_window(&catalog, None) {
+                                Some(next) => {
+                                    let Some(next_info) =
+                                        catalog.iter().find(|info| info.id == next)
+                                    else {
+                                        tracing::error!(
+                                            window = next,
+                                            "the new primary window is not in the catalog"
+                                        );
+                                        break 'session;
+                                    };
+                                    let resized =
+                                        match profile_at(&config, next_info.width, next_info.height) {
+                                            Ok(profile) => profile,
+                                            Err(error) => {
+                                                tracing::error!("v4 re-select: {error:#}");
+                                                break 'session;
+                                            }
+                                        };
+                                    match reselect_at(&mut client.session, &catalog, resized, next) {
+                                        Ok(outputs) => {
+                                            if let Err(error) = client.send(outputs).await {
+                                                tracing::error!(
+                                                    "v4 re-select subscribe: {error:#}"
+                                                );
+                                                break 'session;
+                                            }
+                                            selected = Some(next);
+                                            tracing::info!(
+                                                window = next,
+                                                "re-selected the host's primary window"
+                                            );
+                                            assembler = FrameAssembler::default();
+                                            announced_stream = None;
+                                            fec_shaped_streams.clear();
+                                            skipped_streams.clear();
+                                            last_status = None;
+                                        }
+                                        Err(error) => {
+                                            tracing::error!("v4 re-select: {error:#}");
+                                            break 'session;
+                                        }
+                                    }
+                                }
+                                None => {
+                                    tracing::warn!("no primary window remains; closing");
+                                    break 'session;
+                                }
+                            }
+                        }
+                        other => tracing::debug!(?other, "v4 catalog event"),
+                    },
+                    // 2B has no audio; a datagram for it is not this slice's.
                     Ok(V4Event::Audio { .. }) => {}
                     Ok(V4Event::Closed) => {
                         tracing::info!("the v4 session closed by the host");
@@ -790,6 +1149,51 @@ mod tests {
             .streams
             .values()
             .all(|state| state.in_flight.is_none())
+    }
+
+    fn catalog_window(id: WindowId, primary: bool) -> WindowInfo {
+        WindowInfo {
+            id,
+            title: format!("window {id}"),
+            app_id: None,
+            role: nesprotocol::v4::control::WindowRole::Regular,
+            width: 1280,
+            height: 720,
+            focused: false,
+            fullscreen: false,
+            primary,
+            sources: nesprotocol::v4::control::CaptureSources::COMPOSITOR,
+            has_overlays: false,
+        }
+    }
+
+    /// An explicit choice is the caller's, even when another window carries the
+    /// host's primary hint.
+    #[test]
+    fn an_explicit_window_wins_over_the_primary_hint() {
+        let catalog = vec![catalog_window(10, true), catalog_window(7, false)];
+        assert_eq!(choose_window(&catalog, Some(7)), Some(7));
+    }
+
+    /// An explicit id the host did not catalogue is never replaced by the
+    /// primary: the caller must be told its window is not there.
+    #[test]
+    fn an_explicit_window_missing_from_the_catalog_selects_nothing() {
+        let catalog = vec![catalog_window(10, true)];
+        assert_eq!(choose_window(&catalog, Some(9)), None);
+    }
+
+    /// With no explicit id, only the primary hint can choose a window. An empty
+    /// catalog or a catalog with no primary selects nothing.
+    #[test]
+    fn no_primary_and_no_explicit_window_selects_nothing() {
+        assert_eq!(choose_window(&[], None), None);
+        assert_eq!(choose_window(&[catalog_window(10, false)], None), None);
+        assert_eq!(
+            choose_window(&[catalog_window(10, false), catalog_window(11, true)], None),
+            Some(11),
+            "the primary entry is selected when there is one"
+        );
     }
 
     #[test]
@@ -944,9 +1348,9 @@ mod tests {
             message: "the layer encodes H.264; the profile asked for H.265".to_owned(),
             window: Some(V4_WINDOW),
         };
-        assert!(refusal_closes_window(Some(&refused)));
+        assert!(refusal_closes_window(Some(&refused), Some(V4_WINDOW)));
         assert_eq!(
-            refusal_close_message(Some(&refused)),
+            refusal_close_message(Some(&refused), Some(V4_WINDOW)),
             Some(refused.message.clone()),
             "the message is what the window is closed with"
         );
@@ -956,7 +1360,7 @@ mod tests {
             message: "no such window".to_owned(),
             window: Some(2),
         };
-        assert!(!refusal_closes_window(Some(&other_window)));
+        assert!(!refusal_closes_window(Some(&other_window), Some(V4_WINDOW)));
 
         // A handshake refusal names no window because there was none, but the
         // session is over all the same.
@@ -965,7 +1369,7 @@ mod tests {
             message: "wire version 9 is not this host's".to_owned(),
             window: None,
         };
-        assert!(refusal_closes_window(Some(&handshake)));
+        assert!(refusal_closes_window(Some(&handshake), Some(V4_WINDOW)));
 
         // A refusal that leaves the route working does not close anything.
         let retarget = HostRefusal {
@@ -973,7 +1377,23 @@ mod tests {
             message: "zero is not a bitrate".to_owned(),
             window: None,
         };
-        assert!(!refusal_closes_window(Some(&retarget)));
-        assert!(!refusal_closes_window(None));
+        assert!(!refusal_closes_window(Some(&retarget), Some(V4_WINDOW)));
+        assert!(!refusal_closes_window(None, Some(V4_WINDOW)));
+        assert!(
+            !refusal_closes_window(Some(&refused), None),
+            "nothing selected means no window refusal can close it"
+        );
+
+        // A window with no complete compositor buffer is not a dead session:
+        // the catalog entry stays and a later buffer can be subscribed again.
+        let no_source = HostRefusal {
+            refusal: nesclient::v4::Refusal::Other(CAPTURE_UNAVAILABLE),
+            message: "the window has no committed buffer".to_owned(),
+            window: Some(V4_WINDOW),
+        };
+        assert!(
+            !refusal_closes_window(Some(&no_source), Some(V4_WINDOW)),
+            "CAPTURE_UNAVAILABLE leaves the presentation open for a retry"
+        );
     }
 }

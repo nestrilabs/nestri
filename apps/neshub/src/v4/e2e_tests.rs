@@ -344,6 +344,10 @@ async fn tick(client: &mut V4Client, delivered: &mut Vec<Delivered>) {
         Ok(Ok(ClientEvent::Audio { stream, .. })) => {
             panic!("Plan 2A carries no audio, but stream {stream} delivered some")
         }
+        // Catalog changes are metadata, not media. 2A's single synthetic
+        // window announces itself here; the test observes the catalog through
+        // the session, not through this delivery list.
+        Ok(Ok(ClientEvent::Catalog(_))) => {}
         Ok(Ok(ClientEvent::Closed)) => {
             panic!("the v4 session closed while the test was still waiting for media")
         }

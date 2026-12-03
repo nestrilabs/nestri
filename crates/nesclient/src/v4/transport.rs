@@ -20,11 +20,12 @@ use std::collections::VecDeque;
 use anyhow::Context;
 use iroh::Endpoint;
 use iroh::endpoint::{Connection, ConnectionError, ReadError, RecvStream, SendStream, presets};
-use nesprotocol::v4::control::{ClientProfile, ControlMessage};
+use nesprotocol::v4::control::{ClientProfile, ControlMessage, DecodedControl};
 use nesprotocol::v4::ids::{StreamId, WindowId};
 use nesprotocol::v4::media::MediaHeader;
 use nesprotocol::v4::wire::{
-    MAX_CONTROL_FRAME_LEN, decode_control_frame, encode_control_frame, encode_envelope,
+    MAX_CONTROL_FRAME_LEN, decode_control_frame, decode_envelope, encode_control_frame,
+    encode_envelope,
 };
 use nesprotocol::v4::{ALPN_V4, WireError};
 use tokio::sync::mpsc;
@@ -102,8 +103,10 @@ enum ControlItem {
 
 /// One thing the presentation receives from [`V4Client::next`].
 ///
-/// Only media is delivered here. Control is the transport's own traffic, and a
-/// session that has no media to show produces no event.
+/// Media and catalog changes are delivered here. Control the transport itself
+/// answers (the subscribe a selection produces) is not an event; a catalog
+/// message is, because the presentation owns which window it is showing and a
+/// close or a resize changes what it should do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum V4Event {
     /// One video datagram, routed to its window by the session.
@@ -130,6 +133,15 @@ pub enum V4Event {
         /// The datagram payload.
         data: Vec<u8>,
     },
+    /// A catalog change the presentation must see.
+    ///
+    /// Exactly the four host-originated catalog messages: `WindowOpened`,
+    /// `WindowChanged`, `WindowClosed` and `PrimaryChanged`. The session has
+    /// already applied it when this is returned; the event is the notification,
+    /// not a request to re-decode it. Delivering it here is what lets a caller
+    /// follow the window it selected instead of the transport swallowing the
+    /// close or resize it needed to act on.
+    Catalog(ControlMessage),
     /// The connection ended: control EOF, or the datagram path is gone.
     Closed,
 }
@@ -380,13 +392,39 @@ fn frame_for(message: &ControlMessage) -> Result<Vec<u8>, WireError> {
 /// One function for the one seam, so a frame can never be handed over with its
 /// prefix still on (the session would read it as envelope bytes) or with it
 /// already stripped (the decoder would read envelope bytes as a length).
+///
+/// The second return value is the catalog change the frame carried, if it
+/// carried one. It is decoded after the session accepted the frame, so a
+/// malformed message is an error rather than an event; a non-catalog message
+/// returns `None`.
 fn accept_control_frame(
     session: &mut ClientSession,
     frame: &[u8],
-) -> Result<Vec<ClientOutput>, ClientError> {
+) -> Result<(Vec<ClientOutput>, Option<ControlMessage>), ClientError> {
     let (envelope, consumed) = decode_control_frame(frame)?;
     debug_assert_eq!(consumed, frame.len(), "a whole frame was handed over");
-    session.handle(ClientInput::ControlBytes(envelope.to_vec()))
+    let outputs = session.handle(ClientInput::ControlBytes(envelope.to_vec()))?;
+    let catalog = catalog_message(envelope);
+    Ok((outputs, catalog))
+}
+
+/// The catalog message in one envelope, if it is a catalog message at all.
+///
+/// The four window-catalog kinds are the only control the presentation needs to
+/// see as an event. Decoding here repeats what the session does, but it happens
+/// once per control frame and gives `next` a value it can hand back without
+/// changing the session's `ClientOutput` contract.
+fn catalog_message(envelope: &[u8]) -> Option<ControlMessage> {
+    let envelope = decode_envelope(envelope).ok()?;
+    match ControlMessage::decode(&envelope).ok()? {
+        DecodedControl::Message(
+            message @ (ControlMessage::WindowOpened(_)
+            | ControlMessage::WindowChanged(_)
+            | ControlMessage::WindowClosed(_)
+            | ControlMessage::PrimaryChanged(_)),
+        ) => Some(message),
+        _ => None,
+    }
 }
 
 /// Drain every complete control frame from `buffer`, leaving a partial tail.
@@ -501,9 +539,12 @@ async fn step_control(
 ) -> anyhow::Result<Option<V4Event>> {
     match item {
         ControlItem::Frame(frame) => {
-            let outputs = accept_control_frame(session, &frame)?;
+            let (outputs, catalog) = accept_control_frame(session, &frame)?;
             let (control, media) = partition_outputs(outputs);
             pending.extend(media);
+            if let Some(message) = catalog {
+                pending.push_back(V4Event::Catalog(message));
+            }
             enqueue_control(control_tx, control).await?;
             Ok(None)
         }
@@ -555,7 +596,7 @@ async fn finish_clean_close(
     loop {
         match control_rx.recv().await {
             Some(ControlItem::Frame(frame)) => {
-                let outputs = accept_control_frame(session, &frame)?;
+                let (outputs, catalog) = accept_control_frame(session, &frame)?;
                 let (control, media) = partition_outputs(outputs);
                 if !control.is_empty() {
                     tracing::debug!(
@@ -564,6 +605,9 @@ async fn finish_clean_close(
                     );
                 }
                 pending.extend(media);
+                if let Some(message) = catalog {
+                    pending.push_back(V4Event::Catalog(message));
+                }
             }
             Some(ControlItem::Eof) => {
                 return Ok(pending.pop_front().unwrap_or(V4Event::Closed));
@@ -809,6 +853,109 @@ mod tests {
         partition_outputs(outputs).1
     }
 
+    /// A catalog change is an event the presentation can act on, in the order
+    /// the host sent it, and it never turns into a subscription by itself.
+    #[tokio::test]
+    async fn catalog_changes_are_returned_as_events() {
+        let mut session = ClientSession::new(profile());
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut pending = VecDeque::new();
+
+        let opened = ControlMessage::WindowOpened(window(7));
+        let changed = ControlMessage::WindowChanged(WindowInfo {
+            title: "renamed".to_owned(),
+            ..window(7)
+        });
+        let primary = ControlMessage::PrimaryChanged(Some(7));
+        let closed = ControlMessage::WindowClosed(7);
+
+        for message in [
+            opened.clone(),
+            changed.clone(),
+            primary.clone(),
+            closed.clone(),
+        ] {
+            let frame = frame_for(&message).expect("the message frames");
+            assert_eq!(
+                step_control(&mut session, &tx, &mut pending, ControlItem::Frame(frame))
+                    .await
+                    .expect("a catalog frame is accepted"),
+                None,
+                "a catalog change is an event, not the end of a wait"
+            );
+        }
+
+        let events: Vec<V4Event> = std::iter::from_fn(|| pending.pop_front()).collect();
+        assert_eq!(
+            events,
+            vec![
+                V4Event::Catalog(opened),
+                V4Event::Catalog(changed),
+                V4Event::Catalog(primary),
+                V4Event::Catalog(closed),
+            ],
+            "every catalog message is returned, in wire order"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "catalog metadata subscribes to nothing"
+        );
+        assert!(!session.catalog().contains(7), "the close was applied");
+    }
+
+    /// A close for the selected window is reported to the presentation, and the
+    /// subscription is retired. Selection intent remains, so a reopen can be
+    /// subscribed again by the core.
+    #[tokio::test]
+    async fn a_closed_selected_window_is_reported() {
+        let mut session = ClientSession::new(profile());
+        let (tx, _rx) = mpsc::channel(8);
+        let mut pending = VecDeque::new();
+
+        let opened = ControlMessage::WindowOpened(window(7));
+        step_control(
+            &mut session,
+            &tx,
+            &mut pending,
+            ControlItem::Frame(frame_for(&opened).expect("the open frames")),
+        )
+        .await
+        .expect("the open is accepted");
+        assert_eq!(
+            session.select(7),
+            vec![ClientOutput::Subscribe {
+                window: 7,
+                profile: profile(),
+            }],
+            "the selected window subscribes"
+        );
+
+        let closed = ControlMessage::WindowClosed(7);
+        step_control(
+            &mut session,
+            &tx,
+            &mut pending,
+            ControlItem::Frame(frame_for(&closed).expect("the close frames")),
+        )
+        .await
+        .expect("the close is accepted");
+
+        let events: Vec<V4Event> = std::iter::from_fn(|| pending.pop_front()).collect();
+        assert_eq!(
+            events,
+            vec![V4Event::Catalog(opened), V4Event::Catalog(closed)],
+            "the close of the selected window is reported, not swallowed"
+        );
+        assert!(
+            session.subscription(7).is_none(),
+            "the closed window's subscription is retired"
+        );
+        assert!(
+            session.is_selected(7),
+            "selection intent survives so a reopen can subscribe again"
+        );
+    }
+
     #[test]
     fn client_outputs_map_to_control_messages() {
         let hello = ClientOutput::Hello {
@@ -974,6 +1121,7 @@ mod tests {
         assert!(
             accept_control_frame(&mut unselected, &frame)
                 .expect("a whole frame is accepted")
+                .0
                 .is_empty(),
             "catalog metadata alone emits no control"
         );
@@ -985,7 +1133,9 @@ mod tests {
             "the window is not open yet, so selection emits nothing"
         );
         assert_eq!(
-            accept_control_frame(&mut selected, &frame).expect("a whole frame is accepted"),
+            accept_control_frame(&mut selected, &frame)
+                .expect("a whole frame is accepted")
+                .0,
             vec![ClientOutput::Subscribe {
                 window: 7,
                 profile: profile(),
@@ -1170,7 +1320,15 @@ mod tests {
                 .expect("a whole frame is accepted"),
             None
         );
-        assert!(pending.is_empty(), "catalog metadata produces no media");
+        assert_eq!(
+            pending.pop_front(),
+            Some(V4Event::Catalog(ControlMessage::WindowOpened(window(7)))),
+            "catalog metadata is an event, not media, and the open completes the selection"
+        );
+        assert!(
+            pending.is_empty(),
+            "catalog metadata produces no media after its event"
+        );
 
         let queued = rx.try_recv().expect("the subscribe was enqueued");
         let (envelope_bytes, consumed) =
