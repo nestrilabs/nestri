@@ -423,6 +423,9 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
     }
 
     let stop = app.stop_signal.clone();
+    // The decoder's own counters, so the session loop can report decoded frames
+    // per second rather than inferring them from what it submitted.
+    let decode_counts = video_decode_handle.frame_counts.clone();
     let task = app._runtime.spawn(run_session(
         ticket,
         profile,
@@ -430,6 +433,7 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
         idr_rx,
         stop,
         window,
+        decode_counts,
     ));
 
     *app.stream_codec.blocking_lock() = Some(format!("{} (v4)", codec_name(config.codec)));
@@ -447,6 +451,86 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
     Ok(())
 }
 
+/// What this client has received, what it decoded and what it dropped.
+///
+/// Sampled once a second and logged at info. A run needs numbers — frames per
+/// second, datagrams, bytes, decoded frames — rather than a picture on screen,
+/// and nothing else in the slice prints them: the v4 core and the decoder
+/// publish the counts and the presentation used to leave them unread.
+#[derive(Default)]
+struct Counters {
+    /// Totals read from the session at the last sample, so a line can report a
+    /// rate rather than a running total.
+    datagrams: u64,
+    bytes: u64,
+    frames: u64,
+    ignored: u64,
+    /// The decoder's own counts, read from the handle the decode thread owns.
+    decoded: u64,
+    overwritten: u64,
+    discarded: u64,
+    /// Totals this loop owns: units handed to the decoder, and the ones it lost.
+    submitted: u64,
+    refused: u64,
+    fec_shaped: u64,
+    /// The values already reported, for the deltas of the loop-owned totals.
+    reported_submitted: u64,
+    reported_refused: u64,
+    reported_fec: u64,
+}
+
+impl Counters {
+    /// One line a second: what arrived, what was decoded, what was dropped.
+    ///
+    /// `received_fps` is the session's count of distinct `frame_seq` values on
+    /// the assigned stream, which is what the wire delivered. `decoded_fps` is
+    /// frames the decoder published, from the decoder's own counter. The two
+    /// differ by frames still being reassembled, frames refused by the decoder
+    /// channel when it is behind, and units the decoder discarded.
+    fn log(&mut self, session: &ClientSession, decode: &nesrecon::FrameCounts) {
+        let stream = session
+            .subscription(V4_WINDOW)
+            .and_then(|subscription| subscription.stream);
+        let (datagrams, bytes, frames) = stream
+            .and_then(|stream| session.stream(stream))
+            .map(|state| (state.datagrams, state.bytes, state.frames))
+            .unwrap_or_default();
+        let ignored = session.ignored_media_datagrams();
+
+        let (decoded, overwritten, discarded) =
+            (decode.decoded(), decode.dropped(), decode.discarded());
+
+        tracing::info!(
+            received_fps = frames.saturating_sub(self.frames),
+            datagrams_per_s = datagrams.saturating_sub(self.datagrams),
+            bytes_per_s = bytes.saturating_sub(self.bytes),
+            decoded_fps = decoded.saturating_sub(self.decoded),
+            submitted_fps = self.submitted.saturating_sub(self.reported_submitted),
+            decoder_overwritten = overwritten.saturating_sub(self.overwritten),
+            decoder_discarded = discarded.saturating_sub(self.discarded),
+            decoder_channel_full = self.refused.saturating_sub(self.reported_refused),
+            fec_shaped_dropped = self.fec_shaped.saturating_sub(self.reported_fec),
+            ignored_datagrams = ignored.saturating_sub(self.ignored),
+            frames_total = frames,
+            datagrams_total = datagrams,
+            bytes_total = bytes,
+            decoded_total = decoded,
+            "v4 counters"
+        );
+
+        self.datagrams = datagrams;
+        self.bytes = bytes;
+        self.frames = frames;
+        self.ignored = ignored;
+        self.decoded = decoded;
+        self.overwritten = overwritten;
+        self.discarded = discarded;
+        self.reported_submitted = self.submitted;
+        self.reported_refused = self.refused;
+        self.reported_fec = self.fec_shaped;
+    }
+}
+
 /// Drive one v4 connection until it closes or the app stops.
 ///
 /// Control flows one way and media the other: the transport owns the wire, the
@@ -459,6 +543,7 @@ async fn run_session(
     mut idr_rx: mpsc::Receiver<()>,
     app_stop: Arc<AtomicBool>,
     window: Arc<Window>,
+    decode_counts: Arc<nesrecon::FrameCounts>,
 ) {
     let mut client = match V4Client::connect(&ticket, profile).await {
         Ok(client) => client,
@@ -504,6 +589,15 @@ async fn run_session(
     // The first tick completes immediately; consume it before waiting.
     status_tick.tick().await;
 
+    // One line a second of what the client actually received. The interval and
+    // the status poll are independent: this one changes no decision, it only
+    // reports the counters the session already keeps.
+    let mut counters = Counters::default();
+    let mut counters_tick = tokio::time::interval(Duration::from_secs(1));
+    counters_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick completes immediately; consume it before waiting.
+    counters_tick.tick().await;
+
     let mut assembler = FrameAssembler::default();
     let mut announced_stream: Option<StreamId> = None;
     // Warn once per stream, not once per datagram.
@@ -523,6 +617,9 @@ async fn run_session(
                     );
                     break 'session;
                 }
+            }
+            _ = counters_tick.tick() => {
+                counters.log(&client.session, &decode_counts);
             }
             idr = idr_rx.recv() => {
                 if idr.is_none() {
@@ -570,6 +667,7 @@ async fn run_session(
                                      place it, dropping the frame"
                                 );
                             }
+                            counters.fec_shaped += 1;
                             assembler.discard(stream);
                             continue 'session;
                         }
@@ -606,10 +704,10 @@ async fn run_session(
                         }
                         if let Some(unit) = assembler.push(&header, &data) {
                             match encoded_tx.try_send((unit, codec)) {
-                                Ok(()) => {}
+                                Ok(()) => counters.submitted += 1,
                                 // Newest-wins: a full channel means the decoder
                                 // is behind, and the next frame is fresher.
-                                Err(mpsc::error::TrySendError::Full(_)) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => counters.refused += 1,
                                 Err(mpsc::error::TrySendError::Closed(_)) => {
                                     tracing::info!("the v4 decoder is gone; ending the session");
                                     break 'session;

@@ -153,11 +153,16 @@ impl V4Client {
 
     /// [`V4Client::connect`] over an endpoint the caller configured.
     ///
-    /// The connection, the ALPN, the control stream and the handshake are the
-    /// same; only endpoint policy differs. A caller with no relay or discovery
-    /// service to reach — a LAN-only deployment, or a test with both ends in one
-    /// process — passes a minimal, relay-disabled endpoint instead of waiting
-    /// for the production stack's first path to settle.
+    /// `connect` is the default: production binds [`presets::N0`], which homes
+    /// on a relay and runs discovery, and is what a client outside its own LAN
+    /// needs. A caller that does not want either — a LAN-only deployment that
+    /// hands out direct endpoints, or a test with both ends in one process —
+    /// supplies its own endpoint here: transport limits, relay mode and
+    /// discovery policy are the caller's, while the connection, ALPN, control
+    /// stream and handshake stay this type's.
+    ///
+    /// The endpoint is consumed and kept alive for the session; dropping it
+    /// closes the connection, [`V4Client::close`] is the orderly way out.
     pub async fn connect_with(
         endpoint: Endpoint,
         ticket: &NestriTicket,
@@ -213,6 +218,17 @@ impl V4Client {
             _writer: writer,
             _reader: reader,
         })
+    }
+
+    /// End the session on purpose.
+    ///
+    /// Sends the application close and then closes the endpoint, which drains
+    /// the connection instead of tearing the socket down under it. Without the
+    /// drain the close frame can be lost and the peer keeps the session until
+    /// its QUIC idle timeout; a client that is leaving knows it is leaving.
+    pub async fn close(self) {
+        self.connection.close(0u32.into(), b"v4 client closed");
+        self._endpoint.close().await;
     }
 
     /// Send control messages produced by the session.

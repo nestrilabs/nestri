@@ -34,20 +34,23 @@ use std::time::{Duration, Instant};
 
 use iroh::endpoint::{RecvStream, RelayMode, SendStream, presets};
 use nesclient::NestriTicket;
-use nesclient::v4::{V4Client, V4Event as ClientEvent};
+use nesclient::v4::{ClientInput, V4Client, V4Event as ClientEvent};
 use nesprotocol::v4::ALPN_V4;
 use nesprotocol::v4::codec::CODEC_ID_H264;
 use nesprotocol::v4::control::{
     AUDIO_LAYOUT_STEREO, ClientProfile, ControlMessage, DecodedControl, decode_control_message,
 };
 use nesprotocol::v4::ids::{StreamId, WIRE_VERSION, WindowId};
-use nesprotocol::v4::media::{MediaHeader, MediaKind, decode_media_datagram};
-use nesprotocol::v4::wire::{
-    CONTROL_FRAME_PREFIX_LEN, MAX_CONTROL_FRAME_LEN, decode_control_frame, decode_envelope,
-    encode_control_frame, encode_envelope,
+use nesprotocol::v4::media::{
+    FLAG_KEYFRAME, MEDIA_VERSION, MediaHeader, MediaKind, decode_media_datagram,
+    encode_media_header,
 };
-use nesprotocol::{CODEC_H264, FLAG_KEYFRAME, STREAM_VIDEO, encode_ipc_frame};
-use nessession::{EncodeError, EncodedFrame};
+use nesprotocol::v4::wire::{
+    MAX_CONTROL_FRAME_LEN, decode_control_frame, decode_envelope, encode_control_frame,
+    encode_envelope,
+};
+use nesprotocol::{CODEC_H264, STREAM_VIDEO, encode_ipc_frame};
+use nessession::EncodeError;
 use tokio::sync::mpsc;
 
 use super::capture::SYNTHETIC_WINDOW;
@@ -85,15 +88,23 @@ const TICK: Duration = Duration::from_millis(20);
 /// send, short enough not to dominate the test's runtime.
 const QUIET: Duration = Duration::from_millis(300);
 
+/// How long the raw client keeps reading the control stream after the frame
+/// arrived, looking for a media leak.
+///
+/// A full second: the host handled the frame already, but a leak on a later
+/// edge (a report, a replayed descriptor) is what this is for, and one second
+/// costs nothing next to the session it is measuring.
+const SCAN: Duration = Duration::from_secs(1);
+
 /// The QUIC idle timeout both test endpoints use.
 ///
-/// Far below the production default: the whole session runs in well under a
-/// second, and the only thing a longer timeout buys is a slower teardown. A
-/// connection whose peer is dropped without a close frame is reaped when the
-/// idle timeout expires, so this is also what bounds the end of the test. Five
-/// seconds still leaves an order of magnitude of headroom over the quiet
-/// windows, so a loaded machine cannot time the session out mid-assertion.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Above every wait in this file, so no wait can outlive the connection it is
+/// waiting on: a timeout shorter than [`ARRIVE_LIMIT`] would turn a slow machine
+/// into a "session closed" failure with no bearing on the code. Teardown does
+/// not depend on it: the client closes its endpoint on purpose
+/// ([`V4Client::close`]), so the host reaps the session in milliseconds rather
+/// than at this timeout.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The transport configuration for both test endpoints.
 fn transport() -> iroh::endpoint::QuicTransportConfig {
@@ -117,6 +128,29 @@ fn payload(seed: u8) -> Vec<u8> {
                 .wrapping_add(11)
         })
         .collect()
+}
+
+/// One complete media datagram for `stream`, header included.
+///
+/// Built with the wire's own encoder, so a hand-made datagram is framed exactly
+/// like one the host sends: header, then payload.
+fn media_datagram(stream: StreamId, data: Vec<u8>) -> Vec<u8> {
+    let header = MediaHeader {
+        version: MEDIA_VERSION,
+        kind: MediaKind::Video,
+        flags: FLAG_KEYFRAME,
+        reserved: 0,
+        stream_id: stream,
+        frame_seq: 0,
+        packet_index: 0,
+        packet_count: 1,
+        sent_us: 1,
+        ext_len: 0,
+    };
+    let mut bytes = Vec::new();
+    encode_media_header(&mut bytes, &header);
+    bytes.extend_from_slice(&data);
+    bytes
 }
 
 fn config() -> V4HostConfig {
@@ -267,7 +301,6 @@ async fn start_host() -> TestHost {
 /// One frame the client's presentation actually received.
 #[derive(Debug, Clone)]
 struct Delivered {
-    window: WindowId,
     stream: StreamId,
     header: MediaHeader,
     extensions: Vec<u8>,
@@ -281,13 +314,12 @@ struct Delivered {
 async fn tick(client: &mut V4Client, delivered: &mut Vec<Delivered>) {
     match tokio::time::timeout(TICK, client.next()).await {
         Ok(Ok(ClientEvent::Frame {
-            window,
             stream,
             header,
             extensions,
             data,
+            ..
         })) => delivered.push(Delivered {
-            window,
             stream,
             header,
             extensions,
@@ -370,7 +402,7 @@ async fn one_client_receives_one_window_over_v4_iroh() {
     let TestHost {
         server,
         events,
-        slot,
+        slot: _slot,
         sink,
         addr,
     } = start_host().await;
@@ -480,11 +512,10 @@ async fn one_client_receives_one_window_over_v4_iroh() {
         assert!(encoded.keyframe, "the layer marked it a keyframe");
         assert_eq!(codec_id, CODEC_ID_H264);
 
-        // Publish through the slot the encoder reads, then hand the capture
-        // event to the host loop. The host publishes the same bytes again from
-        // the event, so either publish is the one the client sees.
+        // Publish through the host, exactly as the capture loop does: the test
+        // sends the event and `V4Host::on_frame` publishes it into the slot.
+        // Publishing here as well would hide a host that stopped publishing.
         let published = encoded.clone();
-        slot.publish(captured.seq, published.clone());
         events
             .send(V4Event::Frame {
                 captured: captured.clone(),
@@ -505,20 +536,12 @@ async fn one_client_receives_one_window_over_v4_iroh() {
 
         let frame = delivered[0].clone();
         assert_eq!(
-            frame.window, WINDOW,
-            "the frame was routed to the window its stream was assigned for"
-        );
-        assert_eq!(
-            frame.stream, stream,
-            "the datagram names the stream the client was assigned"
-        );
-        assert_eq!(
             frame.data, frame_bytes,
             "the client received the published bytes, byte for byte"
         );
         assert_eq!(
             frame.data, published.data[0],
-            "and those are the bytes the slot published"
+            "and those are the bytes the host published into the slot"
         );
         assert_eq!(
             frame.header.kind,
@@ -529,7 +552,11 @@ async fn one_client_receives_one_window_over_v4_iroh() {
             frame.header.is_keyframe(),
             "the keyframe flag the layer set survives the wire"
         );
-        assert_eq!(frame.header.frame_seq, 0, "the first frame on the stream");
+        assert_eq!(
+            frame.header.frame_seq, 0,
+            "frame_seq is the session's counter for the stream, not the capture's sequence; \
+             this is the first frame the session sent"
+        );
         assert_eq!(frame.header.packet_index, 0, "its only packet");
         assert_eq!(
             frame.header.packet_count, 1,
@@ -544,6 +571,10 @@ async fn one_client_receives_one_window_over_v4_iroh() {
             "Plan 2A sends no per-frame FEC extension"
         );
         assert_eq!(
+            frame.stream, stream,
+            "the datagram named the one stream this client was assigned"
+        );
+        assert_eq!(
             client
                 .session
                 .stream(stream)
@@ -552,42 +583,43 @@ async fn one_client_receives_one_window_over_v4_iroh() {
             "the media arrived as exactly one datagram carrying exactly these bytes"
         );
 
-        // A frame for a window this host does not advertise must not reach
-        // this client. `CaptureIngest` always reports the synthetic window, so
-        // the event is moved to another window by hand.
-        //
-        // Two gates stand between that event and the client: the host drops a
-        // frame for a window it does not advertise (`a_frame_for_an_unadvertised
-        // _window_produces_no_output` in `host.rs`), and the session is keyed by
-        // `(client, window)`, so even a published frame has no session to be
-        // packetised for. With one window in Plan 2A neither gate is reachable
-        // from the client side alone, so this asserts the outcome the client
-        // must observe rather than which gate produced it. The route itself is
-        // pinned by the `frame.window` and `frame.stream` assertions above: a
-        // stream assigned to another window would fail them.
-        let mut stray = captured.clone();
-        stray.window = WINDOW + 1;
-        stray.seq = captured.seq.wrapping_add(1);
-        stray.sent_us += 1_000;
-        events
-            .send(V4Event::Frame {
-                captured: stray,
-                encoded: EncodedFrame {
-                    data: vec![payload(0x7E)],
-                    keyframe: true,
-                },
-                codec_id: CODEC_ID_H264,
-            })
-            .await
-            .expect("the host loop is still running");
+        // Two windows are what a routing assertion needs, and Plan 2A has one.
+        // What *is* observable here is the catalog the client accepted: a host
+        // that advertised a second window would show it, and every later
+        // assertion about "the one window" would be a lie.
+        assert_eq!(
+            client.session.catalog().len(),
+            1,
+            "the host advertised exactly one window"
+        );
 
-        // Exactly one frame: the published one. The other window's frame must
-        // not appear, and the host must not repeat the good one.
+        // A datagram for a stream nobody assigned must be ignored by the client
+        // core, not shown: that is the client's half of routing, and unlike a
+        // second window it can be injected here. It is fed to the session the
+        // same way the transport feeds a datagram it read off the wire.
+        let stray = media_datagram(stream.wrapping_add(1), payload(0x7E));
+        let before_ignored = client.session.ignored_media_datagrams();
+        let produced = client
+            .session
+            .handle(ClientInput::MediaDatagram(stray))
+            .expect("a well-formed datagram for an unknown stream is not an error");
+        assert!(
+            produced.is_empty(),
+            "an unassigned stream produces no output, control or media"
+        );
+        assert_eq!(
+            client.session.ignored_media_datagrams(),
+            before_ignored + 1,
+            "the client counted the unknown-stream datagram as ignored"
+        );
+
+        // Exactly one frame: the published one. The ignored datagram must not
+        // appear, and the host must not repeat the good one.
         expect_quiet(
             &mut client,
             &mut delivered,
             1,
-            "a frame for another window is not routed",
+            "an unknown-stream datagram is ignored, and one frame stays one frame",
         )
         .await;
 
@@ -634,11 +666,10 @@ async fn one_client_receives_one_window_over_v4_iroh() {
         )
         .await;
 
-        // Dropping the client closes the connection. The host's loop must end
-        // its session, not keep serving a peer that is gone; the transport's
-        // teardown is bounded by the endpoints' idle timeout, which the test
-        // sets well below the production one.
-        drop(client);
+        // End the session the way a client that is leaving should: send the
+        // application close and drain the endpoint. The host's loop must end its
+        // session, not keep serving a peer that is gone.
+        client.close().await;
     };
 
     let (server_result, ()) = tokio::time::timeout(Duration::from_secs(40), async {
@@ -661,7 +692,7 @@ async fn no_control_envelope_carries_media_bytes() {
     let TestHost {
         server,
         events,
-        slot,
+        slot: _slot,
         sink: _sink,
         addr,
     } = start_host().await;
@@ -721,7 +752,6 @@ async fn no_control_envelope_carries_media_bytes() {
         else {
             panic!("a captured frame is a frame event");
         };
-        slot.publish(captured.seq, encoded.clone());
         events
             .send(V4Event::Frame {
                 captured,
@@ -742,11 +772,25 @@ async fn no_control_envelope_carries_media_bytes() {
             "the datagram carries the published bytes"
         );
 
+        // The two paths are disjoint in both directions: the media datagram
+        // must not be readable as a control frame at all. Its first four bytes
+        // are the media header, so a reader that mistook it for the control
+        // stream would see a length no envelope has.
+        assert!(
+            decode_control_frame(&datagram).is_err(),
+            "a media datagram is not a [len][envelope] control frame"
+        );
+        assert!(
+            decode_envelope(&datagram).is_err(),
+            "a media datagram is not a control envelope"
+        );
+
         // Give the host's loop time to write anything it was going to write on
-        // the control stream, and read it. The control channel must be silent:
-        // any frame that did arrive is still searched below, so a media leak
-        // would fail the assertion rather than go unread.
-        let deadline = Instant::now() + QUIET;
+        // the control stream, and read it. A full second, not a token poll: a
+        // leak that only appears once the host has handled the frame must also
+        // be caught. Any frame that did arrive is still searched below, so a
+        // media leak would fail the assertion rather than go unread.
+        let deadline = Instant::now() + SCAN;
         while Instant::now() < deadline {
             let _ =
                 tokio::time::timeout(Duration::from_millis(20), control.try_next(&mut recv)).await;
@@ -776,7 +820,9 @@ async fn no_control_envelope_carries_media_bytes() {
         }
 
         send.finish().expect("close the control stream");
+        connection.close(0u32.into(), b"raw client done");
         drop(connection);
+        client_endpoint.close().await;
     };
 
     let (server_result, ()) = tokio::time::timeout(Duration::from_secs(40), async {
@@ -885,7 +931,63 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
-/// The `[u32 LE length]` prefix and the fixed media header are the same size;
-/// `CONTROL_FRAME_PREFIX_LEN` is used here so a change to either is a compile
-/// error in one place rather than a silent mismatch in the test.
-const _: () = assert!(CONTROL_FRAME_PREFIX_LEN == 4);
+/// `V4Client::connect_with` uses the endpoint the caller built.
+///
+/// The production constructor binds `presets::N0`, which homes on a relay and
+/// runs discovery. Both are wrong for a LAN-only deployment and for a test with
+/// both ends in one process, so the caller may supply its own endpoint. This is
+/// the direct test of that constructor: a minimal, relay-disabled endpoint with
+/// a caller-chosen idle timeout reaches the host, completes the handshake and
+/// receives the catalog, and closing it ends the host's session.
+#[tokio::test]
+async fn connect_with_uses_the_callers_endpoint() {
+    let TestHost {
+        server,
+        events: _events,
+        slot: _slot,
+        sink: _sink,
+        addr,
+    } = start_host().await;
+    let ticket = NestriTicket::new(addr, "v4-connect-with".to_owned());
+
+    let client_work = async {
+        let client_endpoint = iroh::Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .transport_config(transport())
+            .bind()
+            .await
+            .expect("a caller-configured endpoint");
+        let mut client = tokio::time::timeout(
+            CONNECT_LIMIT,
+            V4Client::connect_with(client_endpoint, &ticket, profile()),
+        )
+        .await
+        .expect("the caller's endpoint dials within the limit")
+        .expect("a v4 connection and an accepted hello");
+
+        let mut delivered = Vec::new();
+        let early = client.session.select(WINDOW);
+        client.send(early).await.expect("control writes");
+        pump_until(
+            &mut client,
+            &mut delivered,
+            ARRIVE_LIMIT,
+            "the catalog replay",
+            |client| client.session.catalog().contains(WINDOW),
+        )
+        .await;
+        assert_eq!(
+            client.session.catalog().len(),
+            1,
+            "the handshake over the caller's endpoint is answered"
+        );
+        client.close().await;
+    };
+
+    let (server_result, ()) = tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::join!(server.run(), client_work)
+    })
+    .await
+    .expect("the session finished within the limit");
+    server_result.expect("the host served the caller's endpoint to a clean end");
+}
