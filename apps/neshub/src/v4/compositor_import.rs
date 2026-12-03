@@ -43,7 +43,7 @@ pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
 /// `DRM_FORMAT_MOD_INVALID`: the producer declined to name a layout. It is not
 /// a modifier a consumer can import, so it is refused like any unknown one.
-pub const DRM_FORMAT_MOD_INVALID: u64 = u64::MAX;
+pub const DRM_FORMAT_MOD_INVALID: u64 = (1u64 << 56) - 1;
 
 /// Build a DRM fourcc from its four characters, as `drm_fourcc.h` does.
 const fn fourcc(code: &[u8; 4]) -> u32 {
@@ -330,6 +330,14 @@ fn plan_import(
     let format = format_for_fourcc(frame.fourcc).ok_or(ImportError::UnknownFourcc {
         fourcc: frame.fourcc,
     })?;
+    if frame.modifier == DRM_FORMAT_MOD_INVALID {
+        // "I did not name a layout" is not the same as "linear"; a consumer
+        // that guessed would read the producer's tiling wrong.
+        return Err(ImportError::UnknownModifier {
+            fourcc: frame.fourcc,
+            modifier: frame.modifier,
+        });
+    }
     let support = support
         .filter(|s| s.fourcc == frame.fourcc && s.modifier == frame.modifier)
         .ok_or(ImportError::UnsupportedModifier {
@@ -397,7 +405,7 @@ fn query_support(
     // DMA-BUF at all? `vkGetPhysicalDeviceExternalBufferProperties` answers
     // before any modifier is considered, so a device that shares no memory
     // with another process is refused for what it is, not for a modifier.
-    let mut buffer_info = vk::PhysicalDeviceExternalBufferInfo::default()
+    let buffer_info = vk::PhysicalDeviceExternalBufferInfo::default()
         .usage(vk::BufferUsageFlags::TRANSFER_SRC)
         .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     let mut buffer_props = vk::ExternalBufferProperties::default();
@@ -792,6 +800,19 @@ mod tests {
                 fourcc: 0xDEAD_BEEF
             })
         );
+    }
+
+    #[test]
+    fn an_invalid_modifier_is_refused() {
+        let frame = frame(drm_format::ARGB8888, DRM_FORMAT_MOD_INVALID, 1);
+        assert_eq!(
+            plan_import(&frame, None).err(),
+            Some(ImportError::UnknownModifier {
+                fourcc: drm_format::ARGB8888,
+                modifier: DRM_FORMAT_MOD_INVALID
+            })
+        );
+        assert_eq!(DRM_FORMAT_MOD_INVALID, 0x00FF_FFFF_FFFF_FFFF);
     }
 
     #[test]
