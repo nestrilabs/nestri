@@ -1,6 +1,6 @@
 //! Exporting a committed window buffer as a DMA-BUF plus a read fence.
 //!
-//! nescope does not render. It keeps a [`Space<Window>`] and presents frame
+//! nescope does not render. It keeps a `Space<Window>` and presents frame
 //! callbacks, and the buffer a client commits is already a DMA-BUF. That buffer
 //! can be handed to the hub without the compositor ever touching a pixel: the
 //! planes are duplicated as descriptors and one read fence is exported from the
@@ -49,8 +49,8 @@ use nesprotocol::v4::window_ipc::{
     BufferFrame, BufferPlane, MAX_WINDOW_IPC_DIMENSION, MAX_WINDOW_IPC_PLANES,
 };
 use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::renderer::utils::Buffer;
 use smithay::desktop::Window;
-use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::dmabuf::get_dmabuf;
@@ -85,14 +85,19 @@ struct WindowExport {
 struct HeldFrame {
     /// The sequence the hub must name in its ack.
     seq: u32,
-    /// The buffer the frame was exported from. Holding it keeps the buffer
-    /// (and its planes) alive until the hub is done reading it.
+    /// The renderer buffer the frame was exported from.
+    ///
+    /// This is the hold. A [`Buffer`] is a clone of the renderer's
+    /// `Arc<InnerBuffer>`, and `InnerBuffer::drop` is what sends
+    /// `wl_buffer.release`; keeping this clone alive is therefore what keeps
+    /// the client from being told it may reuse the buffer. A bare `WlBuffer`
+    /// clone keeps the protocol object alive but releases nothing on drop,
+    /// which is exactly why the raw resource is not enough to hold a frame.
     ///
     /// Deliberately never read: the hold *is* the lifetime anchor, and dropping
-    /// it is the release. No fallible unwrap-and-ignore that would silently
-    /// release a buffer the hub is still reading.
+    /// it is the release.
     #[allow(dead_code)]
-    buffer: WlBuffer,
+    buffer: Buffer,
 }
 
 impl WindowExportState {
@@ -143,25 +148,47 @@ impl WindowExportState {
             .is_some_and(|export| export.requested)
     }
 
-    /// The sequence to put on this window's next frame, and advance by one.
+    /// Stop exporting every window and drop every hold.
     ///
-    /// Per window, starting at 1 and never going backwards. A window that
-    /// exhausts `u32` stops here: wrapping would name two frames the same.
-    pub fn next_seq(&mut self, window: WindowId) -> u32 {
-        let export = self.entry(window);
-        export.next_seq = export
-            .next_seq
+    /// This is what a hub that goes away must cause: requests would otherwise
+    /// keep the export path running against a dead socket, and — worse — a held
+    /// [`Buffer`] would never be dropped, so an acked-never frame would pin a
+    /// client's buffer and the client could block forever waiting for
+    /// `wl_buffer.release`. Sequences are kept, like a per-window cancel: a
+    /// window requested again must not replay numbers.
+    pub fn cancel_all(&mut self) {
+        for export in self.windows.values_mut() {
+            export.requested = false;
+            export.held = None;
+        }
+    }
+
+    /// The sequence this window's next frame would carry, if one is available.
+    ///
+    /// Peek, not reserve: the counter only moves when a frame is actually held
+    /// ([`hold`](Self::hold)), so an export the kernel refuses does not burn a
+    /// sequence. Per window, starting at 1 and never going backwards.
+    ///
+    /// `None` means this window has used every sequence. Wrapping would name two
+    /// frames the same, so the caller stops exporting it rather than reusing
+    /// one; that is the one place a hard stop is right.
+    pub fn next_seq(&self, window: WindowId) -> Option<u32> {
+        self.windows
+            .get(&window)
+            .map_or(0, |export| export.next_seq)
             .checked_add(1)
-            .expect("frame sequence exhausted: a sequence must not be reused");
-        export.next_seq
     }
 
     /// Hold `buffer` as the buffer behind the frame numbered `seq`.
     ///
-    /// The caller exports at most one frame per ack, so this replaces nothing:
-    /// [`has_hold`](Self::has_hold) is checked before a frame is exported.
-    pub fn hold(&mut self, window: WindowId, seq: u32, buffer: WlBuffer) {
-        self.entry(window).held = Some(HeldFrame { seq, buffer });
+    /// This is also where the sequence is consumed: the counter moves to `seq`,
+    /// so nothing at or below it is handed out again. The caller exports at most
+    /// one frame per ack, so this replaces nothing: [`has_hold`](Self::has_hold)
+    /// is checked before a frame is exported.
+    pub fn hold(&mut self, window: WindowId, seq: u32, buffer: Buffer) {
+        let export = self.entry(window);
+        export.next_seq = export.next_seq.max(seq);
+        export.held = Some(HeldFrame { seq, buffer });
     }
 
     /// The sequence of the frame the hub has not acknowledged, if any.
@@ -246,6 +273,19 @@ pub enum ExportError {
         /// The kernel's refusal.
         error: io::Error,
     },
+    /// The planes a buffer describes and the descriptors recovered from it
+    /// disagree.
+    ///
+    /// The wire requires exactly one descriptor per plane plus the fence, so a
+    /// frame built from mismatched accessors would be refused by its own codec
+    /// at send time — which would drop the hub connection instead of failing
+    /// this one frame.
+    PlaneCountMismatch {
+        /// How many planes the buffer's geometry describes.
+        planes: usize,
+        /// How many plane descriptors were recovered.
+        descriptors: usize,
+    },
     /// The kernel cannot export a read fence for this buffer.
     ///
     /// `ENOTTY` and `EINVAL` are a kernel (or a buffer) that does not implement
@@ -293,6 +333,13 @@ impl fmt::Display for ExportError {
                     "plane {plane}'s descriptor could not be duplicated: {error}"
                 )
             }
+            Self::PlaneCountMismatch {
+                planes,
+                descriptors,
+            } => write!(
+                f,
+                "the committed DMA-BUF describes {planes} planes but {descriptors} plane descriptors were recovered"
+            ),
             Self::NoFence { error } => write!(
                 f,
                 "no read fence can be exported for the committed DMA-BUF ({error}); \
@@ -349,8 +396,10 @@ pub fn errno(error: &ExportError) -> Option<i32> {
 pub fn export_buffer(
     window: WindowId,
     seq: u32,
-    buffer: &WlBuffer,
+    buffer: &Buffer,
 ) -> Result<(BufferFrame, Vec<OwnedFd>), ExportError> {
+    // `Buffer` derefs to the `wl_buffer` the client attached, which is where
+    // the dmabuf handler stored the imported `Dmabuf`.
     let dmabuf = get_dmabuf(buffer).map_err(|_| ExportError::NotDmabuf)?;
     export_dmabuf(window, seq, dmabuf, export_sync_file)
 }
@@ -421,19 +470,23 @@ where
         fds.push(fd);
     }
     // The wire's descriptor count is `planes.len() + 1`, so a dmabuf whose
-    // accessors disagreed would build a frame its own codec refuses. Smithay
-    // iterates one plane list for all of them; the assertion keeps that fact
-    // from silently becoming a dropped hub connection if it ever changes.
-    debug_assert_eq!(
-        planes.len(),
-        fds.len(),
-        "a Dmabuf describes exactly the planes handles() yields"
-    );
+    // accessors disagreed would build a frame its own codec refuses at send
+    // time — which drops the hub connection instead of failing one frame.
+    // Checked, not asserted: a release build must refuse, not abort.
+    if fds.len() != planes.len() {
+        return Err(ExportError::PlaneCountMismatch {
+            planes: planes.len(),
+            descriptors: fds.len(),
+        });
+    }
+    let Some(sync_source) = fds.first() else {
+        return Err(ExportError::NoPlanes);
+    };
 
     // Every plane of one buffer shares a reservation object, so any plane's fd
     // answers the same question. The first is the one the wire's descriptor
     // order already names.
-    let sync = fence(fds[0].as_raw_fd()).map_err(fence_error)?;
+    let sync = fence(sync_source.as_raw_fd()).map_err(fence_error)?;
     fds.push(sync);
 
     let frame = BufferFrame {
@@ -556,7 +609,7 @@ fn fence_error(error: io::Error) -> ExportError {
 /// the kernel will not fence. A caller that only needs the sources maps `Err`
 /// to [`CaptureSources::NONE`].
 pub fn committed_sources_checked(
-    buffer: Option<&WlBuffer>,
+    buffer: Option<&Buffer>,
     has_overlays: bool,
 ) -> Result<CaptureSources, SourceRefusal> {
     decide(buffer, has_overlays, export_sync_file)
@@ -575,8 +628,16 @@ pub enum SourceRefusal {
     NoPlanes,
     /// A second surface tree the window's buffer cannot contain is mapped.
     Overlays,
-    /// The kernel cannot export a read fence for the buffer.
+    /// The kernel says this buffer has no read fence to export (`ENOTTY`,
+    /// `EINVAL`, `ENOENT`). The buffer cannot be a source.
     NoFence(io::Error),
+    /// The readiness check itself failed (`EIO`, `ENOMEM`, a dead context).
+    ///
+    /// This says nothing about the buffer, so it is not a source loss: the
+    /// caller keeps whatever it last knew and asks again on the next commit.
+    /// Treating it as "no fence" would drop a window out of the catalog because
+    /// one ioctl hit a transient kernel error.
+    ProbeFailed(io::Error),
 }
 
 impl fmt::Display for SourceRefusal {
@@ -587,6 +648,9 @@ impl fmt::Display for SourceRefusal {
             Self::NoPlanes => write!(f, "its committed DMA-BUF has no planes"),
             Self::Overlays => write!(f, "it has mapped overlays its buffer cannot contain"),
             Self::NoFence(error) => write!(f, "no read fence can be exported for it ({error})"),
+            Self::ProbeFailed(error) => {
+                write!(f, "its readiness could not be checked ({error})")
+            }
         }
     }
 }
@@ -594,7 +658,7 @@ impl fmt::Display for SourceRefusal {
 /// [`committed_sources_checked`] with the fence call injected, for the decision
 /// table's tests.
 #[cfg(test)]
-fn sources_with<F>(buffer: Option<&WlBuffer>, has_overlays: bool, fence: F) -> CaptureSources
+fn sources_with<F>(buffer: Option<&Buffer>, has_overlays: bool, fence: F) -> CaptureSources
 where
     F: FnOnce(RawFd) -> io::Result<OwnedFd>,
 {
@@ -602,7 +666,7 @@ where
 }
 
 fn decide<F>(
-    buffer: Option<&WlBuffer>,
+    buffer: Option<&Buffer>,
     has_overlays: bool,
     fence: F,
 ) -> Result<CaptureSources, SourceRefusal>
@@ -625,7 +689,14 @@ where
     };
     // Asking is the only way to know. The descriptor is closed immediately: it
     // exists to answer "can this buffer be fenced?", not to be sent anywhere.
-    let fence = fence(plane.as_raw_fd()).map_err(SourceRefusal::NoFence)?;
+    let fence = fence(plane.as_raw_fd()).map_err(|error| match error.raw_os_error() {
+        // Answered, and the answer is "no fence for this buffer".
+        Some(libc::ENOTTY) | Some(libc::EINVAL) | Some(libc::ENOENT) => {
+            SourceRefusal::NoFence(error)
+        }
+        // The question could not be asked. Not an answer about the buffer.
+        _ => SourceRefusal::ProbeFailed(error),
+    })?;
     drop(fence);
     Ok(CaptureSources::COMPOSITOR)
 }
@@ -641,17 +712,21 @@ where
 /// showing the buffer it already had. Reading the attributes would therefore
 /// see `None` on every commit after the first.
 ///
+/// The renderer [`Buffer`], not a raw `WlBuffer`: the renderer's clone is an
+/// `Arc` whose last drop sends `wl_buffer.release`, so holding it is what defers
+/// the client's reuse of the buffer. The raw resource survives a release and
+/// would not hold anything.
+///
 /// An X11 window's committed buffer lives on the wl_surface XWayland gave it,
 /// so both surface kinds are read the same way.
-pub fn committed_buffer(window: &Window) -> Option<WlBuffer> {
+pub fn committed_buffer(window: &Window) -> Option<Buffer> {
     use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 
     let surface = root_surface(window)?;
     with_states(&surface, |states| {
         let state = states.data_map.get::<RendererSurfaceStateUserData>()?;
         let state = state.lock().ok()?;
-        // `Buffer` derefs to the `wl_buffer` the client attached.
-        state.buffer().map(|buffer| (**buffer).clone())
+        state.buffer().cloned()
     })
 }
 
@@ -665,15 +740,18 @@ fn root_surface(window: &Window) -> Option<WlSurface> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use nesprotocol::v4::control::WindowRole;
     use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
     use smithay::backend::allocator::{Fourcc, Modifier};
     use smithay::reexports::wayland_server::backend::ClientData;
-    use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, Display};
+    use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+    use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, Display, Resource};
 
     use crate::catalog::{CatalogChange, WindowCatalogState, WindowMeta};
 
@@ -716,15 +794,44 @@ mod tests {
 
     impl ClientData for TestClient {}
 
-    /// A display and one server-side client, so a `WlBuffer` can be created.
-    fn test_display() -> (Display<BufferDispatch>, Client) {
+    /// A display, one server-side client, and the client's end of the socket.
+    ///
+    /// The peer is kept so a test can see the events the compositor sends: a
+    /// `wl_buffer.release` is only observable from the client's side.
+    fn test_display() -> (Display<BufferDispatch>, Client, UnixStream) {
         let display = Display::<BufferDispatch>::new().expect("a display");
-        let (client_socket, _peer) = UnixStream::pair().expect("a socketpair");
+        let (client_socket, peer) = UnixStream::pair().expect("a socketpair");
         let client = display
             .handle()
             .insert_client(client_socket, Arc::new(TestClient))
             .expect("a client");
-        (display, client)
+        (display, client, peer)
+    }
+
+    /// One event from the client's end of the socket, if one is waiting.
+    ///
+    /// The display writes events into the client's socket on `flush_clients`; a
+    /// header is enough to name the object and the opcode (`wl_buffer` has one
+    /// event, `release`, opcode 0), so any payload is drained and discarded.
+    fn next_event(peer: &mut UnixStream) -> Option<(u32, u16)> {
+        peer.set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("a read timeout");
+        let mut header = [0u8; 8];
+        match peer.read_exact(&mut header) {
+            Ok(()) => {}
+            // Nothing was written: either no event at all, or the socket is not
+            // readable within the timeout.
+            Err(_) => return None,
+        }
+        let object = u32::from_le_bytes(header[0..4].try_into().expect("four bytes"));
+        let word = u32::from_le_bytes(header[4..8].try_into().expect("four bytes"));
+        let size = (word >> 16) as usize;
+        let opcode = (word & 0xffff) as u16;
+        if size > 8 {
+            let mut payload = vec![0u8; size - 8];
+            peer.read_exact(&mut payload).expect("the event body");
+        }
+        Some((object, opcode))
     }
 
     /// A server-side `wl_buffer` owned by `client`, with `data` as its object
@@ -737,6 +844,18 @@ mod tests {
         client
             .create_resource::<WlBuffer, U, D>(&display.handle(), 1, data)
             .expect("a server-side wl_buffer")
+    }
+
+    /// The renderer's view of a fresh server-side `wl_buffer`.
+    ///
+    /// This is what the export path holds: the renderer's `Arc<InnerBuffer>`
+    /// clone, whose last drop is what sends `wl_buffer.release`.
+    fn renderer_buffer<U, D>(display: &Display<BufferDispatch>, client: &Client, data: U) -> Buffer
+    where
+        U: Send + Sync + 'static,
+        D: Dispatch<WlBuffer, U> + 'static,
+    {
+        Buffer::with_implicit(wl_buffer::<U, D>(display, client, data))
     }
 
     /// A `memfd` as an owned descriptor.
@@ -922,13 +1041,15 @@ mod tests {
 
     #[test]
     fn an_ack_releases_the_held_buffer_and_a_cancel_drops_it() {
-        let (display, client) = test_display();
-        let first = wl_buffer::<(), BufferDispatch>(&display, &client, ());
-        let second = wl_buffer::<(), BufferDispatch>(&display, &client, ());
+        let (display, client, _peer) = test_display();
         let mut state = WindowExportState::new();
 
         state.request(7);
-        state.hold(7, 1, first);
+        state.hold(
+            7,
+            1,
+            renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
+        );
         assert!(state.has_hold(7));
         assert_eq!(state.held_seq(7), Some(1));
 
@@ -943,27 +1064,92 @@ mod tests {
             "an ack is not a cancel: the window keeps being exported"
         );
 
-        state.hold(7, 2, second);
+        state.hold(
+            7,
+            2,
+            renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
+        );
         state.cancel(7);
         assert!(!state.has_hold(7), "a cancel drops the hold");
         assert!(!state.is_requested(7));
 
         // A close forgets the window entirely, hold included.
         state.request(8);
-        let third = wl_buffer::<(), BufferDispatch>(&display, &client, ());
-        state.hold(8, 1, third);
+        state.hold(
+            8,
+            1,
+            renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
+        );
         state.close(8);
         assert!(!state.has_hold(8));
         assert!(!state.is_requested(8));
         assert_eq!(state.held_seq(8), None);
+
+        // A hub that goes away clears every request and hold — a held buffer
+        // nobody can ack must not pin a client forever — but keeps sequences.
+        state.request(9);
+        state.hold(
+            9,
+            3,
+            renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
+        );
+        state.request(10);
+        state.cancel_all();
+        assert!(!state.is_requested(9) && !state.is_requested(10));
+        assert!(!state.has_hold(9), "cancel_all drops held buffers");
+        assert_eq!(
+            state.next_seq(9),
+            Some(4),
+            "cancel_all does not rewind a sequence"
+        );
+        assert_eq!(
+            state.next_seq(10),
+            Some(1),
+            "a window that never sent a frame still starts at 1"
+        );
+    }
+
+    /// The hold is the renderer's `Arc`, not the raw resource.
+    ///
+    /// `wl_buffer.release` is sent from `InnerBuffer::drop`, so the only way to
+    /// prove the hold defers it is to drop the renderer's own reference and
+    /// watch the client's end of the socket: nothing until the ack, one
+    /// `release` after it.
+    #[test]
+    fn a_held_renderer_buffer_defers_wl_buffer_release() {
+        let (mut display, client, mut peer) = test_display();
+        let buffer = renderer_buffer::<(), BufferDispatch>(&display, &client, ());
+        let id = buffer.id().protocol_id();
+        let mut state = WindowExportState::new();
+
+        state.request(7);
+        state.hold(7, 1, buffer.clone());
+        // What Smithay's renderer surface state does when a new buffer is
+        // attached: it drops its own reference to the previous one.
+        drop(buffer);
+        display.flush_clients().expect("flushes client events");
+        assert_eq!(
+            next_event(&mut peer),
+            None,
+            "the held renderer buffer defers wl_buffer.release"
+        );
+
+        // The ack drops the last reference, which is the release.
+        assert!(state.ack(7, 1));
+        display.flush_clients().expect("flushes client events");
+        assert_eq!(
+            next_event(&mut peer),
+            Some((id, 0)),
+            "dropping the hold releases the client's buffer"
+        );
     }
 
     #[test]
     fn a_hidden_window_loses_its_compositor_source() {
-        let (display, client) = test_display();
+        let (display, client, _peer) = test_display();
         let dmabuf = memfd_dmabuf(1280, 720, &[(0, 5_120)]);
-        let buffer = wl_buffer::<Dmabuf, BufferDispatch>(&display, &client, dmabuf);
-        let plain = wl_buffer::<(), BufferDispatch>(&display, &client, ());
+        let buffer = renderer_buffer::<Dmabuf, BufferDispatch>(&display, &client, dmabuf);
+        let plain = renderer_buffer::<(), BufferDispatch>(&display, &client, ());
 
         // A dmabuf with no overlays and a readable fence is a compositor source.
         assert_eq!(
@@ -990,6 +1176,17 @@ mod tests {
                 libc::ENOTTY
             ))),
             CaptureSources::NONE
+        );
+        // A probe that could not be asked at all is not an answer about the
+        // buffer: it must not take the source away.
+        assert!(
+            matches!(
+                decide(Some(&buffer), false, |_| Err(io::Error::from_raw_os_error(
+                    libc::EIO
+                ))),
+                Err(SourceRefusal::ProbeFailed(error)) if error.raw_os_error() == Some(libc::EIO)
+            ),
+            "a transient probe failure is not source loss"
         );
         // A buffer that is not a DMA-BUF is not a compositor buffer at all.
         assert!(
@@ -1046,15 +1243,15 @@ mod tests {
 
     #[test]
     fn a_non_dmabuf_or_fenceless_buffer_is_refused() {
-        let (display, client) = test_display();
-        let plain = wl_buffer::<(), BufferDispatch>(&display, &client, ());
+        let (display, client, _peer) = test_display();
+        let plain = renderer_buffer::<(), BufferDispatch>(&display, &client, ());
         match export_buffer(1, 1, &plain) {
             Err(ExportError::NotDmabuf) => {}
             other => panic!("a non-dmabuf must be refused, got {other:?}"),
         }
 
         let dmabuf = memfd_dmabuf(64, 64, &[(0, 256)]);
-        let fenceless = wl_buffer::<Dmabuf, BufferDispatch>(&display, &client, dmabuf);
+        let fenceless = renderer_buffer::<Dmabuf, BufferDispatch>(&display, &client, dmabuf);
         let error = export_buffer(1, 1, &fenceless)
             .expect_err("a buffer with no exportable fence cannot become a frame");
         assert!(matches!(error, ExportError::NoFence { .. }), "{error:?}");
@@ -1076,26 +1273,70 @@ mod tests {
 
     #[test]
     fn sequence_numbers_are_per_window_and_do_not_go_backwards() {
+        let (display, client, _peer) = test_display();
         let mut state = WindowExportState::new();
         state.request(1);
         state.request(2);
 
-        assert_eq!(state.next_seq(1), 1, "a window's first frame is 1");
-        assert_eq!(state.next_seq(1), 2);
-        assert_eq!(state.next_seq(2), 1, "each window has its own sequence");
-        assert_eq!(state.next_seq(1), 3);
+        assert_eq!(state.next_seq(1), Some(1), "a window's first frame is 1");
+        assert_eq!(
+            state.next_seq(1),
+            Some(1),
+            "peeking does not consume a sequence"
+        );
+
+        state.hold(
+            1,
+            1,
+            renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
+        );
+        assert_eq!(
+            state.next_seq(1),
+            Some(2),
+            "a sent frame consumes its sequence"
+        );
+        assert_eq!(
+            state.next_seq(2),
+            Some(1),
+            "each window has its own sequence"
+        );
+
+        state.hold(
+            2,
+            1,
+            renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
+        );
+        assert_eq!(state.next_seq(2), Some(2));
+
+        // Only a frame that was actually sent consumes a sequence: frame 2 of
+        // window 1 is the next one either way.
+        assert_eq!(state.next_seq(1), Some(2));
+        state.hold(
+            1,
+            2,
+            renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
+        );
+        assert!(state.ack(1, 2));
 
         state.cancel(1);
         state.request(1);
         assert_eq!(
             state.next_seq(1),
-            4,
-            "cancelling and requesting again must not replay a sequence"
+            Some(3),
+            "cancelling and requesting again must not replay a sent sequence"
         );
         assert_eq!(
             state.next_seq(2),
-            2,
+            Some(2),
             "one window's frames do not move another's"
         );
+
+        // Exhaustion is a stop, not a panic and not a wrap.
+        state.hold(
+            1,
+            u32::MAX,
+            renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
+        );
+        assert_eq!(state.next_seq(1), None, "a window cannot reuse a sequence");
     }
 }

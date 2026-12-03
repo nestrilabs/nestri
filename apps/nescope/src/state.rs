@@ -17,12 +17,14 @@
 //!   from a proxy Wayland connection.
 
 #![allow(unused)]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use calloop::channel::Sender;
 use nesprotocol::v4::control::CaptureSources;
+use nesprotocol::v4::ids::WindowId;
+use smithay::backend::renderer::utils::Buffer;
 use smithay::desktop::utils::{
     OutputPresentationFeedback, send_frames_surface_tree,
     surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
@@ -34,6 +36,7 @@ use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
 use smithay::reexports::calloop::{LoopHandle, LoopSignal};
 use smithay::reexports::wayland_server::backend::ClientData;
+use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Display, DisplayHandle};
 use smithay::utils::{Clock, Monotonic, Point, Rectangle};
@@ -56,7 +59,7 @@ use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use crate::focus::KeyboardFocusTarget;
 use crate::hdr::HdrState;
 use crate::input::InputEvent;
-use crate::window_export::{self, WindowExportState};
+use crate::window_export::{self, SourceRefusal, WindowExportState};
 use crate::window_ipc::{
     CatalogPublisher, WindowIdentity, identity_of, meta_from_window, window_has_overlays,
 };
@@ -222,6 +225,13 @@ pub struct NescopeState {
     /// Separate from the catalog because it is per-request state, not metadata:
     /// a window is catalogued whether or not anyone is watching its pixels.
     pub window_export: WindowExportState,
+    /// The last source decision per window, and the buffer it was made for.
+    ///
+    /// Answering "can this window be a compositor source" costs one ioctl, and
+    /// most commits cannot change the answer: a damage-only commit keeps the
+    /// same buffer, and so does a client that re-attaches the one it is already
+    /// showing. One entry per window — a new committed buffer replaces it.
+    probed_source: HashMap<WindowId, (WlBuffer, CaptureSources)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -354,6 +364,7 @@ impl NescopeState {
             no_clients_since: None,
             catalog,
             window_export: WindowExportState::new(),
+            probed_source: HashMap::new(),
         };
 
         (state, input_tx)
@@ -565,6 +576,7 @@ impl NescopeState {
     pub(crate) fn close_window(&mut self, identity: &WindowIdentity) {
         if let Some(window) = self.catalog.window_id(identity) {
             self.window_export.close(window);
+            self.probed_source.remove(&window);
         }
         self.catalog.close(identity);
     }
@@ -597,10 +609,16 @@ impl NescopeState {
     ///   read fence, or it is `NONE`;
     /// - a frame is exported only for a requested window, and only when the
     ///   previous frame has been acknowledged (the ack is the backpressure);
-    /// - the frame's `wl_buffer` is held until that ack, so the client cannot
-    ///   get its buffer back while the hub is still reading it.
+    /// - the frame's renderer `Buffer` is held until that ack, so the client is
+    ///   not told it may reuse the buffer while the hub is still reading it.
     ///
-    /// A window that fails to export is marked `NONE` and its request is
+    /// A window whose buffer cannot be a source keeps its catalog entry and
+    /// loses the `COMPOSITOR` source. Its outstanding hold is **not** touched
+    /// here: only an ack, a cancel, a close or the window going hidden ends a
+    /// hold. Dropping one on a commit would release a buffer the hub is still
+    /// reading, which is the whole point of holding it.
+    ///
+    /// A window that fails to *export* is marked `NONE` and its request is
     /// dropped: retrying a buffer the kernel will not fence would log once per
     /// commit and never succeed. The hub can ask again.
     pub(crate) fn publish_committed_buffer(&mut self, window: &Window) {
@@ -616,11 +634,19 @@ impl NescopeState {
             .catalog
             .sources(&identity)
             .is_some_and(|current| !current.is_empty());
-        let sources = match window_export::committed_sources_checked(
-            buffer.as_ref(),
-            window_has_overlays(window),
-        ) {
+        let sources = match self.window_source(id, buffer.as_ref(), window_has_overlays(window)) {
             Ok(sources) => sources,
+            // The question could not be asked, so nothing about the window has
+            // been learned. Keeping the source it had and asking again on the
+            // next commit is the only choice that cannot flap a live stream.
+            Err(SourceRefusal::ProbeFailed(error)) => {
+                tracing::debug!(
+                    window = id,
+                    %error,
+                    "readiness probe failed; keeping the window's source for now"
+                );
+                return;
+            }
             Err(refusal) => {
                 if had_source {
                     tracing::debug!(
@@ -635,9 +661,6 @@ impl NescopeState {
         self.catalog.set_sources(&identity, sources);
 
         if sources.is_empty() {
-            // Nothing can be exported, so nothing may stay held: the buffer a
-            // hold refers to is the one that is gone.
-            self.window_export.drop_hold(id);
             return;
         }
 
@@ -648,13 +671,31 @@ impl NescopeState {
             return;
         }
 
-        let seq = self.window_export.next_seq(id);
+        // Peek, not reserve: a frame the kernel refuses must not burn a
+        // sequence, because the hub has never seen that number.
+        let Some(seq) = self.window_export.next_seq(id) else {
+            // Every sequence this window may use has been sent. Reusing one
+            // would let the hub ack the wrong frame, so the window stops.
+            tracing::warn!(
+                window = id,
+                "window frame sequence exhausted — stopping its export"
+            );
+            self.window_export.cancel(id);
+            return;
+        };
+
         match window_export::export_buffer(id, seq, &buffer) {
             Ok((frame, fds)) => {
                 let raw: Vec<std::os::fd::RawFd> = fds.iter().map(|fd| fd.as_raw_fd()).collect();
                 if !self.catalog.send_frame(frame, &raw) {
-                    // The hub is gone: there is nobody to ack, so holding the
-                    // buffer would only pin a client's memory.
+                    // The frame did not reach the hub, so nothing may be held
+                    // for it: `hold` was not called and the sequence is intact.
+                    // If the hub is gone rather than merely behind, its requests
+                    // and holds go with it; a full socket keeps them, and the
+                    // next commit offers another frame.
+                    if !self.catalog.is_connected() {
+                        self.window_export.cancel_all();
+                    }
                     return;
                 }
                 tracing::trace!(
@@ -678,6 +719,46 @@ impl NescopeState {
                 self.catalog.set_sources(&identity, CaptureSources::NONE);
             }
         }
+    }
+
+    /// The sources a window offers, reusing the last answer for the same buffer.
+    ///
+    /// The decision costs one ioctl, and most commits cannot change it: a commit
+    /// that only carries damage, or one that re-attaches the buffer already
+    /// showing, is the same question about the same buffer.
+    ///
+    /// Only a positive answer is cached. "Can this buffer be fenced" is a
+    /// property of the buffer, so a `COMPOSITOR` answer stays true for that
+    /// buffer — but a refusal can be momentary (`ENOENT` means no fence is
+    /// reserved *yet*), and remembering one would mark a window sourceless for
+    /// the life of a buffer the client is still drawing into. Refusals that are
+    /// structural (not a DMA-BUF, overlays) cost no ioctl to re-derive, so they
+    /// lose nothing by not being cached.
+    fn window_source(
+        &mut self,
+        window: WindowId,
+        buffer: Option<&Buffer>,
+        has_overlays: bool,
+    ) -> Result<CaptureSources, SourceRefusal> {
+        // Overlays are not part of the buffer, so they bypass the cache: a
+        // subsurface can map or unmap while the same buffer stays attached, and
+        // that changes the answer. Checking them costs no ioctl.
+        if !has_overlays
+            && let Some(buffer) = buffer
+            && let Some((probed, sources)) = self.probed_source.get(&window)
+            && *probed == **buffer
+        {
+            return Ok(*sources);
+        }
+
+        let decision = window_export::committed_sources_checked(buffer, has_overlays);
+        if let (Ok(sources), Some(buffer)) = (&decision, buffer)
+            && !sources.is_empty()
+        {
+            self.probed_source
+                .insert(window, ((**buffer).clone(), *sources));
+        }
+        decision
     }
 
     /// Make a window the catalog's primary hint, when it is catalogued.

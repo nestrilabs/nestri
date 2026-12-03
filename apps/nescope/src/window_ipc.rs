@@ -581,38 +581,39 @@ impl<S: CatalogSink> CatalogPublisher<S> {
 
     /// The sources a catalogued window currently reports.
     pub fn sources(&self, identity: &WindowIdentity) -> Option<CaptureSources> {
-        self.window_id(identity).and_then(|id| self.sources_of(id))
-    }
-
-    /// The sources a window id reports, whether or not the caller has its
-    /// identity.
-    ///
-    /// `None` means the catalog does not hold the id at all — a hub request for
-    /// a closed window is not actionable, and honouring it would keep buffer
-    /// state for an id nothing can ever show.
-    pub fn sources_of(&self, window: WindowId) -> Option<CaptureSources> {
+        let key = self.keys.get(identity).copied()?;
+        let id = self.catalog.window(key)?;
         self.catalog
             .entries()
-            .find(|info| info.id == window)
+            .find(|info| info.id == id)
             .map(|info| info.sources)
     }
 
     /// Send one buffer frame with its plane and fence descriptors.
     ///
-    /// Returns whether it was sent. A send that fails drops the sink, and the
-    /// caller must not hold the buffer for a frame the hub never received.
+    /// Returns whether it was sent. The caller must not hold the buffer for a
+    /// frame the hub never received.
+    ///
+    /// A full socket is not a dead hub: `EAGAIN`/`EWOULDBLOCK` drops this one
+    /// frame and keeps the connection, because the next commit will offer
+    /// another. Only the errors a closed peer produces drop the sink.
     pub fn send_frame(&mut self, frame: BufferFrame, fds: &[RawFd]) -> bool {
         let Some(sink) = self.sink.as_mut() else {
             return false;
         };
         match sink.send_message(&WindowIpc::BufferFrame(frame), fds) {
             Ok(()) => true,
-            Err(error) => {
+            Err(error) if hub_is_gone(&error) => {
                 tracing::warn!(
                     %error,
                     "window IPC frame send failed — catalog publishing disabled for this session"
                 );
                 self.sink = None;
+                false
+            }
+            Err(error) => {
+                // Backpressure, not an incident: the hub is behind, not gone.
+                tracing::debug!(%error, "window IPC frame not sent; the hub stays connected");
                 false
             }
         }
@@ -665,6 +666,14 @@ impl<S: CatalogSink> CatalogPublisher<S> {
                 return;
             };
             if let Err(error) = sink.send_message(&message, &[]) {
+                if !hub_is_gone(&error) {
+                    // A full socket is not a dead hub. This one message is
+                    // lost; the next `Changed` carries the whole record, so a
+                    // metadata update repairs itself. (A lost `Opened` cannot;
+                    // wedging the connection would lose everything instead.)
+                    tracing::debug!(%error, "window IPC send failed; the hub stays connected");
+                    continue;
+                }
                 // The hub is gone. Dropping the client keeps the send path
                 // from retrying a dead socket on every commit; the catalog
                 // keeps its state so the compositor is unaffected.
@@ -688,6 +697,33 @@ impl CatalogPublisher<WindowIpcClient> {
 
 // ── Request/ack reader ─────────────────────────────────────────
 
+/// Whether a send failure means the peer is gone rather than merely full.
+///
+/// The socket is non-blocking: a hub that stops reading fills it and every send
+/// reports `EAGAIN` (`EWOULDBLOCK`). Treating that as a disconnect would drop a
+/// healthy hub because it hiccuped, so only the errors a closed connection
+/// produces disconnect — `EPIPE`/`ECONNRESET`/`ECONNABORTED` from a peer that
+/// has gone, `NotConnected`/`UnexpectedEof` from one that never answered. Every
+/// other error keeps the sink and loses one message.
+fn hub_is_gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+/// How many datagrams one wakeup drains before returning to the compositor.
+///
+/// A level-triggered source fires again if anything is left, so a bounded loop
+/// costs nothing and guarantees a hub that floods requests cannot starve a
+/// frame: 64 messages is more than a catalog plus a request/ack exchange and
+/// far less than a millisecond of work.
+const MAX_DATAGRAMS_PER_WAKEUP: usize = 64;
+
 /// Read every datagram the hub has queued and apply it to the export state.
 ///
 /// The socket is a calloop source, so a hub that sends nothing costs one poll
@@ -701,6 +737,7 @@ impl CatalogPublisher<WindowIpcClient> {
 /// compositor keeps running, exactly as it does when the hub was never there.
 pub fn service_window_ipc(socket: &UnixDatagram, state: &mut NescopeState) -> PostAction {
     let mut buf = vec![0u8; MAX_WINDOW_IPC];
+    let mut drained = 0usize;
     loop {
         match recv_window_ipc(socket, &mut buf) {
             Ok((message, fds)) => {
@@ -715,26 +752,13 @@ pub fn service_window_ipc(socket: &UnixDatagram, state: &mut NescopeState) -> Po
                 }
                 match message {
                     WindowIpc::BufferRequest(window) => {
-                        // A request for a window with no compositor source
-                        // cannot be answered with a frame — the design refuses
-                        // the subscription instead. Saying so here is the only
-                        // place the reason is still visible.
-                        match state.catalog.sources_of(window) {
-                            Some(sources) if !sources.is_empty() => {
-                                state.window_export.request(window);
-                                tracing::debug!(window, "window IPC: buffer export requested");
-                            }
-                            Some(_) => tracing::warn!(
-                                window,
-                                "window IPC: buffer request for a window with no compositor source"
-                            ),
-                            // A request for a window the catalog does not hold
-                            // is a race against a close or a hub bug; either way
-                            // there is no buffer to export for it.
-                            None => {
-                                tracing::debug!(window, "window IPC: request for an unknown window")
-                            }
-                        }
+                        // Recorded whether or not the window can be a source.
+                        // The commit path is the one place that knows, and it
+                        // exports nothing for a window whose `sources` is
+                        // `NONE`; deciding here as well would mean a request
+                        // that arrives one commit too early is lost for good.
+                        state.window_export.request(window);
+                        tracing::debug!(window, "window IPC: buffer export requested");
                     }
                     WindowIpc::BufferCancel(window) => {
                         state.window_export.cancel(window);
@@ -763,9 +787,20 @@ pub fn service_window_ipc(socket: &UnixDatagram, state: &mut NescopeState) -> Po
                     %error,
                     "window IPC read failed — window buffer requests disabled for this session"
                 );
+                // Requests and holds must go with the connection: a hold whose
+                // ack can never arrive would pin a client's buffer, and the
+                // client would block in `wl_buffer` reuse for the session.
+                state.window_export.cancel_all();
                 state.catalog.disconnect();
                 return PostAction::Remove;
             }
+        }
+
+        drained += 1;
+        if drained >= MAX_DATAGRAMS_PER_WAKEUP {
+            // Level-triggered: the source fires again immediately while more is
+            // waiting, so control returns to the compositor in bounded time.
+            return PostAction::Continue;
         }
     }
 }

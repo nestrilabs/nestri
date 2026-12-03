@@ -518,15 +518,16 @@ impl XwmHandler for CalloopData {
             .cloned();
 
         if let Some(elem) = elem {
+            // Sources first. The catalog sends each `Changed` as a whole record,
+            // so publishing focus last means the final record a hub sees for a
+            // hidden window is `sources = NONE, focused = false` — never a
+            // hidden entry still claiming `COMPOSITOR`.
+            self.state.publish_window_hidden(&elem);
             // X11 clients unmap and remap on fullscreen and minimise
             // transitions; the window still exists. The catalog keeps the entry
             // and the id, and only `focused` changes. `destroyed_window` is the
             // only actual close.
             self.state.publish_changed(&elem, false);
-            // A hidden window has no buffer anyone can see, so it is not a
-            // compositor source and any held frame goes with it. The record is
-            // sent whole, so the last `Changed` the hub sees is authoritative.
-            self.state.publish_window_hidden(&elem);
             self.state.space.unmap_elem(&elem);
         }
 
