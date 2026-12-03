@@ -42,29 +42,29 @@
 - Test: existing workspace tests
 
 **Interfaces:**
-- Produces: workspace `iroh = "1.5"`, `reed-solomon-erasure = "6"`.
+- Produces: workspace `iroh = "=1.5.0"`, `reed-solomon-erasure = "6"`.
 
-- [ ] **Step 1: Change the pins**
+- [x] **Step 1: Change the pins**
 
-`Cargo.toml`: set `iroh = "1.5"`, add `reed-solomon-erasure = "6"`.
+`Cargo.toml`: set `iroh = "=1.5.0"`, add `reed-solomon-erasure = "6"`.
 `apps/neshub/Cargo.toml`: use `iroh.workspace = true`.
 `crates/nesprotocol/Cargo.toml`: add `reed-solomon-erasure.workspace = true`.
 
-- [ ] **Step 2: Check the workspace**
+- [x] **Step 2: Check the workspace**
 
 Run: `cargo check --workspace`
 Expected: resolution succeeds; errors are limited to iroh 1.5 API changes.
 
-- [ ] **Step 3: Fix only the iroh API breaks**
+- [x] **Step 3: Fix only the iroh API breaks**
 
 Call sites are in `crates/nesclient/src/iroh_recv.rs`, `crates/nesclient/src/lan.rs`, `apps/neshub/src/main.rs` and `apps/neshub/src/session.rs`. Do not change protocol behaviour here.
 
-- [ ] **Step 4: Run the tests**
+- [x] **Step 4: Run the tests**
 
 Run: `cargo test --workspace`
 Expected: PASS; v2-wire tests remain green.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add Cargo.toml Cargo.lock apps/neshub/Cargo.toml crates/nesprotocol/Cargo.toml
