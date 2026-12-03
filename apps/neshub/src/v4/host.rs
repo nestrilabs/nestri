@@ -1758,10 +1758,13 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 "the layer's picture changed",
                 Some(info),
             ));
-        } else if !changed && refresh_pending {
+        } else if !changed && refresh_pending && self.layer_selected(window) {
             // The binding arrived after a refusal but the picture did not
             // move. The client is still suspended, so the registration itself
-            // must be announced or it has no trigger to re-subscribe.
+            // must be announced or it has no trigger to re-subscribe. If a
+            // `Changed` has since added `COMPOSITOR`, that record already
+            // reached the client and the layer's picture must not overwrite
+            // the compositor geometry the window now promises.
             let Some(mut info) = self.host.window(window).cloned() else {
                 return outputs;
             };
@@ -1779,16 +1782,28 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     /// Retract `window`'s layer producer because its pid moved elsewhere.
     ///
     /// The binding is the producer, and a pid names one window. The old
-    /// window's `LAYER` bit, factory entry and live sessions all belonged to
-    /// that binding; leaving any of them behind would promise a stream nothing
-    /// supplies. The refusals come before the synthetic catalog record, the
-    /// same order every other retirement uses.
+    /// window's factory entry and `LAYER` bit belonged to that binding, so both
+    /// go. Its live sessions are retired only when the layer was the selected
+    /// branch: a dual-source window still has a compositor session that the
+    /// moved layer never fed. The refusals come before the synthetic catalog
+    /// record, the same order every other retirement uses.
     fn retract_moved_layer_window(&mut self, window: WindowId) -> Vec<V4Output> {
+        // The branch the old window actually lost. A dual-source window still
+        // has its compositor session; only a layer-selected one needs the
+        // refusal/re-subscribe treatment.
+        let was_layer = self.layer_selected(window);
         self.source_map.set_layer(window, false);
         if self.slot.is_none() {
             self.host.unregister_layer(window);
         }
         self.layer_refresh_requested.remove(&window);
+        if !was_layer {
+            tracing::debug!(
+                window,
+                "a moved layer pid left this window on its compositor source; no session is retired"
+            );
+            return Vec::new();
+        }
         let Some(mut info) = self.host.window(window).cloned() else {
             return Vec::new();
         };
@@ -5253,6 +5268,126 @@ mod tests {
             "the new window is subscribable"
         );
         assert_eq!(host.session_count(), 1);
+    }
+
+    /// A moved pid only takes away the branch the old window was actually
+    /// using. A dual-source window that was on `COMPOSITOR` keeps its live
+    /// session: the layer's pid never fed it, so refusing it would force a
+    /// needless re-subscribe and keyframe.
+    #[test]
+    fn a_moved_layer_pid_does_not_retire_a_compositor_session() {
+        let (mut host, factory) = registering_host();
+        host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+            sources: CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+            has_overlays: false,
+            ..catalog_window(9, 1920, 1080)
+        })));
+        host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+            sources: CaptureSources::LAYER,
+            has_overlays: false,
+            ..catalog_window(10, 1920, 1080)
+        })));
+        host.handle(control(envelope(&hello())));
+        host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 9,
+            pid: 4_242,
+            format: layer_format(),
+        }));
+        host.handle(control(envelope(&ControlMessage::Subscribe {
+            window: 9,
+            profile: profile(),
+        })));
+        assert_eq!(host.session_count(), 1, "the compositor branch is live");
+        assert!(host.host.session(CLIENT, 9).is_some());
+
+        let moved = host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 10,
+            pid: 4_242,
+            format: layer_format(),
+        }));
+
+        assert!(
+            error_codes(&moved).is_empty(),
+            "the compositor session is not refused: {moved:?}"
+        );
+        assert!(
+            !moved.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(decode(bytes), ControlMessage::WindowChanged(info) if info.id == 9)
+            )),
+            "no synthetic record is needed when COMPOSITOR still selects the window: {moved:?}"
+        );
+        assert_eq!(
+            host.session_count(),
+            1,
+            "the old compositor session survives the layer pid's move"
+        );
+        assert!(
+            host.host.session(CLIENT, 9).is_some(),
+            "the same session is still attached"
+        );
+        assert!(
+            !moved.contains(&V4Output::WindowIpc(WindowIpc::BufferCancel(9))),
+            "the surviving session's request is not cancelled"
+        );
+        assert!(
+            !factory.layer_registered(9),
+            "the old window's layer entry is still retracted"
+        );
+        assert_eq!(
+            host.source_map()
+                .get(9)
+                .expect("the window is still catalogued")
+                .sources,
+            CaptureSources::COMPOSITOR,
+            "the old window keeps only its compositor source"
+        );
+        assert_eq!(host.layer_window(4_242), Some(10), "the pid moved");
+    }
+
+    /// A refusal can be answered after a `Changed` added `COMPOSITOR`. The
+    /// window is now on the compositor branch, so the late layer binding must
+    /// not rewrite its geometry to the layer's picture.
+    #[test]
+    fn a_layer_binding_does_not_rewrite_a_compositor_selected_window() {
+        let (mut host, _factory) = registering_host();
+        host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+            sources: CaptureSources::LAYER,
+            has_overlays: false,
+            ..catalog_window(9, 1920, 1080)
+        })));
+        host.handle(control(envelope(&hello())));
+
+        let refused = host.handle(control(envelope(&ControlMessage::Subscribe {
+            window: 9,
+            profile: profile(),
+        })));
+        assert_eq!(error_codes(&refused), vec![errors::CAPTURE_UNAVAILABLE]);
+        assert_eq!(host.session_count(), 0);
+
+        // The compositor offer arrives before the lost binding is re-sent.
+        host.handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
+            sources: CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+            has_overlays: false,
+            ..catalog_window(9, 1280, 720)
+        })));
+
+        let resumed = host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 9,
+            pid: 4_242,
+            format: layer_format(),
+        }));
+
+        assert!(
+            resumed.is_empty(),
+            "a compositor-selected window owes no layer broadcast: {resumed:?}"
+        );
+        assert_eq!(
+            host.window(9).map(|info| (info.width, info.height)),
+            Some((1280, 720)),
+            "the late binding did not replace the compositor geometry with the layer's"
+        );
     }
 
     /// A selected `LAYER` with no registered entry is a lost binding, not an
