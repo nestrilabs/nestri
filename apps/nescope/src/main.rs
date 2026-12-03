@@ -75,11 +75,12 @@ mod libinput_backend;
 //mod screenshot_ipc;
 //mod screenshot_wire;
 mod state;
+mod window_export;
 mod window_ipc;
 mod xwm;
 
 use crate::input::{decode_wire_event, process_input};
-use crate::window_ipc::{CatalogPublisher, WindowIpcClient};
+use crate::window_ipc::{CatalogPublisher, WindowIpcClient, service_window_ipc};
 use state::{CalloopData, ClientState, NescopeState};
 
 // ---------------------------------------------------------------------------
@@ -336,19 +337,25 @@ fn main() {
     // Dial out, like the input IPC: the hub is the listener, so there is no
     // race against a socket that does not exist yet and no listening socket to
     // leak. Absent means catalog publishing is off, not that nescope fails.
-    let catalog = match WindowIpcClient::connect(std::path::Path::new(&args.window_ipc)) {
-        Ok(client) => {
-            tracing::info!("Connected to window IPC socket: {}", args.window_ipc);
-            CatalogPublisher::with_sink(Some(client))
-        }
-        Err(e) => {
-            tracing::warn!(
-                "Window IPC socket {} unavailable ({e}) — catalog publishing disabled",
-                args.window_ipc
-            );
-            CatalogPublisher::disabled()
-        }
-    };
+    //
+    // The same connection carries the hub's requests back: `BufferRequest`,
+    // `BufferCancel` and `BufferAck`. Its read half becomes a calloop source
+    // below, so they are read with the compositor rather than on a thread.
+    let (catalog, window_ipc_reader) =
+        match WindowIpcClient::connect(std::path::Path::new(&args.window_ipc)) {
+            Ok(client) => {
+                tracing::info!("Connected to window IPC socket: {}", args.window_ipc);
+                let reader = client.reader();
+                (CatalogPublisher::with_sink(Some(client)), Some(reader))
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Window IPC socket {} unavailable ({e}) — catalog publishing disabled",
+                    args.window_ipc
+                );
+                (CatalogPublisher::disabled(), None)
+            }
+        };
 
     // ── Compositor state ──────────────────────────────────────────────────
     let (mut state, _input_tx) = NescopeState::new(
@@ -363,6 +370,21 @@ fn main() {
     );
     if args.xwayland {
         state.init_xwayland(&loop_handle, Some(args.x_display));
+    }
+
+    // ── Window request/ack reader ─────────────────────────────────────────
+    // One calloop source on the socket the catalog publishes to. Level-triggered
+    // and non-blocking: a request that arrives mid-frame is drained in one
+    // callback and cannot delay a commit. A hub that hangs up returns
+    // `PostAction::Remove`, which drops the reader; the catalog keeps its state
+    // and the compositor runs on.
+    if let Some(socket) = window_ipc_reader {
+        loop_handle
+            .insert_source(
+                Generic::new(socket, Interest::READ, Mode::Level),
+                |_, socket, data| Ok(service_window_ipc(socket, &mut data.state)),
+            )
+            .expect("Failed to register window IPC reader");
     }
 
     // Said out loud because in compositor mode nothing else can work them out.

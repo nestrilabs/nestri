@@ -104,25 +104,31 @@ impl CompositorHandler for NescopeState {
         let Some(window) = self
             .space
             .elements()
-            .find(|w| {
-                w.toplevel()
-                    .map(|t| t.wl_surface() == &root)
-                    .unwrap_or(false)
-            })
+            .find(|w| shows_surface(w, &root))
             .cloned()
         else {
             return;
         };
 
-        window.on_commit();
-        self.game_frame_count += 1;
-        self.present_now(&root, &window);
+        // Frame-callback pacing and presentation feedback stay toplevel-only:
+        // an X11 window's commits arrive on XWayland's surface and are paced by
+        // the X11 side, exactly as before this task.
+        if window.toplevel().is_some() {
+            window.on_commit();
+            self.game_frame_count += 1;
+            self.present_now(&root, &window);
+        }
 
         // A commit is where title, app id, fullscreen and the surface tree
         // become current, so it is also where the catalog re-reads them. The
         // catalog sends `Changed` only if a field actually differs.
         let focused = self.window_has_keyboard_focus(&window);
         self.publish_changed(&window, focused);
+
+        // And it is the only moment a new buffer exists: the export path reads
+        // the just-committed buffer, publishes whether the window is a
+        // compositor source, and exports one frame when the hub asked for it.
+        self.publish_committed_buffer(&window);
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
@@ -517,6 +523,10 @@ impl XwmHandler for CalloopData {
             // and the id, and only `focused` changes. `destroyed_window` is the
             // only actual close.
             self.state.publish_changed(&elem, false);
+            // A hidden window has no buffer anyone can see, so it is not a
+            // compositor source and any held frame goes with it. The record is
+            // sent whole, so the last `Changed` the hub sees is authoritative.
+            self.state.publish_window_hidden(&elem);
             self.state.space.unmap_elem(&elem);
         }
 
@@ -656,6 +666,25 @@ impl XwmHandler for NescopeState {
     fn property_notify(&mut self, _: XwmId, _: X11Surface, _: WmWindowProperty) {}
     fn resize_request(&mut self, _: XwmId, _: X11Surface, _: u32, _: ResizeEdge) {}
     fn move_request(&mut self, _: XwmId, _: X11Surface, _: u32) {}
+}
+
+// ===========================================================================
+// Helpers
+// ===========================================================================
+
+/// Whether `window` presents `surface` as its root.
+///
+/// A Wayland window is its toplevel's wl_surface; an X11 window is the
+/// wl_surface XWayland gave it. A subsurface commit walks up to the root before
+/// this is asked, so a window is only ever matched by its root.
+fn shows_surface(window: &Window, surface: &WlSurface) -> bool {
+    if let Some(toplevel) = window.toplevel() {
+        return toplevel.wl_surface() == surface;
+    }
+    window
+        .x11_surface()
+        .and_then(|x11| x11.wl_surface())
+        .is_some_and(|root| &root == surface)
 }
 
 // ===========================================================================

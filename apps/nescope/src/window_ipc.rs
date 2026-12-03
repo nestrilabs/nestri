@@ -16,6 +16,13 @@
 //! and unmap a window, so a catalog change and the Wayland event that caused it
 //! are never reordered.
 //!
+//! The same connection carries the hub's answers back: `BufferRequest`,
+//! `BufferCancel` and `BufferAck`. [`WindowIpcClient::reader`] hands the
+//! socket's read half to a calloop source ([`service_window_ipc`]), so those
+//! messages are read with the compositor instead of on a thread, and the socket
+//! is non-blocking so a request cannot delay a frame. A hub that hangs up drops
+//! the source and the send path; the catalog and the compositor are untouched.
+//!
 //! # Identity
 //!
 //! A [`WindowKey`] is process-local and never leaves nescope. This module mints
@@ -39,10 +46,14 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
+use std::sync::Arc;
 
-use nesprotocol::v4::control::WindowRole;
+use calloop::PostAction;
+use nesprotocol::v4::control::{CaptureSources, WindowRole};
 use nesprotocol::v4::ids::WindowId;
-use nesprotocol::v4::window_ipc::{WindowIpc, send_window_ipc};
+use nesprotocol::v4::window_ipc::{
+    BufferFrame, MAX_WINDOW_IPC, WindowIpc, recv_window_ipc, send_window_ipc,
+};
 use smithay::desktop::Window;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::Resource;
@@ -54,17 +65,19 @@ use smithay::wayland::compositor::{
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 
 use crate::catalog::{CatalogChange, WindowCatalogState, WindowKey, WindowMeta};
+use crate::state::NescopeState;
 
 // ── The socket ─────────────────────────────────────────────────
 
 /// A connected `SOCK_SEQPACKET` socket to the hub's window IPC.
 ///
-/// The socket is non-blocking: a hub that stops reading must not stall the
-/// compositor's event loop. A send that cannot complete is treated as a failed
-/// send — the client is dropped, the catalog is not.
-#[derive(Debug)]
+/// The socket is non-blocking and shared: the publisher sends on it and the
+/// calloop reader source receives on it, and both hold the same descriptor.
+/// A send that cannot complete is treated as a failed send — the client is
+/// dropped, the catalog is not.
+#[derive(Debug, Clone)]
 pub struct WindowIpcClient {
-    socket: UnixDatagram,
+    socket: Arc<UnixDatagram>,
 }
 
 impl WindowIpcClient {
@@ -101,27 +114,40 @@ impl WindowIpcClient {
         if connected != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { socket })
+        Ok(Self {
+            socket: Arc::new(socket),
+        })
     }
 
-    /// Send one catalog message. Catalog messages carry no descriptors.
+    /// Send one message. Catalog messages carry no descriptors; a buffer frame
+    /// carries its planes and its fence.
     pub fn send(&self, message: &WindowIpc, fds: &[RawFd]) -> io::Result<()> {
         send_window_ipc(&self.socket, message, fds)
     }
+
+    /// A handle on the same socket, for the event loop to read the hub's
+    /// requests from while the publisher keeps sending on it.
+    ///
+    /// One socket, two directions: the hub sends `BufferRequest`,
+    /// `BufferCancel` and `BufferAck` back down the connection nescope dialled.
+    pub fn reader(&self) -> Arc<UnixDatagram> {
+        self.socket.clone()
+    }
 }
 
-/// Anything the publisher can send a catalog message to.
+/// Anything the publisher can send a catalog message or a buffer frame to.
 ///
 /// A trait rather than a concrete socket so the adapter's bookkeeping can be
-/// tested without a hub: the tests hand it a recorder.
+/// tested without a hub: the tests hand it a recorder. `fds` is empty for every
+/// catalog message and is the planes-then-fence list for a buffer frame.
 pub trait CatalogSink {
     /// Send one message. An error means the sink is gone.
-    fn send_message(&mut self, message: &WindowIpc) -> io::Result<()>;
+    fn send_message(&mut self, message: &WindowIpc, fds: &[RawFd]) -> io::Result<()>;
 }
 
 impl CatalogSink for WindowIpcClient {
-    fn send_message(&mut self, message: &WindowIpc) -> io::Result<()> {
-        self.send(message, &[])
+    fn send_message(&mut self, message: &WindowIpc, fds: &[RawFd]) -> io::Result<()> {
+        self.send(message, fds)
     }
 }
 
@@ -292,7 +318,7 @@ fn window_facts(window: &Window) -> WindowFacts {
                 .current_state()
                 .states
                 .contains(xdg_toplevel::State::Fullscreen),
-            subsurfaces: subsurface_tree(surface),
+            subsurfaces: window_subsurfaces(window),
             size,
         }
     } else if let Some(x11) = window.x11_surface() {
@@ -309,10 +335,7 @@ fn window_facts(window: &Window) -> WindowFacts {
             // property here would claim a state nothing else in nescope
             // agrees with.
             fullscreen: false,
-            subsurfaces: x11
-                .wl_surface()
-                .map(|surface| subsurface_tree(&surface))
-                .unwrap_or_default(),
+            subsurfaces: window_subsurfaces(window),
             size,
         }
     } else {
@@ -335,7 +358,33 @@ fn committed_size(window: &Window) -> Option<(u32, u32)> {
     (size.w > 0 && size.h > 0).then_some((size.w as u32, size.h as u32))
 }
 
-/// The subsurface tree below a window's root surface.
+/// The subsurface trees below a window's root surface, mapped or not.
+///
+/// An X11 window's tree hangs off the wl_surface XWayland gave it, so both
+/// surface kinds are read the same way.
+fn window_subsurfaces(window: &Window) -> Vec<SurfaceNode> {
+    let root = window
+        .toplevel()
+        .map(|toplevel| toplevel.wl_surface().clone())
+        .or_else(|| window.x11_surface().and_then(|x11| x11.wl_surface()));
+    root.map(|surface| subsurface_tree(&surface))
+        .unwrap_or_default()
+}
+
+/// Whether a window presents more than its own committed buffer.
+///
+/// This is the same `has_overlays` the catalog reports, asked directly of a
+/// [`Window`]: the buffer-export path needs the answer without building a whole
+/// metadata record for it.
+pub fn window_has_overlays(window: &Window) -> bool {
+    window_subsurfaces(window)
+        .iter()
+        .map(SurfaceNode::mapped_count)
+        .sum::<usize>()
+        > 0
+}
+
+/// The subsurface tree below a surface.
 ///
 /// `mapped` is a committed buffer: a subsurface that has not committed one is
 /// not presented, so it is not an overlay yet. Nested subsurfaces count too —
@@ -514,12 +563,73 @@ impl<S: CatalogSink> CatalogPublisher<S> {
         self.dispatch(changes);
     }
 
-    /// The id a catalogued window was given.
+    /// Report which capture sources a catalogued window offers.
     ///
-    /// The tests assert identity survives an unmap/remap through it; a later
-    /// task that needs the wire id from a window identity wants this rather
-    /// than the key.
-    #[allow(dead_code)]
+    /// `sources` is metadata: the catalog emits `Changed` only when it actually
+    /// differs, so reporting the same set on every commit is free. A window
+    /// that is not catalogued has no sources to report and is ignored.
+    pub fn set_sources(&mut self, identity: &WindowIdentity, sources: CaptureSources) {
+        let Some(&key) = self.keys.get(identity) else {
+            return;
+        };
+        let Some(id) = self.catalog.window(key) else {
+            return;
+        };
+        let changes = self.catalog.set_sources(id, sources);
+        self.dispatch(changes);
+    }
+
+    /// The sources a catalogued window currently reports.
+    pub fn sources(&self, identity: &WindowIdentity) -> Option<CaptureSources> {
+        self.window_id(identity).and_then(|id| self.sources_of(id))
+    }
+
+    /// The sources a window id reports, whether or not the caller has its
+    /// identity.
+    ///
+    /// `None` means the catalog does not hold the id at all — a hub request for
+    /// a closed window is not actionable, and honouring it would keep buffer
+    /// state for an id nothing can ever show.
+    pub fn sources_of(&self, window: WindowId) -> Option<CaptureSources> {
+        self.catalog
+            .entries()
+            .find(|info| info.id == window)
+            .map(|info| info.sources)
+    }
+
+    /// Send one buffer frame with its plane and fence descriptors.
+    ///
+    /// Returns whether it was sent. A send that fails drops the sink, and the
+    /// caller must not hold the buffer for a frame the hub never received.
+    pub fn send_frame(&mut self, frame: BufferFrame, fds: &[RawFd]) -> bool {
+        let Some(sink) = self.sink.as_mut() else {
+            return false;
+        };
+        match sink.send_message(&WindowIpc::BufferFrame(frame), fds) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "window IPC frame send failed — catalog publishing disabled for this session"
+                );
+                self.sink = None;
+                false
+            }
+        }
+    }
+
+    /// Drop the connection without touching the catalog.
+    ///
+    /// Called when the socket reports the hub has gone: the compositor keeps
+    /// its windows and its ids, and nothing tries to send on a dead socket.
+    pub fn disconnect(&mut self) {
+        self.sink = None;
+    }
+
+    /// The wire id a catalogued window was given.
+    ///
+    /// Read by the buffer-export path: the export state is keyed by
+    /// [`WindowId`] because that is what the hub names in a request.
     pub fn window_id(&self, identity: &WindowIdentity) -> Option<WindowId> {
         self.catalog.window(self.keys.get(identity).copied()?)
     }
@@ -554,7 +664,7 @@ impl<S: CatalogSink> CatalogPublisher<S> {
             let Some(sink) = self.sink.as_mut() else {
                 return;
             };
-            if let Err(error) = sink.send_message(&message) {
+            if let Err(error) = sink.send_message(&message, &[]) {
                 // The hub is gone. Dropping the client keeps the send path
                 // from retrying a dead socket on every commit; the catalog
                 // keeps its state so the compositor is unaffected.
@@ -576,6 +686,90 @@ impl CatalogPublisher<WindowIpcClient> {
     }
 }
 
+// ── Request/ack reader ─────────────────────────────────────────
+
+/// Read every datagram the hub has queued and apply it to the export state.
+///
+/// The socket is a calloop source, so a hub that sends nothing costs one poll
+/// entry and a hub that sends a burst is drained in one callback. The socket is
+/// non-blocking, so a short read returns `WouldBlock` and the loop returns to
+/// the compositor: a request cannot stall a frame.
+///
+/// Returns the calloop action. `Remove` means the hub is gone — a closed
+/// connection, a socket error, or a datagram this build refuses. The reader
+/// and the send path are both dropped; the catalog keeps every window and the
+/// compositor keeps running, exactly as it does when the hub was never there.
+pub fn service_window_ipc(socket: &UnixDatagram, state: &mut NescopeState) -> PostAction {
+    let mut buf = vec![0u8; MAX_WINDOW_IPC];
+    loop {
+        match recv_window_ipc(socket, &mut buf) {
+            Ok((message, fds)) => {
+                // Every host → compositor message carries none. The descriptors
+                // are dropped with `fds`, so an unexpected one is closed rather
+                // than leaked.
+                if !fds.is_empty() {
+                    tracing::warn!(
+                        count = fds.len(),
+                        "window IPC: the hub sent descriptors with a message that defines none"
+                    );
+                }
+                match message {
+                    WindowIpc::BufferRequest(window) => {
+                        // A request for a window with no compositor source
+                        // cannot be answered with a frame — the design refuses
+                        // the subscription instead. Saying so here is the only
+                        // place the reason is still visible.
+                        match state.catalog.sources_of(window) {
+                            Some(sources) if !sources.is_empty() => {
+                                state.window_export.request(window);
+                                tracing::debug!(window, "window IPC: buffer export requested");
+                            }
+                            Some(_) => tracing::warn!(
+                                window,
+                                "window IPC: buffer request for a window with no compositor source"
+                            ),
+                            // A request for a window the catalog does not hold
+                            // is a race against a close or a hub bug; either way
+                            // there is no buffer to export for it.
+                            None => {
+                                tracing::debug!(window, "window IPC: request for an unknown window")
+                            }
+                        }
+                    }
+                    WindowIpc::BufferCancel(window) => {
+                        state.window_export.cancel(window);
+                        tracing::debug!(window, "window IPC: buffer export cancelled");
+                    }
+                    WindowIpc::BufferAck { window, seq } => {
+                        if state.window_export.ack(window, seq) {
+                            tracing::trace!(window, seq, "window IPC: frame acknowledged");
+                        }
+                    }
+                    other => tracing::warn!(
+                        kind = other.kind(),
+                        "window IPC: the hub sent a message only the compositor sends"
+                    ),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return PostAction::Continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                // A connected seqpacket socket reads zero bytes when the peer
+                // hangs up, which is a truncated message here. Both that and a
+                // real error mean there is nobody left to answer.
+                tracing::warn!(
+                    %error,
+                    "window IPC read failed — window buffer requests disabled for this session"
+                );
+                state.catalog.disconnect();
+                return PostAction::Remove;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod catalog_tests {
     use std::cell::RefCell;
@@ -593,7 +787,7 @@ mod catalog_tests {
     }
 
     impl CatalogSink for RecordingSink {
-        fn send_message(&mut self, message: &WindowIpc) -> io::Result<()> {
+        fn send_message(&mut self, message: &WindowIpc, _fds: &[RawFd]) -> io::Result<()> {
             if self.fail {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "hub went away"));
             }

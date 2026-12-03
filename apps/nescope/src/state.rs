@@ -18,9 +18,11 @@
 
 #![allow(unused)]
 use std::collections::HashSet;
+use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use calloop::channel::Sender;
+use nesprotocol::v4::control::CaptureSources;
 use smithay::desktop::utils::{
     OutputPresentationFeedback, send_frames_surface_tree,
     surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
@@ -54,7 +56,10 @@ use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use crate::focus::KeyboardFocusTarget;
 use crate::hdr::HdrState;
 use crate::input::InputEvent;
-use crate::window_ipc::{CatalogPublisher, WindowIdentity, identity_of, meta_from_window};
+use crate::window_export::{self, WindowExportState};
+use crate::window_ipc::{
+    CatalogPublisher, WindowIdentity, identity_of, meta_from_window, window_has_overlays,
+};
 
 // ---------------------------------------------------------------------------
 // CalloopData — threaded through the event loop
@@ -212,6 +217,11 @@ pub struct NescopeState {
     /// here. With no hub connected this still tracks windows, so the
     /// compositor's behaviour does not depend on one being present.
     pub catalog: CatalogPublisher,
+    /// The hub's buffer requests, the frames they hold, and their sequences.
+    ///
+    /// Separate from the catalog because it is per-request state, not metadata:
+    /// a window is catalogued whether or not anyone is watching its pixels.
+    pub window_export: WindowExportState,
 }
 
 // ---------------------------------------------------------------------------
@@ -343,6 +353,7 @@ impl NescopeState {
             game_launched: false,
             no_clients_since: None,
             catalog,
+            window_export: WindowExportState::new(),
         };
 
         (state, input_tx)
@@ -537,13 +548,136 @@ impl NescopeState {
     /// Remove a window from the catalog. Safe to call more than once.
     pub(crate) fn publish_closed(&mut self, window: &Window) {
         if let Some(identity) = identity_of(window) {
-            self.catalog.close(&identity);
+            self.close_window(&identity);
         }
     }
 
     /// Remove a window the caller only has an identity for.
     pub(crate) fn publish_closed_identity(&mut self, identity: &WindowIdentity) {
+        self.close_window(identity);
+    }
+
+    /// Close a window: catalog entry, buffer request, hold and sequence.
+    ///
+    /// A closed id is retired, so nothing may survive against it — a held
+    /// `wl_buffer` on a window that no longer exists would keep a client's
+    /// buffer alive for an ack that can never arrive.
+    pub(crate) fn close_window(&mut self, identity: &WindowIdentity) {
+        if let Some(window) = self.catalog.window_id(identity) {
+            self.window_export.close(window);
+        }
         self.catalog.close(identity);
+    }
+
+    /// A window that stopped being presented: no source, no hold.
+    ///
+    /// The catalog entry stays (the design keeps a hidden window listed), but
+    /// it must not claim a compositor source: a subscription to an entry whose
+    /// buffer nobody can see is refused with `CAPTURE_UNAVAILABLE`, and that
+    /// refusal is only honest while `sources` says `NONE`. Any request stays —
+    /// an X11 client unmaps and remaps on fullscreen and minimise, and a remap
+    /// should not need a new request.
+    pub(crate) fn publish_window_hidden(&mut self, window: &Window) {
+        let Some(identity) = identity_of(window) else {
+            return;
+        };
+        let Some(id) = self.catalog.window_id(&identity) else {
+            return;
+        };
+        self.window_export.drop_hold(id);
+        self.catalog.set_sources(&identity, CaptureSources::NONE);
+    }
+
+    /// Re-read a window's committed buffer, publish its sources, and export one
+    /// frame when the hub has asked for that window.
+    ///
+    /// This is the whole export policy in one place:
+    ///
+    /// - the source is a committed DMA-BUF with no overlays and an exportable
+    ///   read fence, or it is `NONE`;
+    /// - a frame is exported only for a requested window, and only when the
+    ///   previous frame has been acknowledged (the ack is the backpressure);
+    /// - the frame's `wl_buffer` is held until that ack, so the client cannot
+    ///   get its buffer back while the hub is still reading it.
+    ///
+    /// A window that fails to export is marked `NONE` and its request is
+    /// dropped: retrying a buffer the kernel will not fence would log once per
+    /// commit and never succeed. The hub can ask again.
+    pub(crate) fn publish_committed_buffer(&mut self, window: &Window) {
+        let Some(identity) = identity_of(window) else {
+            return;
+        };
+        let Some(id) = self.catalog.window_id(&identity) else {
+            return;
+        };
+
+        let buffer = window_export::committed_buffer(window);
+        let had_source = self
+            .catalog
+            .sources(&identity)
+            .is_some_and(|current| !current.is_empty());
+        let sources = match window_export::committed_sources_checked(
+            buffer.as_ref(),
+            window_has_overlays(window),
+        ) {
+            Ok(sources) => sources,
+            Err(refusal) => {
+                if had_source {
+                    tracing::debug!(
+                        window = id,
+                        %refusal,
+                        "window is no longer a compositor source"
+                    );
+                }
+                CaptureSources::NONE
+            }
+        };
+        self.catalog.set_sources(&identity, sources);
+
+        if sources.is_empty() {
+            // Nothing can be exported, so nothing may stay held: the buffer a
+            // hold refers to is the one that is gone.
+            self.window_export.drop_hold(id);
+            return;
+        }
+
+        let Some(buffer) = buffer else {
+            return;
+        };
+        if !self.window_export.is_requested(id) || self.window_export.has_hold(id) {
+            return;
+        }
+
+        let seq = self.window_export.next_seq(id);
+        match window_export::export_buffer(id, seq, &buffer) {
+            Ok((frame, fds)) => {
+                let raw: Vec<std::os::fd::RawFd> = fds.iter().map(|fd| fd.as_raw_fd()).collect();
+                if !self.catalog.send_frame(frame, &raw) {
+                    // The hub is gone: there is nobody to ack, so holding the
+                    // buffer would only pin a client's memory.
+                    return;
+                }
+                tracing::trace!(
+                    window = id,
+                    seq,
+                    planes = raw.len() - 1,
+                    "exported a window buffer"
+                );
+                self.window_export.hold(id, seq, buffer);
+            }
+            Err(error) => {
+                // The availability probe passed and the export still failed:
+                // the fence went away between the two calls, or a plane could
+                // not be duplicated. No frame without its fence may be sent.
+                tracing::warn!(
+                    window = id,
+                    %error,
+                    "window buffer export refused — the window is not a compositor source"
+                );
+                self.window_export.cancel(id);
+                self.catalog.set_sources(&identity, CaptureSources::NONE);
+            }
+        }
     }
 
     /// Make a window the catalog's primary hint, when it is catalogued.
