@@ -57,7 +57,7 @@ use super::capture_loop::LayerCapture;
 use super::compositor_import::{ImportError, ImportedWindow};
 use super::encoded::{CaptureFormat, EncodedSlot, PreEncodedFactory};
 use super::frame_store::{CompositorFrameStore, StoredFrame};
-use super::hybrid_factory::SourceMap;
+use super::hybrid_factory::{SourceEntry, SourceMap};
 use super::window_ipc::WindowIpcServer;
 
 /// The one ALPN a Plan 2A connection speaks.
@@ -288,6 +288,48 @@ pub enum V4Output {
     /// subscription for a window ends, and `BufferAck` after the sessions have
     /// finished with an exported frame.
     WindowIpc(WindowIpc),
+}
+
+/// Which producer a window's next session would use.
+///
+/// This is the same choice [`super::hybrid_factory::HybridFactory`] makes from
+/// the [`SourceMap`] entry: the compositor whenever its bit is set, the layer
+/// only when it is the sole source and the window has no overlays, and nothing
+/// otherwise. The host compares it before and after a catalog change to know
+/// whether a live session's producer has been replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectedSource {
+    /// The compositor's committed buffer.
+    Compositor,
+    /// The layer's already-encoded datagrams.
+    Layer,
+    /// No producer the factory would accept.
+    None,
+}
+
+impl SelectedSource {
+    /// The source `entry` selects, if the map has one.
+    fn of(entry: Option<SourceEntry>) -> Self {
+        let Some(entry) = entry else {
+            return Self::None;
+        };
+        if entry.sources.contains(CaptureSources::COMPOSITOR) {
+            Self::Compositor
+        } else if entry.sources.intersects(CaptureSources::LAYER) && !entry.has_overlays {
+            Self::Layer
+        } else {
+            Self::None
+        }
+    }
+
+    /// The name this source has in the host's one switch log line.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Compositor => "compositor",
+            Self::Layer => "layer",
+            Self::None => "none",
+        }
+    }
 }
 
 /// The host side of one v4 session: a catalog, sessions and the slot they read.
@@ -655,6 +697,50 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         } else {
             CaptureSources::NONE
         }
+    }
+
+    /// The producer the factory would choose for `window` right now.
+    fn selected_source(&self, window: WindowId) -> SelectedSource {
+        SelectedSource::of(self.source_map.get(window))
+    }
+
+    /// Retire `window`'s sessions because its selected producer changed.
+    ///
+    /// A session holds the encoder its subscription was created with; it cannot
+    /// be moved to the other branch, and the old branch's frames are no longer
+    /// part of the stream the client will decode. The old frame in the store
+    /// and any bytes the layer left in its slot are dropped for the same
+    /// reason: the next subscription starts from the new producer's keyframe,
+    /// never from a delta or an old keyframe.
+    ///
+    /// The watching clients are told `CAPTURE_UNAVAILABLE`, the refusal they
+    /// retire and re-subscribe on. `WindowChanged` with the new `sources` has
+    /// already been queued by the caller, so the client knows what to ask for.
+    /// The request set is left to the caller's `reconcile_requests`, which sees
+    /// no session here and cancels it.
+    fn retire_for_source_switch(
+        &mut self,
+        window: WindowId,
+        from: SelectedSource,
+        to: SelectedSource,
+    ) -> Vec<ClientId> {
+        let clients = self.clients_watching(window);
+        let retired = self.host.retire_window(window);
+        if let Some(store) = &self.frame_store {
+            store.remove(window);
+        }
+        // The layer's slot belongs to the factory, so the session layer asks it
+        // to forget the old stream's last frame.
+        self.host.clear_layer_frame(window);
+        tracing::info!(
+            window,
+            retired,
+            clients = clients.len(),
+            from = from.name(),
+            to = to.name(),
+            "the window's capture source changed; its session is retired"
+        );
+        clients
     }
 
     /// Layer frames dropped because their sender had no window binding.
@@ -1082,6 +1168,11 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 self.host.window_opened(info)
             }
             WindowIpc::Changed(mut info) => {
+                // The selection before this change. Read before the layer
+                // binding is healed and before the map is rewritten: both can
+                // remove a source this change carried, and the old choice is
+                // what says the live session's producer has moved.
+                let previous = self.selected_source(info.id);
                 // nescope's `Changed` carries logical geometry. The catalog
                 // this host publishes is the buffer's pixel size. A logical
                 // size change is metadata until a buffer of that size actually
@@ -1116,42 +1207,56 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 self.source_map
                     .set(info.id, info.sources, info.has_overlays);
 
+                // The choice the factory would now make. A source that changed
+                // under a live session retires it, whether the old branch was
+                // lost or the other branch is now preferred.
+                let current = self.selected_source(info.id);
+                let switched = previous != current;
+
                 // A window that gains its compositor source after a session
                 // exists needs a request; one that loses it is cancelled below.
+                // A switch retires the session instead, so the request belongs
+                // to the re-subscribe: forcing one here would ask for a window
+                // with no subscriber and lose the cancel.
                 let was_unavailable = self
                     .host
                     .window(info.id)
                     .is_none_or(|old| !old.sources.intersects(CaptureSources::COMPOSITOR));
-                if was_unavailable && info.sources.intersects(CaptureSources::COMPOSITOR) {
+                if !switched
+                    && was_unavailable
+                    && info.sources.intersects(CaptureSources::COMPOSITOR)
+                {
                     self.requested.remove(&info.id);
                 }
 
-                // A source that disappeared is not a stream: retire what was
-                // watching it and tell those clients why, rather than leaving a
-                // frameless session holding an encoder slot. `LAYER` counts as
-                // a source here — the layer path is a producer too — and which
-                // of the two a window uses is `SourceMap`'s decision, made
-                // later than this catalog.
-                let clients = if info
+                // A selected producer that changed is not the stream the live
+                // session was created for. A duplicate or metadata `Changed`
+                // selects the same source and retires nothing.
+                let mut clients = Vec::new();
+                if switched {
+                    clients = self.retire_for_source_switch(info.id, previous, current);
+                } else if !info
                     .sources
                     .intersects(CaptureSources::COMPOSITOR | CaptureSources::LAYER)
                 {
-                    Vec::new()
-                } else {
-                    let clients = self.clients_watching(info.id);
-                    let retired = self.host.retire_window(info.id);
+                    // The window had no source before this change either. No
+                    // session can exist, but a frame or a proven size would be
+                    // a stale claim about a window with no producer.
                     if let Some(store) = &self.frame_store {
                         store.remove(info.id);
                     }
-                    self.buffer_sizes.remove(&info.id);
-                    tracing::info!(
+                    tracing::debug!(
                         window = info.id,
-                        retired,
-                        clients = clients.len(),
-                        "window lost its compositor source; its sessions are retired"
+                        "a sourceless window changed; no session to retire"
                     );
-                    clients
-                };
+                }
+                if !info
+                    .sources
+                    .intersects(CaptureSources::COMPOSITOR | CaptureSources::LAYER)
+                {
+                    // A window with no producer has no pixel size to promise.
+                    self.buffer_sizes.remove(&info.id);
+                }
 
                 let mut outputs = self.host.window_changed(info);
                 for client in clients {
@@ -5086,6 +5191,457 @@ mod tests {
             fixture.importer.state.imports.load(Ordering::SeqCst),
             0,
             "an unsubscribed frame costs no import"
+        );
+    }
+
+    // ── The source switch ───────────────────────────────────────────────────
+    //
+    // A window's selected producer can change under a live session: the
+    // compositor may stop supplying a buffer the layer can still capture, or
+    // the compositor may start supplying one that is more complete than the
+    // layer. The session cannot switch branches, so the host retires it and the
+    // client re-subscribes; the new session starts on a keyframe. These tests
+    // drive the real `HybridFactory` and the real pre-encoded adapter with a
+    // stand-in compositor backend, so the branch choice and the keyframe gate
+    // are the production ones.
+
+    use crate::v4::hybrid_factory::HybridFactory;
+    use crate::v4::pixelforge_encoder::{EncodeBackend, EncodedPicture, PixelforgeFactory};
+    use nessession::HostInput;
+
+    const SWITCH_WINDOW: WindowId = 9;
+    const NEIGHBOUR_WINDOW: WindowId = 10;
+
+    /// The compositor branch's GPU boundary, replaced by a packet.
+    struct StubBackend {
+        idr_requests: Arc<AtomicUsize>,
+    }
+
+    impl EncodeBackend<TestImage> for StubBackend {
+        fn encode(&mut self, _frame: &TestImage) -> Result<EncodedPicture, EncodeError> {
+            // Always independently decodable: these tests observe which branch
+            // ran, not the compositor's own keyframe policy.
+            Ok(EncodedPicture {
+                data: vec![0x42],
+                keyframe: true,
+            })
+        }
+
+        fn request_idr(&mut self) {
+            self.idr_requests.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn set_bitrate_kbps(&mut self, _kbps: u32) -> Result<(), EncodeError> {
+            Ok(())
+        }
+    }
+
+    /// A catalog host whose factory selects between the compositor and the
+    /// layer exactly as production does.
+    struct SwitchFixture {
+        host: V4Host<TestImage>,
+        store: Arc<CompositorFrameStore<TestImage>>,
+        /// The layer's slot, held the way the capture loop holds it.
+        layer_slot: EncodedSlot,
+        /// Compositor encoders the pool made.
+        compositor_creates: Arc<AtomicUsize>,
+        /// IDR requests the compositor branch forwarded.
+        idr_requests: Arc<AtomicUsize>,
+        /// Commands the layer branch forwarded to its sink.
+        layer_commands: Arc<Mutex<Vec<Command>>>,
+    }
+
+    fn switch_host() -> SwitchFixture {
+        let store: Arc<CompositorFrameStore<TestImage>> = Arc::new(CompositorFrameStore::new());
+        let compositor_creates = Arc::new(AtomicUsize::new(0));
+        let idr_requests = Arc::new(AtomicUsize::new(0));
+        let makes = Arc::clone(&compositor_creates);
+        let idrs = Arc::clone(&idr_requests);
+        let compositor = PixelforgeFactory::with_backend(
+            Arc::clone(&store),
+            4,
+            |_profile| Ok(()),
+            move |_profile, _picture, _peak_kbps| {
+                makes.fetch_add(1, Ordering::SeqCst);
+                Ok(StubBackend {
+                    idr_requests: Arc::clone(&idrs),
+                })
+            },
+        );
+
+        let (commands, layer_commands) = RecordingCommands::new();
+        let layer = PreEncodedFactory::empty(commands);
+        let layer_slot = layer.register(SWITCH_WINDOW, CODEC_ID_H264, capture_format());
+
+        let sources = Arc::new(SourceMap::new());
+        let factory = HybridFactory::new(compositor, layer, Arc::clone(&sources));
+        let host = V4Host::new_with_catalog(
+            factory,
+            Arc::clone(&store),
+            Box::new(TestImporter::default()),
+            sources,
+            V4HostConfig {
+                window: 0,
+                width: 0,
+                height: 0,
+                fps: 0,
+                codec_id: CODEC_ID_H264,
+            },
+        );
+        SwitchFixture {
+            host,
+            store,
+            layer_slot,
+            compositor_creates,
+            idr_requests,
+            layer_commands,
+        }
+    }
+
+    fn open_with(fixture: &mut SwitchFixture, window: WindowId, sources: CaptureSources) {
+        fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+                sources,
+                has_overlays: false,
+                ..catalog_window(window, 1920, 1080)
+            })));
+    }
+
+    fn change_to(
+        fixture: &mut SwitchFixture,
+        window: WindowId,
+        sources: CaptureSources,
+    ) -> Vec<V4Output> {
+        fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
+                sources,
+                has_overlays: false,
+                ..catalog_window(window, 1920, 1080)
+            })))
+    }
+
+    fn subscribe_window(fixture: &mut SwitchFixture, window: WindowId) {
+        let outputs = fixture
+            .host
+            .handle(control(envelope(&ControlMessage::Subscribe {
+                window,
+                profile: profile(),
+            })));
+        assert!(
+            outputs.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(decode(bytes), ControlMessage::StreamAssigned { window: assigned, .. } if assigned == window)
+            )),
+            "window {window} was assigned a stream: {outputs:?}"
+        );
+    }
+
+    /// Drive one layer capture event into the session layer, the way the frame
+    /// path will once it is wired, and count the packets it produced.
+    fn feed_layer(fixture: &mut SwitchFixture, window: WindowId, seq: u32) -> usize {
+        let outputs = fixture.host.host.handle(HostInput::Frame(CapturedFrame {
+            window,
+            seq,
+            width: 1920,
+            height: 1080,
+            sent_us: 2_000_000 + u64::from(seq),
+            bytes: Vec::new(),
+        }));
+        outputs
+            .iter()
+            .filter(|output| matches!(output, HostOutput::Video { .. }))
+            .count()
+    }
+
+    fn window_changed_to(outputs: &[V4Output], window: WindowId, sources: CaptureSources) -> bool {
+        outputs.iter().any(|output| {
+            matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(
+                        decode(bytes),
+                        ControlMessage::WindowChanged(info)
+                            if info.id == window && info.sources == sources
+                    )
+            )
+        })
+    }
+
+    /// The compositor is preferred while it is complete. When it stops offering
+    /// the buffer but the layer still does, the selected source changes under a
+    /// live session: that session cannot move branches, so it is retired and the
+    /// client's re-subscribe creates the layer session.
+    #[test]
+    fn losing_compositor_with_layer_available_retires_the_session() {
+        let mut fixture = switch_host();
+        open_with(
+            &mut fixture,
+            SWITCH_WINDOW,
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+        );
+        fixture.host.handle(control(envelope(&hello())));
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+        assert_eq!(fixture.host.session_count(), 1);
+        assert_eq!(
+            fixture.compositor_creates.load(Ordering::SeqCst),
+            1,
+            "the preferred source is the compositor"
+        );
+
+        // A Changed that keeps the same selection is not a switch: a metadata
+        // update must not cost the client its stream.
+        let duplicate = change_to(
+            &mut fixture,
+            SWITCH_WINDOW,
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+        );
+        assert!(
+            error_codes(&duplicate).is_empty(),
+            "a same-selection Changed retires nothing: {duplicate:?}"
+        );
+        assert_eq!(
+            fixture.host.session_count(),
+            1,
+            "the compositor session survives a duplicate Changed"
+        );
+
+        let outputs = change_to(&mut fixture, SWITCH_WINDOW, CaptureSources::LAYER);
+
+        assert_eq!(
+            error_codes(&outputs),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "the watching client is told its session ended"
+        );
+        assert_eq!(
+            fixture.host.session_count(),
+            0,
+            "the compositor session cannot be moved to the layer"
+        );
+        assert!(
+            outputs.contains(&V4Output::WindowIpc(WindowIpc::BufferCancel(SWITCH_WINDOW))),
+            "the old request is cancelled: {outputs:?}"
+        );
+        assert!(
+            window_changed_to(&outputs, SWITCH_WINDOW, CaptureSources::LAYER),
+            "WindowChanged carries the new sources as the switch signal"
+        );
+
+        // The client follows the catalog change and is attached to the layer.
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+        assert_eq!(fixture.host.session_count(), 1);
+        assert_eq!(
+            fixture.compositor_creates.load(Ordering::SeqCst),
+            1,
+            "the re-subscribe used the layer branch, not a second compositor encoder"
+        );
+    }
+
+    /// The mirror case: the compositor starts supplying a complete buffer for a
+    /// window the layer was encoding. The layer session holds a slot the new
+    /// stream does not come from, so it is retired and the next subscription
+    /// takes the compositor branch.
+    #[test]
+    fn gaining_compositor_with_layer_available_retires_the_layer_session() {
+        let mut fixture = switch_host();
+        open_with(&mut fixture, SWITCH_WINDOW, CaptureSources::LAYER);
+        fixture.host.handle(control(envelope(&hello())));
+        fixture.host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: SWITCH_WINDOW,
+            pid: 4_242,
+            format: layer_format(),
+        }));
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+        assert_eq!(fixture.host.session_count(), 1);
+        assert_eq!(
+            fixture.compositor_creates.load(Ordering::SeqCst),
+            0,
+            "a layer-only window starts on the layer branch"
+        );
+        assert_eq!(
+            *fixture.layer_commands.lock().expect("unpoisoned"),
+            vec![Command::Keyframe],
+            "the layer branch forwarded the new session's keyframe request"
+        );
+
+        let outputs = change_to(
+            &mut fixture,
+            SWITCH_WINDOW,
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+        );
+
+        assert_eq!(
+            error_codes(&outputs),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "the layer session is retired"
+        );
+        assert_eq!(fixture.host.session_count(), 0);
+        assert!(
+            outputs.contains(&V4Output::WindowIpc(WindowIpc::BufferCancel(SWITCH_WINDOW))),
+            "the layer session's request is cancelled"
+        );
+
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+        assert_eq!(fixture.host.session_count(), 1);
+        assert_eq!(
+            fixture.compositor_creates.load(Ordering::SeqCst),
+            1,
+            "the re-subscribe created a compositor encoder"
+        );
+        assert!(
+            fixture.idr_requests.load(Ordering::SeqCst) >= 1,
+            "the compositor branch asked its encoder for an IDR"
+        );
+    }
+
+    /// A switched session is a new stream. The layer's pre-switch bytes must not
+    /// reach it, and it must not emit a delta before a keyframe: the client has
+    /// no reference picture from the new source yet.
+    #[test]
+    fn a_switched_session_waits_for_a_keyframe() {
+        let mut fixture = switch_host();
+        open_with(&mut fixture, SWITCH_WINDOW, CaptureSources::LAYER);
+        fixture.host.handle(control(envelope(&hello())));
+        fixture.host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: SWITCH_WINDOW,
+            pid: 4_242,
+            format: layer_format(),
+        }));
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+
+        // The old stream leaves a keyframe in the layer's slot.
+        fixture.layer_slot.publish(4, encoded(true));
+        assert!(
+            feed_layer(&mut fixture, SWITCH_WINDOW, 4) > 0,
+            "the layer session is live"
+        );
+
+        // Switching to the compositor retires the layer session and must drop
+        // the bytes its slot still holds.
+        change_to(
+            &mut fixture,
+            SWITCH_WINDOW,
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+        );
+        assert_eq!(fixture.host.session_count(), 0);
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+        assert_eq!(
+            fixture.compositor_creates.load(Ordering::SeqCst),
+            1,
+            "the new session is on the compositor branch"
+        );
+        assert!(
+            fixture.idr_requests.load(Ordering::SeqCst) >= 1,
+            "the compositor branch asked for an IDR"
+        );
+
+        // Back to the layer: a new session on a new stream.
+        change_to(&mut fixture, SWITCH_WINDOW, CaptureSources::LAYER);
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+
+        assert_eq!(
+            feed_layer(&mut fixture, SWITCH_WINDOW, 4),
+            0,
+            "the pre-switch keyframe must not open the new session"
+        );
+
+        fixture.layer_slot.publish(5, encoded(false));
+        assert_eq!(
+            feed_layer(&mut fixture, SWITCH_WINDOW, 5),
+            0,
+            "a delta cannot open a switched session"
+        );
+
+        fixture.layer_slot.publish(6, encoded(true));
+        assert!(
+            feed_layer(&mut fixture, SWITCH_WINDOW, 6) > 0,
+            "the first keyframe starts the new session"
+        );
+
+        fixture.layer_slot.publish(7, encoded(false));
+        assert!(
+            feed_layer(&mut fixture, SWITCH_WINDOW, 7) > 0,
+            "the gate is open after the keyframe"
+        );
+    }
+
+    /// A switch is one window's event. Another window's session, request and
+    /// stored frame are untouched by it.
+    #[test]
+    fn a_source_change_does_not_touch_another_window() {
+        let mut fixture = switch_host();
+        open_with(
+            &mut fixture,
+            SWITCH_WINDOW,
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+        );
+        open_with(
+            &mut fixture,
+            NEIGHBOUR_WINDOW,
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+        );
+        fixture.host.handle(control(envelope(&hello())));
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+        subscribe_window(&mut fixture, NEIGHBOUR_WINDOW);
+        assert_eq!(fixture.host.session_count(), 2);
+
+        // Both windows have a frame and a request of their own.
+        fixture
+            .host
+            .handle(composer_event(SWITCH_WINDOW, 1, 1920, 1080));
+        fixture
+            .host
+            .handle(composer_event(NEIGHBOUR_WINDOW, 1, 1920, 1080));
+        assert!(fixture.store.get_matching(SWITCH_WINDOW, 1).is_some());
+        assert!(fixture.store.get_matching(NEIGHBOUR_WINDOW, 1).is_some());
+        assert_eq!(
+            fixture.host.requested_windows(),
+            vec![SWITCH_WINDOW, NEIGHBOUR_WINDOW]
+        );
+
+        let outputs = change_to(&mut fixture, SWITCH_WINDOW, CaptureSources::LAYER);
+
+        assert_eq!(
+            fixture.host.session_count(),
+            1,
+            "only the switched window's session is retired"
+        );
+        assert!(
+            fixture
+                .host
+                .host
+                .session(CLIENT, NEIGHBOUR_WINDOW)
+                .is_some(),
+            "the other window's session is live"
+        );
+        assert!(
+            fixture.host.host.session(CLIENT, SWITCH_WINDOW).is_none(),
+            "the switched window's session is gone"
+        );
+        assert_eq!(
+            fixture.host.requested_windows(),
+            vec![NEIGHBOUR_WINDOW],
+            "the other window stays requested"
+        );
+        assert!(
+            outputs.contains(&V4Output::WindowIpc(WindowIpc::BufferCancel(SWITCH_WINDOW))),
+            "the switched window's request is cancelled"
+        );
+        assert!(
+            !outputs.contains(&V4Output::WindowIpc(WindowIpc::BufferCancel(
+                NEIGHBOUR_WINDOW
+            ))),
+            "the other window's request is not cancelled"
+        );
+        assert!(
+            fixture.store.get_matching(SWITCH_WINDOW, 1).is_none(),
+            "the switched window's old frame is released"
+        );
+        assert!(
+            fixture.store.get_matching(NEIGHBOUR_WINDOW, 1).is_some(),
+            "the other window's frame is untouched"
         );
     }
 

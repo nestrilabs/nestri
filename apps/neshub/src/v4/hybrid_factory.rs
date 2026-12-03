@@ -273,6 +273,10 @@ impl<F: StoredFrame + 'static, B: EncodeBackend<F> + 'static> EncoderFactory
     fn unregister_layer(&mut self, window: WindowId) -> bool {
         self.layer.remove(window)
     }
+
+    fn clear_layer_frame(&mut self, window: WindowId) -> bool {
+        self.layer.clear_slot(window)
+    }
 }
 
 #[cfg(test)]

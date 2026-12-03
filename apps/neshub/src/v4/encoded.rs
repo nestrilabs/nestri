@@ -359,6 +359,19 @@ impl PreEncodedFactory {
         self.slots().get(&window).cloned()
     }
 
+    /// Forget the last frame the layer published for `window`.
+    ///
+    /// The entry and its slot stay: the next session on this window reads the
+    /// same cell, but must not be handed bytes from a stream that ended when
+    /// the window's selected source changed. Returns whether a slot existed.
+    pub fn clear_slot(&self, window: WindowId) -> bool {
+        let Some(slot) = self.slot(window) else {
+            return false;
+        };
+        slot.clear();
+        true
+    }
+
     fn entries(&self) -> MutexGuard<'_, BTreeMap<WindowId, (u16, CaptureFormat)>> {
         self.entries
             .lock()
@@ -451,6 +464,10 @@ impl EncoderFactory for PreEncodedFactory {
 
     fn unregister_layer(&mut self, window: WindowId) -> bool {
         self.remove(window)
+    }
+
+    fn clear_layer_frame(&mut self, window: WindowId) -> bool {
+        self.clear_slot(window)
     }
 }
 

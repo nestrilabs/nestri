@@ -158,6 +158,18 @@ pub trait EncoderFactory {
         let _ = window;
         false
     }
+
+    /// Forget the layer's last encoded frame for `window`, keeping the entry.
+    ///
+    /// Used when the window's selected source changes: bytes the layer encoded
+    /// before the switch belong to a stream that is over, and a session created
+    /// after the next subscription must not be handed one as if it were new.
+    /// Returns whether a slot was cleared. The default does nothing, for a
+    /// factory with no layer branch.
+    fn clear_layer_frame(&mut self, window: WindowId) -> bool {
+        let _ = window;
+        false
+    }
 }
 
 /// One concrete encoder, owned by exactly one client's session.

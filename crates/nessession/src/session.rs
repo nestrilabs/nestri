@@ -446,6 +446,15 @@ impl HostSession {
         self.factory.unregister_layer(window)
     }
 
+    /// Forget the layer's last encoded frame for `window`, keeping the entry.
+    ///
+    /// Called when the window's selected source changes: the retired session's
+    /// stream is over, and the session the client creates next must start from
+    /// the new producer's own keyframe, never from bytes the old one left.
+    pub fn clear_layer_frame(&mut self, window: WindowId) -> bool {
+        self.factory.clear_layer_frame(window)
+    }
+
     /// Add a window, or replace one with the same id.
     ///
     /// Returns the catalog update for every connected client: `WindowOpened`
