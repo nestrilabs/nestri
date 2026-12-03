@@ -12,13 +12,16 @@ use nesprotocol::v4::WireError;
 use nesprotocol::v4::clock::ClockProbe;
 use nesprotocol::v4::control::{ClientProfile, ControlMessage, DecodedControl};
 use nesprotocol::v4::errors::{
-    ENCODE_FAILED, ENCODER_BUDGET_EXHAUSTED, ENCODER_REFUSED, INVALID_PROFILE, PROFILE_LOCKED,
-    UNKNOWN_WINDOW, UNSUPPORTED_WIRE_VERSION,
+    ENCODE_FAILED, ENCODER_BUDGET_EXHAUSTED, ENCODER_REFUSED, HANDSHAKE_REQUIRED, INVALID_BITRATE,
+    INVALID_PROFILE, PROFILE_LOCKED, UNKNOWN_WINDOW, UNSUPPORTED_WIRE_VERSION,
 };
-use nesprotocol::v4::ids::{StreamId, WindowId};
-use nesprotocol::v4::media::{MediaHeader, MediaKind, StreamDescriptor, decode_media_datagram};
+use nesprotocol::v4::ids::{StreamId, WIRE_VERSION, WindowId};
+use nesprotocol::v4::media::{
+    FEC_EXT_TAG, MediaHeader, MediaKind, StreamDescriptor, decode_fec_extension,
+    decode_media_datagram,
+};
 use nesprotocol::v4::report::{PathKind, ReceiverReport, StreamSample};
-use nesprotocol::v4::wire::decode_envelope;
+use nesprotocol::v4::wire::{decode_envelope, find_tlv, read_tlvs};
 
 use super::catalog::WindowCatalog;
 
@@ -74,6 +77,19 @@ pub enum ClientInput {
 /// media leaves here as payload, and control leaves as its own variants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientOutput {
+    /// The handshake, emitted once before any subscription.
+    ///
+    /// The client core owns the handshake: [`ClientSession::hello`] returns
+    /// this the first time and nothing after, so the transport never has to
+    /// remember whether the host was greeted.
+    Hello {
+        /// The wire version this client speaks.
+        version: u16,
+        /// The feature mask this client implements.
+        features: u64,
+        /// The profile this session negotiated.
+        profile: ClientProfile,
+    },
     /// Ask the host for a window at this profile.
     Subscribe {
         /// The selected window.
@@ -94,6 +110,17 @@ pub enum ClientOutput {
         window: WindowId,
         /// The requested target in kbit/s.
         kbps: u32,
+    },
+    /// Ask the host for a keyframe on one assigned stream.
+    ///
+    /// Emitted only when the subscription already holds a stream id: a request
+    /// for an assignment that has not arrived would name nothing the host can
+    /// route. It changes no profile and no target.
+    RequestKeyframe {
+        /// The window whose stream should start with a keyframe.
+        window: WindowId,
+        /// The stream the host assigned to that window.
+        stream: StreamId,
     },
     /// One video datagram, routed to its window.
     ///
@@ -196,6 +223,10 @@ pub enum Refusal {
     EncodeFailed,
     /// [`UNSUPPORTED_WIRE_VERSION`]: the handshake version is not this build's.
     UnsupportedWireVersion,
+    /// [`HANDSHAKE_REQUIRED`]: a subscription arrived before an accepted hello.
+    HandshakeRequired,
+    /// [`INVALID_BITRATE`]: a bitrate target of zero names no budget.
+    InvalidBitrate,
     /// A code this build does not name.
     Other(u16),
 }
@@ -211,6 +242,8 @@ impl Refusal {
             ENCODER_REFUSED => Self::EncoderRefused,
             ENCODE_FAILED => Self::EncodeFailed,
             UNSUPPORTED_WIRE_VERSION => Self::UnsupportedWireVersion,
+            HANDSHAKE_REQUIRED => Self::HandshakeRequired,
+            INVALID_BITRATE => Self::InvalidBitrate,
             other => Self::Other(other),
         }
     }
@@ -225,6 +258,8 @@ impl Refusal {
             Self::EncoderRefused => ENCODER_REFUSED,
             Self::EncodeFailed => ENCODE_FAILED,
             Self::UnsupportedWireVersion => UNSUPPORTED_WIRE_VERSION,
+            Self::HandshakeRequired => HANDSHAKE_REQUIRED,
+            Self::InvalidBitrate => INVALID_BITRATE,
             Self::Other(code) => code,
         }
     }
@@ -243,6 +278,7 @@ impl Refusal {
                 | Self::EncoderRefused
                 | Self::InvalidProfile
                 | Self::UnsupportedWireVersion
+                | Self::HandshakeRequired
         )
     }
 }
@@ -279,6 +315,9 @@ struct Feedback {
 #[derive(Debug, Clone)]
 pub struct ClientSession {
     profile: ClientProfile,
+    /// Whether [`Self::hello`] already handed out the handshake. The core owns
+    /// the one-shot, so a retry cannot greet the host twice.
+    hello_sent: bool,
     catalog: WindowCatalog,
     /// Windows the caller has selected, whether or not they are open. Intent
     /// survives a close so a reopening selected window subscribes again.
@@ -300,6 +339,7 @@ impl ClientSession {
     pub fn new(profile: ClientProfile) -> Self {
         Self {
             profile,
+            hello_sent: false,
             catalog: WindowCatalog::new(),
             selected: HashSet::new(),
             subscriptions: HashMap::new(),
@@ -325,6 +365,25 @@ impl ClientSession {
             ClientInput::ControlBytes(bytes) => self.handle_control(&bytes),
             ClientInput::MediaDatagram(bytes) => self.handle_media(&bytes),
         }
+    }
+
+    /// The handshake, returned exactly once.
+    ///
+    /// The client core owns the greeting: the first call returns one
+    /// [`ClientOutput::Hello`] carrying this session's version, feature mask
+    /// (none yet) and negotiated profile; every later call returns nothing. The
+    /// host gates subscriptions on having accepted it, so a transport should
+    /// send this before the first `select`.
+    pub fn hello(&mut self) -> Vec<ClientOutput> {
+        if self.hello_sent {
+            return Vec::new();
+        }
+        self.hello_sent = true;
+        vec![ClientOutput::Hello {
+            version: WIRE_VERSION,
+            features: 0,
+            profile: self.profile.clone(),
+        }]
     }
 
     /// Select a window and ask the host for it.
@@ -481,7 +540,8 @@ impl ClientSession {
             ControlMessage::Hello { .. }
             | ControlMessage::Subscribe { .. }
             | ControlMessage::Unsubscribe { .. }
-            | ControlMessage::BitrateUpdate { .. } => {}
+            | ControlMessage::BitrateUpdate { .. }
+            | ControlMessage::RequestKeyframe { .. } => {}
         }
 
         outputs
@@ -608,6 +668,30 @@ impl ClientSession {
             return Ok(Vec::new());
         }
 
+        // A datagram that carries a FEC extension must describe the same group
+        // its header counts. A mismatch would make a receiver build a group of
+        // the wrong shape around packets that are not all there; drop it
+        // instead of allocating a group buffer for it. The check is pure
+        // arithmetic on the header and the extension — no group state is
+        // created here.
+        if !datagram.extensions.is_empty() {
+            let Ok(tlvs) = read_tlvs(datagram.extensions) else {
+                self.ignored_media_datagrams += 1;
+                return Ok(Vec::new());
+            };
+            if let Some(value) = find_tlv(&tlvs, FEC_EXT_TAG) {
+                let Ok(fec) = decode_fec_extension(value) else {
+                    self.ignored_media_datagrams += 1;
+                    return Ok(Vec::new());
+                };
+                let group_packets = u32::from(fec.data_packets) + u32::from(fec.repair_packets);
+                if group_packets > 256 || u32::from(header.packet_count) != group_packets {
+                    self.ignored_media_datagrams += 1;
+                    return Ok(Vec::new());
+                }
+            }
+        }
+
         let extensions = datagram.extensions.to_vec();
         let data = datagram.payload.to_vec();
         let Some(state) = self.streams.get_mut(&stream) else {
@@ -663,14 +747,34 @@ impl ClientSession {
         vec![ClientOutput::BitrateUpdate { window, kbps }]
     }
 
+    /// Ask the host for a keyframe on one subscribed window's stream.
+    ///
+    /// A window has no stream until the host assigns one, and a request before
+    /// that would name nothing to key. The request is therefore emitted only
+    /// when the subscription already holds a stream id; otherwise it is
+    /// dropped, exactly like a bitrate request before assignment.
+    pub fn request_keyframe(&mut self, window: WindowId) -> Vec<ClientOutput> {
+        let Some(subscription) = self.subscriptions.get(&window) else {
+            return Vec::new();
+        };
+        let Some(stream) = subscription.stream else {
+            return Vec::new();
+        };
+        vec![ClientOutput::RequestKeyframe { window, stream }]
+    }
+
     /// Build a receiver report from this session's counters.
     ///
     /// The caller chooses `sample_seq`; this core has no timer and never
     /// schedules a report. One sample is produced per assigned stream, carrying
-    /// the frames and payload bytes routed so far. Values this core does not
-    /// measure — loss, repair, queue delay, RTT and decode rate — are zero, and
-    /// the path is [`PathKind::Unknown`]: a report is evidence, and inventing
-    /// numbers would be worse than saying nothing was measured.
+    /// **the frames and payload bytes routed since the stream was assigned**,
+    /// not since the previous report: building a report does not reset any
+    /// counter, so two reports in a row describe a cumulative total and a
+    /// controller that wants a per-interval rate subtracts consecutive samples.
+    /// Values this core does not measure — loss, repair, queue delay, RTT and
+    /// decode rate — are zero, and the path is [`PathKind::Unknown`]: a report
+    /// is evidence, and inventing numbers would be worse than saying nothing was
+    /// measured.
     pub fn report(&self, sample_seq: u64) -> ClientOutput {
         let mut samples: Vec<StreamSample> = self
             .streams
@@ -1339,6 +1443,83 @@ mod tests {
     }
 
     #[test]
+    fn a_fec_extension_must_match_the_headers_packet_count() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        let fec = FecParams {
+            scheme_id: FEC_SCHEME_RS,
+            data_packets: 2,
+            repair_packets: 1,
+            group: 3,
+        };
+        let mut extensions = Vec::new();
+        encode_fec_extension(&mut extensions, &fec);
+
+        // K + R = 3, but the header counts 2: the group is not the frame.
+        let mut mismatched = video_header(9);
+        mismatched.packet_count = 2;
+        assert!(
+            media(
+                &mut session,
+                datagram_from(mismatched, &extensions, b"short group")
+            )
+            .is_empty(),
+            "a header that disagrees with its FEC extension is dropped"
+        );
+        assert_eq!(session.ignored_media_datagrams(), 1);
+        assert_eq!(session.stream(9).map(|state| state.datagrams), Some(0));
+
+        // A group over the 256-shard field is refused even if the header agrees.
+        let oversized = FecParams {
+            data_packets: 200,
+            repair_packets: 100,
+            ..fec
+        };
+        let mut oversized_extensions = Vec::new();
+        encode_fec_extension(&mut oversized_extensions, &oversized);
+        let mut header = video_header(9);
+        header.packet_count = 300;
+        assert!(
+            media(
+                &mut session,
+                datagram_from(header, &oversized_extensions, b"too wide")
+            )
+            .is_empty(),
+            "a group over the FEC field's order is dropped"
+        );
+        assert_eq!(session.ignored_media_datagrams(), 2);
+
+        // The matching datagram is routed normally.
+        let mut matched = video_header(9);
+        matched.packet_count = 3;
+        let outputs = media(
+            &mut session,
+            datagram_from(matched, &extensions, b"the group"),
+        );
+        assert_eq!(outputs.len(), 1);
+        match &outputs[0] {
+            ClientOutput::Frame {
+                window,
+                stream,
+                header,
+                extensions: got_extensions,
+                data,
+            } => {
+                assert_eq!(*window, 7);
+                assert_eq!(*stream, 9);
+                assert_eq!(header.packet_count, 3);
+                assert_eq!(got_extensions, &extensions);
+                assert_eq!(data, b"the group");
+            }
+            other => panic!("expected a frame, got {other:?}"),
+        }
+        assert_eq!(session.ignored_media_datagrams(), 2);
+        assert_eq!(session.stream(9).map(|state| state.datagrams), Some(1));
+    }
+
+    #[test]
     fn an_assignment_for_an_unselected_window_is_ignored() {
         let mut session = ClientSession::new(profile());
 
@@ -1358,6 +1539,25 @@ mod tests {
         );
         assert!(session.stream(9).is_none());
         assert!(media(&mut session, datagram(9, b"unroutable")).is_empty());
+    }
+
+    #[test]
+    fn the_client_emits_its_hello_exactly_once() {
+        let mut session = ClientSession::new(profile());
+
+        assert_eq!(
+            session.hello(),
+            vec![ClientOutput::Hello {
+                version: WIRE_VERSION,
+                features: 0,
+                profile: profile(),
+            }],
+            "the first call is the handshake, carrying the session profile"
+        );
+        assert!(
+            session.hello().is_empty(),
+            "a second call does not greet the host twice"
+        );
     }
 
     #[test]
@@ -1406,6 +1606,31 @@ mod tests {
             session.subscription(7).map(|sub| sub.requested_kbps),
             Some(profile().initial_bitrate_kbps),
             "the request is not recorded before an assignment"
+        );
+    }
+
+    #[test]
+    fn a_keyframe_request_is_emitted_only_after_assignment() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+
+        assert!(
+            session.request_keyframe(7).is_empty(),
+            "a subscription with no stream names nothing to key"
+        );
+        assert!(
+            session.request_keyframe(8).is_empty(),
+            "an unsubscribed window has no stream to key"
+        );
+
+        assign(&mut session, 7, 9);
+        assert_eq!(
+            session.request_keyframe(7),
+            vec![ClientOutput::RequestKeyframe {
+                window: 7,
+                stream: 9,
+            }],
+            "the request names the stream the host assigned"
         );
     }
 
@@ -1641,6 +1866,35 @@ mod tests {
         assert_eq!(
             media(&mut session, datagram(9, b"first route")),
             vec![video_frame(1, 9, b"first route")]
+        );
+    }
+
+    #[test]
+    fn a_report_is_cumulative_and_not_reset_by_building_it() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+        media(&mut session, datagram_seq(9, 1, b"aa"));
+
+        let first = match session.report(0) {
+            ClientOutput::Feedback(report) => report,
+            other => panic!("expected a report, got {other:?}"),
+        };
+        assert_eq!(first.samples[0].frames, 1);
+        assert_eq!(first.samples[0].bytes, 2);
+
+        media(&mut session, datagram_seq(9, 2, b"bbb"));
+        let second = match session.report(1) {
+            ClientOutput::Feedback(report) => report,
+            other => panic!("expected a report, got {other:?}"),
+        };
+        assert_eq!(
+            second.samples[0].frames, 2,
+            "the second report counts both frames, not just the newest"
+        );
+        assert_eq!(
+            second.samples[0].bytes, 5,
+            "bytes are cumulative since assignment"
         );
     }
 
