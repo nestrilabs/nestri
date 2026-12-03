@@ -6,3 +6,4 @@
 //! `nessession` host with a pre-encoded encoder adapter.
 
 pub mod capture;
+pub mod encoded;

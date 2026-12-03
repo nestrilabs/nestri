@@ -17,7 +17,7 @@
 
 use nesprotocol::v4::WindowId;
 use nesprotocol::v4::codec::codec_id_from_ipc;
-use nesprotocol::{DecodedIpcFrame, FLAG_KEYFRAME, STREAM_VIDEO, decode_ipc_frame};
+use nesprotocol::{DecodedIpcFrame, FLAG_KEYFRAME, IPC_HEADER_LEN, STREAM_VIDEO, decode_ipc_frame};
 
 /// The window id Plan 2A reports for the one layer-captured surface.
 ///
@@ -67,14 +67,31 @@ pub struct EncodedCapture {
 ///
 /// Returns `None` for anything that is not a well-formed video frame with a
 /// codec this build knows: a short buffer, a foreign magic, an audio or
-/// PyroWave-*message* stream, a truncated payload, or an unknown codec. A
-/// malformed frame is dropped, never guessed at.
+/// PyroWave-*message* stream, a payload length that is not exactly the
+/// datagram's remainder, an empty payload, zero width or height, or an unknown
+/// codec. A malformed frame is dropped, never guessed at.
 pub fn parse_capture(datagram: &[u8]) -> Option<EncodedCapture> {
-    capture_from_ipc(decode_ipc_frame(datagram)?)
+    let frame = decode_ipc_frame(datagram)?;
+
+    // `decode_ipc_frame` accepts a datagram longer than the payload it
+    // declares, so two frames spliced into one datagram or one frame with a
+    // stray byte would read as valid. The IPC sends exactly one frame per
+    // datagram: anything after the payload is a sender bug, not padding.
+    if datagram.len() != IPC_HEADER_LEN + frame.data.len() {
+        return None;
+    }
+
+    capture_from_ipc(frame)
 }
 
 fn capture_from_ipc(frame: DecodedIpcFrame<'_>) -> Option<EncodedCapture> {
     if frame.stream_type != STREAM_VIDEO {
+        return None;
+    }
+    // A frame with no encoded bytes and a frame that names no pixels are both
+    // headers a receiver cannot use; accepting them would advertise a picture
+    // that does not exist.
+    if frame.data.is_empty() || frame.width == 0 || frame.height == 0 {
         return None;
     }
     let codec_id = codec_id_from_ipc(frame.codec)?;
@@ -163,6 +180,43 @@ mod tests {
             parse_capture(&truncated[..cut]).is_none(),
             "the declared payload is one byte longer than the datagram"
         );
+    }
+
+    #[test]
+    fn a_trailing_byte_after_the_payload_is_refused() {
+        let mut datagram = video(CODEC_H264, FLAG_KEYFRAME, 1, PAYLOAD);
+        datagram.push(0);
+
+        assert!(
+            parse_capture(&datagram).is_none(),
+            "the datagram is longer than its declared payload"
+        );
+    }
+
+    #[test]
+    fn a_header_only_frame_is_refused() {
+        let datagram = video(CODEC_H264, FLAG_KEYFRAME, 1, &[]);
+
+        assert_eq!(
+            datagram.len(),
+            nesprotocol::IPC_HEADER_LEN,
+            "the fixture is a header with no payload"
+        );
+        assert!(
+            parse_capture(&datagram).is_none(),
+            "a frame with no encoded bytes is not a frame"
+        );
+    }
+
+    #[test]
+    fn a_frame_with_no_pixels_is_refused() {
+        for (width, height) in [(0, 1080), (1920, 0), (0, 0)] {
+            let datagram = encode_ipc_frame(STREAM_VIDEO, CODEC_H264, 0, 1, width, height, PAYLOAD);
+            assert!(
+                parse_capture(&datagram).is_none(),
+                "a {width}x{height} frame describes no picture"
+            );
+        }
     }
 
     #[test]

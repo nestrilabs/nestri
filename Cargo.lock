@@ -3038,6 +3038,7 @@ dependencies = [
  "iroh",
  "libc",
  "nesprotocol",
+ "nessession",
  "serde",
  "serde_json",
  "tokio",

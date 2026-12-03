@@ -27,3 +27,4 @@ base64 = "0.22"
 uuid = { version = "1", features = ["v7"] }
 
 nesprotocol = { path = "../../crates/nesprotocol" }
+nessession = { path = "../../crates/nessession" }
