@@ -591,7 +591,7 @@ pub struct CapturedFrame { pub window: WindowId, pub seq: u32, pub width: u32, p
 pub struct EncodedFrame { pub data: Vec<Vec<u8>>, pub keyframe: bool }
 ```
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 #[test]
@@ -614,21 +614,21 @@ fn a_stale_receiver_report_is_ignored()
 fn a_hello_with_the_wrong_wire_version_is_refused()
 ```
 
-- [ ] **Step 2: Run the tests**
+- [x] **Step 2: Run the tests**
 
 Run: `cargo test -p nessession`
 Expected: FAIL because the crate does not exist.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 `HostSession` stores `WindowCatalog`, `ClientState` and `HashMap<SessionId, ClientSession>`. A session key is `(client, window, codec_id, profile)`. Never look up by window alone. `set_bitrate_kbps` is per session. If `EncoderFactory::create` fails, emit `ControlMessage::Error` for that client and leave every other session untouched. If an encoder fails after creation, recreate it once with the same profile; if that fails, retire the session and emit one Error. Each session owns a monotonic frame counter; every EncodedFrame gets the next `frame_seq`, even if one capture produces several. Store the last report `sample_seq` and ignore a report that is not newer. Refuse a Hello whose `version != WIRE_VERSION`. Error codes live in `nesprotocol::v4::errors` (`0x0301..=0x0307`), not in the host crate; Task 9 imports the same constants.
 
-- [ ] **Step 4: Run the tests**
+- [x] **Step 4: Run the tests**
 
 Run: `cargo test -p nessession`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add Cargo.toml crates/nessession crates/nesprotocol/src/v4/errors.rs crates/nesprotocol/src/v4/mod.rs
