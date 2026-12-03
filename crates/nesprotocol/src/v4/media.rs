@@ -32,27 +32,39 @@
 //! # Packet counts and FEC
 //!
 //! A frame is cut into `K` data packets and protected by `R` repair packets, so
-//! `packet_count` is `K + R` and `packet_index` selects one: indices `0..K` are
-//! data and `K..K+R` are repair. `R = 0` is the normal case on a clean path and
-//! means the frame is unprotected.
+//! `packet_count` is `K + R`. The index split is the authority: indices `0..K`
+//! are data and `K..K+R` are repair. `R = 0` is the normal case on a clean path
+//! and means the frame is unprotected.
+//!
+//! [`FLAG_FEC_DATA`] and [`FLAG_FEC_REPAIR`] restate the split, but only as an
+//! advisory hint so a reader can tell a data from a repair packet without
+//! opening the extension. They cannot be authoritative: `K` lives in the
+//! extension, which the header decoder never reads. A packet marked as both is
+//! refused, because there is no correct half of the group to put it in; neither
+//! flag being set is not a refusal, because the index decides.
 //!
 //! The per-frame FEC parameters travel in the [`FEC_EXT_TAG`] extension, which
-//! is [`FEC_EXTENSION_LEN`] bytes and identical in layout to a stream
-//! descriptor's FEC field. **A packet without that extension is unprotected** —
-//! there is no inherited or implied parity state, because a receiver that had to
-//! remember one would mis-repair the first frame after a path change.
+//! is [`FEC_EXTENSION_LEN`] bytes of value ([`FEC_EXT_LEN`] with its TLV header)
+//! and identical in value layout to a stream descriptor's FEC field. **A packet
+//! without that extension is unprotected** — there is no inherited or implied
+//! parity state, because a receiver that had to remember one would mis-repair
+//! the first frame after a path change.
 //!
 //! A repair packet is the largest data payload plus the FEC module's
-//! [`FEC_PREFIX_LEN`](super::fec::FEC_PREFIX_LEN) length prefix, so a sender
-//! sizes its data payloads to
+//! [`FEC_PREFIX_LEN`](super::fec::FEC_PREFIX_LEN) length prefix, and the fixed
+//! header and the extension area come out of the same path MTU. A sender sizes
+//! its data payloads to
 //!
 //! ```text
-//! MTU - MEDIA_HEADER_LEN - FEC_PREFIX_LEN
+//! payload_max = MTU - MEDIA_HEADER_LEN - ext_len - FEC_PREFIX_LEN
 //! ```
 //!
-//! and not to `MTU - MEDIA_HEADER_LEN`: cutting data packets to the larger
-//! budget makes every repair datagram larger than the path MTU, and it is
-//! dropped precisely under the loss it exists to repair.
+//! With a [`FEC_EXT_TAG`] extension `ext_len` is [`FEC_EXT_LEN`] (14 bytes: the
+//! 4-byte TLV header and the 10-byte value), so a protected packet's payload is
+//! `MTU - 24 - 14 - 4`. Cutting data packets to `MTU - MEDIA_HEADER_LEN` alone,
+//! or leaving the extension out of the subtraction, makes every repair datagram
+//! larger than the path MTU — and it is dropped precisely under the loss it
+//! exists to repair.
 //!
 //! # Stream descriptors
 //!
@@ -61,31 +73,33 @@
 //! fields occupy `0x0220..=0x023F`; audio fields occupy `0x0200..=0x021F` and
 //! are read inside the nested audio body, so the two blocks cannot collide even
 //! though both are 16-bit tags. The discriminator and the nested-body wrapper
-//! occupy `0x0260..=0x0261`, the general control-field block.
+//! are the descriptor-scoped block `0x0260..=0x0261`; general control fields
+//! start at `0x0262`, so a descriptor tag cannot be mistaken for one.
 //!
 //! A descriptor is carried as one length-delimited TLV value: its tags are
 //! scoped to that value, so a caller must nest it rather than splicing its tags
-//! flat into a message body where another module's `0x026x` field could sit
-//! beside it.
+//! flat into a message body where another module's field could sit beside it.
 //!
 //! The discriminator's byte is the same video/audio kind byte as the media
 //! header's, so a descriptor and the packets it describes speak one vocabulary.
 //!
 //! # What this module refuses
 //!
-//! Zero stream id, a packet index at or past the frame's packet count, a version
-//! or kind byte the wire does not define, an extension area that runs past the
-//! datagram, a FEC extension that is not exactly ten bytes, and a video
-//! descriptor that describes no picture (zero width, height or FPS). Zero is
-//! refused wherever it names nothing; an unknown nonzero codec or FEC scheme id
-//! is carried through, because the wire's job is to move IDs and the session
-//! layer's job is to decide which of them it implements.
+//! Zero stream id, a packet index at or past the frame's packet count, a packet
+//! marked both data and repair, a version or kind byte the wire does not define,
+//! an extension area that runs past the datagram or is not a TLV list, a FEC
+//! extension that is not exactly ten bytes, a nonzero reserved FEC group in a
+//! video descriptor, and a video descriptor that describes no picture (zero
+//! width, height or FPS). Zero is refused wherever it names nothing; an unknown
+//! nonzero codec or FEC scheme id is carried through, because the wire's job is
+//! to move IDs and the session layer's job is to decide which of them it
+//! implements.
 
 use super::WireError;
 use super::audio::{self, AudioStreamDescriptor};
 use super::fec::FecParams;
 use super::ids::{SessionId, StreamId, WindowId};
-use super::wire::{Tlv, find_tlv, put_tlv, read_tlvs};
+use super::wire::{Tlv, find_tlv, put_tlv, read_tlvs, validate_tlvs};
 
 /// The media wire version this build speaks.
 ///
@@ -96,7 +110,8 @@ pub const MEDIA_VERSION: u8 = 1;
 /// The fixed base header: `4 + 2 + 4 + 2 + 2 + 8 + 2`.
 ///
 /// Every media datagram starts with this many bytes, whatever its kind. A
-/// sender subtracts it — and the FEC prefix — from the MTU.
+/// sender subtracts it, the extension area it appends, and the FEC prefix from
+/// the MTU; see the module docs for the exact budget.
 pub const MEDIA_HEADER_LEN: usize = 24;
 
 /// Which media stream a packet belongs to.
@@ -131,9 +146,18 @@ impl MediaKind {
 pub const FLAG_KEYFRAME: u8 = 0x01;
 
 /// `flags` bit: this packet is one of the frame's `K` data packets.
+///
+/// Advisory. The authority is the index split (`packet_index < K`), which a
+/// reader gets from the FEC extension's `data_packets`; this bit only saves it
+/// from reading the extension when it just needs the role. Never combined with
+/// [`FLAG_FEC_REPAIR`]: a packet marked as both is refused.
 pub const FLAG_FEC_DATA: u8 = 0x02;
 
 /// `flags` bit: this packet is one of the frame's `R` repair packets.
+///
+/// Advisory, like [`FLAG_FEC_DATA`]: the index split is authoritative. Never
+/// combined with [`FLAG_FEC_DATA`]; a header with both bits set is refused
+/// rather than resolved, because there is no correct half of the group for it.
 pub const FLAG_FEC_REPAIR: u8 = 0x04;
 
 /// `flags` bit: the extension area is present.
@@ -153,18 +177,31 @@ pub const FEC_EXT_TAG: u16 = 0x8000;
 /// The FEC extension's value: `scheme(2) + data(2) + repair(2) + group(4)`.
 pub const FEC_EXTENSION_LEN: usize = 10;
 
+/// The FEC extension's whole size in a datagram: the 4-byte TLV header plus the
+/// [`FEC_EXTENSION_LEN`]-byte value.
+///
+/// A sender subtracts this from the path MTU along with [`MEDIA_HEADER_LEN`] and
+/// the FEC module's [`FEC_PREFIX_LEN`](super::fec::FEC_PREFIX_LEN); see the
+/// module docs for the budget. A protected datagram carries 14 bytes of
+/// extension before its payload, and leaving them out of the subtraction is how
+/// every protected packet ends up over the path MTU.
+pub const FEC_EXT_LEN: usize = 4 + FEC_EXTENSION_LEN;
+
 /// One media datagram's fixed header.
 ///
-/// `packet_count` is `K + R`; see the module docs for the index split. The
-/// header alone does not say whether a packet is protected — that is the
-/// presence of a [`FEC_EXT_TAG`] extension, not a field here.
+/// `packet_count` is `K + R`, and `packet_index` is authoritative for the
+/// split: indices `0..K` are data and `K..K+R` are repair. The `FLAG_FEC_*`
+/// bits only restate that; see the module docs. The header alone does not say
+/// whether a packet is protected — that is the presence of a [`FEC_EXT_TAG`]
+/// extension, not a field here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MediaHeader {
     /// [`MEDIA_VERSION`] for this build.
     pub version: u8,
     /// Video or audio.
     pub kind: MediaKind,
-    /// A combination of the `FLAG_*` bits.
+    /// A combination of the `FLAG_*` bits. `FLAG_FEC_DATA`/`FLAG_FEC_REPAIR`
+    /// are advisory; the index split is authoritative.
     pub flags: u8,
     /// Reserved: carried verbatim and not interpreted by this version.
     pub reserved: u8,
@@ -173,6 +210,9 @@ pub struct MediaHeader {
     /// The frame this packet belongs to, increasing within a stream.
     pub frame_seq: u32,
     /// Which of the frame's `K + R` packets this is. Below `packet_count`.
+    ///
+    /// Authoritative for the role: `< K` is a data packet, `>= K` a repair
+    /// packet, with `K` taken from the FEC extension.
     pub packet_index: u16,
     /// `K + R`: the frame's data plus repair packet count. Never zero.
     pub packet_count: u16,
@@ -188,7 +228,10 @@ impl MediaHeader {
         self.flags & FLAG_KEYFRAME != 0
     }
 
-    /// Whether this packet is one of the frame's repair packets.
+    /// Whether the advisory repair bit is set.
+    ///
+    /// A hint only: the authoritative role is `packet_index >= K`. This does not
+    /// read the FEC extension, so it cannot make the comparison.
     pub fn is_repair(&self) -> bool {
         self.flags & FLAG_FEC_REPAIR != 0
     }
@@ -207,10 +250,11 @@ impl MediaHeader {
 ///
 /// # Panics
 ///
-/// A header with a zero `stream_id`, or a `packet_index` at or past its
-/// `packet_count`, in debug builds. Both are caller bugs: the decoder refuses
-/// such a header, and this signature has no way to report it, so the invariant
-/// is checked where it can be caught during development.
+/// A header with a zero `stream_id`, a `packet_index` at or past its
+/// `packet_count`, or `FLAG_FEC_DATA` and `FLAG_FEC_REPAIR` set together, in
+/// debug builds. All three are caller bugs: the decoder refuses such a header,
+/// and this signature has no way to report it, so the invariant is checked
+/// where it can be caught during development.
 ///
 /// The extension-presence flag is derived from `ext_len` rather than trusted,
 /// so the header this writes always agrees with itself.
@@ -218,6 +262,10 @@ pub fn encode_media_header(out: &mut Vec<u8>, header: &MediaHeader) {
     debug_assert!(
         header.stream_id != 0,
         "stream id 0 is not a stream; the decoder refuses it"
+    );
+    debug_assert!(
+        header.flags & (FLAG_FEC_DATA | FLAG_FEC_REPAIR) != (FLAG_FEC_DATA | FLAG_FEC_REPAIR),
+        "a packet cannot be both a data and a repair packet; the decoder refuses it"
     );
     debug_assert!(
         header.packet_index < header.packet_count,
@@ -263,8 +311,8 @@ pub fn encode_media_header(out: &mut Vec<u8>, header: &MediaHeader) {
 ///   which includes every index of a zero-count frame.
 /// * [`WireError::TruncatedMediaExtension`] — `ext_len` reaches past the
 ///   datagram.
-/// * Whatever [`read_tlvs`] reports — the extension area is a TLV list, and a
-///   malformed one is refused here rather than half-read by whichever field
+/// * Whatever [`validate_tlvs`] reports — the extension area is a TLV list, and
+///   a malformed one is refused here rather than half-read by whichever field
 ///   reader asked for it.
 pub fn decode_media_header(buf: &[u8]) -> Result<(MediaHeader, &[u8]), WireError> {
     if buf.len() < MEDIA_HEADER_LEN {
@@ -283,6 +331,9 @@ pub fn decode_media_header(buf: &[u8]) -> Result<(MediaHeader, &[u8]), WireError
     }
     let kind = MediaKind::from_byte(buf[1]).ok_or(WireError::UnknownMediaKind { kind: buf[1] })?;
     let flags = buf[2];
+    if flags & (FLAG_FEC_DATA | FLAG_FEC_REPAIR) == (FLAG_FEC_DATA | FLAG_FEC_REPAIR) {
+        return Err(WireError::ConflictingFecFlags { flags });
+    }
     let reserved = buf[3];
     let stream_id = u16::from_le_bytes([buf[4], buf[5]]);
     if stream_id == 0 {
@@ -310,8 +361,10 @@ pub fn decode_media_header(buf: &[u8]) -> Result<(MediaHeader, &[u8]), WireError
         });
     }
     // The shape, not the meaning: which tags are understood is the extension
-    // reader's business, but the area must be a TLV list at all.
-    read_tlvs(&buf[MEDIA_HEADER_LEN..ext_end])?;
+    // reader's business, but the area must be a TLV list at all. Validated in
+    // place, not collected: this runs once per datagram and has no use for the
+    // entries, which the FEC reader re-reads for the one tag it wants.
+    validate_tlvs(&buf[MEDIA_HEADER_LEN..ext_end])?;
 
     let header = MediaHeader {
         version,
@@ -330,11 +383,19 @@ pub fn decode_media_header(buf: &[u8]) -> Result<(MediaHeader, &[u8]), WireError
 
 /// Append a [`FEC_EXT_TAG`] extension carrying `fec` to an extension area.
 ///
-/// Appends one TLV of four header bytes plus [`FEC_EXTENSION_LEN`]. Set the
-/// header's `ext_len` to the extension area's length after the last call; the
-/// same bytes are also the value of a video descriptor's FEC field.
+/// Appends exactly [`FEC_EXT_LEN`] bytes: a four-byte TLV header plus the
+/// [`FEC_EXTENSION_LEN`]-byte value. Set the header's `ext_len` to the extension
+/// area's length after the last call, and subtract that length from the MTU —
+/// see the module docs for the budget. The same value bytes are also the value
+/// of a video descriptor's FEC field.
 pub fn encode_fec_extension(out: &mut Vec<u8>, fec: &FecParams) {
+    let start = out.len();
     put_tlv(out, FEC_EXT_TAG, &fec_value(fec));
+    debug_assert_eq!(
+        out.len() - start,
+        FEC_EXT_LEN,
+        "a FEC extension is its TLV header plus the fixed value"
+    );
 }
 
 /// Read a [`FEC_EXT_TAG`] extension's value.
@@ -400,16 +461,19 @@ fn validate_fec(scheme_id: u16, data_packets: u16) -> Result<(), WireError> {
 
 /// Tag for a stream descriptor's kind discriminator: one byte, a [`MediaKind`].
 ///
-/// In the general control-field block (`0x0260..=0x7FFF`). It says what a
-/// descriptor value *is*, not that a message is of some type, so it is not a
-/// message discriminator (`0x0100..=0x01FF`).
+/// The first of the two descriptor-wrapper tags (`0x0260..=0x0261`). They are
+/// scoped: they only ever appear inside a stream descriptor's own
+/// length-delimited TLV value, never in a control message body, so they cannot
+/// be mistaken for the fields of the message carrying the descriptor. General
+/// control fields start at `0x0262`.
 pub const TAG_STREAM_DESCRIPTOR_KIND: u16 = 0x0260;
 
 /// Tag wrapping a stream descriptor's nested audio body.
 ///
 /// The value is the whole audio descriptor: a TLV list whose fields occupy
 /// `0x0200..=0x021F`. Nesting is what scopes those tags; they are never spliced
-/// flat into the outer body.
+/// flat into the outer body, and the wrapper is only read inside a descriptor
+/// value like [`TAG_STREAM_DESCRIPTOR_KIND`].
 pub const TAG_STREAM_DESCRIPTOR_AUDIO: u16 = 0x0261;
 
 /// Tag for a video stream's stream id (`u16`).
@@ -463,7 +527,12 @@ pub struct VideoStreamDescriptor {
     pub fps: u16,
     /// Bitrate target; the one profile field that may move during a session.
     pub bitrate_kbps: u32,
-    /// The FEC scheme and the maximum group this stream may use.
+    /// The FEC scheme and the maximum group size this stream may use.
+    ///
+    /// `group` is **reserved** here and must be zero: the group id is per frame,
+    /// not a stream property, and travels in each packet's [`FEC_EXT_TAG`]
+    /// extension. A descriptor carrying a group id is refused rather than
+    /// ignored, because a sender that set one believes it means something.
     pub fec: FecParams,
 }
 
@@ -488,9 +557,10 @@ pub enum StreamDescriptor {
 /// # Errors
 ///
 /// A zero video stream id, a video descriptor with no picture, an invalid FEC
-/// field, a nested audio descriptor the audio reader refuses, or an audio body
-/// too long for one TLV. Every check runs before the first byte is appended, so
-/// a refused descriptor leaves `out` untouched.
+/// field or a nonzero reserved FEC group, a nested audio descriptor the audio
+/// reader refuses, or an audio body too long for one TLV. Every check runs
+/// before the first byte is appended, so a refused descriptor leaves `out`
+/// untouched.
 pub fn encode_stream_descriptor(
     out: &mut Vec<u8>,
     descriptor: &StreamDescriptor,
@@ -551,8 +621,8 @@ pub fn encode_stream_descriptor(
 /// # Errors
 ///
 /// A missing or unknown discriminator, a missing or wrong-width required field,
-/// a zero stream id or a video descriptor with no picture, a malformed nested
-/// audio body, and the audio reader's own refusals.
+/// a zero stream id, a video descriptor with no picture, a nonzero reserved FEC
+/// group, a malformed nested audio body, and the audio reader's own refusals.
 pub fn decode_stream_descriptor(buf: &[u8]) -> Result<StreamDescriptor, WireError> {
     let tlvs = read_tlvs(buf)?;
 
@@ -579,7 +649,20 @@ fn validate_video(video: &VideoStreamDescriptor) -> Result<(), WireError> {
         return Err(WireError::ZeroStreamId);
     }
     check_picture(video.width, video.height, video.fps)?;
-    validate_fec(video.fec.scheme_id, video.fec.data_packets)
+    validate_fec(video.fec.scheme_id, video.fec.data_packets)?;
+    check_reserved_group(video.fec.group)
+}
+
+/// A descriptor's FEC group id is reserved: the group is per frame, not per
+/// stream, and a value here would be read by a receiver as something it is not.
+fn check_reserved_group(group: u32) -> Result<(), WireError> {
+    if group != 0 {
+        return Err(WireError::ReservedMediaField {
+            field: "fec group",
+            value: u64::from(group),
+        });
+    }
+    Ok(())
 }
 
 /// A stream that describes no picture is not a profile anyone negotiated.
@@ -608,6 +691,7 @@ fn decode_video(tlvs: &[Tlv<'_>]) -> Result<VideoStreamDescriptor, WireError> {
     check_picture(width, height, fps)?;
 
     let fec = decode_fec_extension(fixed(tlvs, TAG_VIDEO_FEC, "fec", FEC_EXTENSION_LEN)?)?;
+    check_reserved_group(fec.group)?;
 
     Ok(VideoStreamDescriptor {
         stream_id,
@@ -667,7 +751,7 @@ fn u64_field(tlvs: &[Tlv<'_>], tag: u16, field: &'static str) -> Result<u64, Wir
 mod tests {
     use super::*;
     use crate::v4::audio::{CODEC_OPUS, ChannelLayout};
-    use crate::v4::fec::FEC_SCHEME_RS;
+    use crate::v4::fec::{FEC_PREFIX_LEN, FEC_SCHEME_RS};
     use crate::v4::wire::{put_tlv, read_tlvs};
 
     fn sample_header() -> MediaHeader {
@@ -709,7 +793,9 @@ mod tests {
                 scheme_id: FEC_SCHEME_RS,
                 data_packets: 24,
                 repair_packets: 4,
-                group: 12,
+                // Reserved in a descriptor: the group id is per frame and lives
+                // in each packet's extension, never in the stream's profile.
+                group: 0,
             },
         }
     }
@@ -855,7 +941,13 @@ mod tests {
         };
         let mut extensions = Vec::new();
         encode_fec_extension(&mut extensions, &fec);
-        assert_eq!(extensions.len(), 4 + FEC_EXTENSION_LEN);
+        assert_eq!(extensions.len(), FEC_EXT_LEN);
+        assert_eq!(FEC_EXT_LEN, 14, "a TLV header plus the ten-byte value");
+        // The budget the module docs state, pinned: a protected datagram spends
+        // the header and the extension before its payload, and the repair
+        // packet adds the FEC prefix on top of that.
+        assert_eq!(MEDIA_HEADER_LEN + FEC_EXT_LEN, 24 + 14);
+        assert_eq!(MEDIA_HEADER_LEN + FEC_EXT_LEN + FEC_PREFIX_LEN, 42);
         assert_eq!(
             &extensions[..4],
             &[0x00, 0x80, 0x0A, 0x00],
@@ -1195,5 +1287,115 @@ mod tests {
             decode_stream_descriptor(&forged),
             Err(WireError::ZeroMediaField { field: "width" })
         );
+    }
+
+    #[test]
+    fn a_packet_marked_both_data_and_repair_is_refused() {
+        let both = FLAG_FEC_DATA | FLAG_FEC_REPAIR;
+        let mut forged = packet(&sample_header(), &[], b"");
+        forged[2] = both;
+        assert_eq!(
+            decode_media_header(&forged),
+            Err(WireError::ConflictingFecFlags { flags: both }),
+            "a packet cannot be in both halves of its FEC group"
+        );
+
+        // Either role alone is legal. A repair bit on an index below K is not
+        // refused: K lives in the FEC extension, which the header decoder does
+        // not read, and the index split is the authority anyway.
+        for flags in [
+            FLAG_FEC_DATA,
+            FLAG_FEC_REPAIR,
+            FLAG_KEYFRAME | FLAG_FEC_DATA,
+        ] {
+            let mut accepted = packet(&sample_header(), &[], b"");
+            accepted[2] = flags;
+            let (header, _) = decode_media_header(&accepted).expect("a single role is legal");
+            assert_eq!(header.flags, flags);
+        }
+    }
+
+    #[test]
+    fn a_video_descriptor_reserves_the_fec_group() {
+        let mut video = sample_video();
+        video.fec.group = 7;
+        let mut body = Vec::new();
+        assert_eq!(
+            encode_stream_descriptor(&mut body, &StreamDescriptor::Video(video)),
+            Err(WireError::ReservedMediaField {
+                field: "fec group",
+                value: 7,
+            }),
+            "the group id is per frame, not a stream profile field"
+        );
+        assert!(body.is_empty());
+
+        // The same value forged into the descriptor's FEC field, from bytes.
+        let mut forged = encoded_descriptor(&StreamDescriptor::Video(sample_video()));
+        let at = value_offset(&forged, TAG_VIDEO_FEC) + 6;
+        forged[at..at + 4].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(
+            decode_stream_descriptor(&forged),
+            Err(WireError::ReservedMediaField {
+                field: "fec group",
+                value: 7,
+            })
+        );
+    }
+
+    #[test]
+    fn an_extension_area_is_checked_as_a_tlv_list() {
+        // A length that runs past the extension area: the header is fine, the
+        // payload is fine, and the area is still not a TLV list.
+        let header = MediaHeader {
+            ext_len: 4,
+            ..sample_header()
+        };
+        let datagram = packet(&header, &[0x00, 0x80, 0x0A, 0x00], b"payload");
+        assert_eq!(
+            decode_media_header(&datagram),
+            Err(WireError::TlvValueTruncated {
+                offset: 0,
+                tag: FEC_EXT_TAG,
+                len: 10,
+                remaining: 0,
+            })
+        );
+
+        // A prefix shorter than a TLV header cannot name a tag at all.
+        let header = MediaHeader {
+            ext_len: 3,
+            ..sample_header()
+        };
+        let datagram = packet(&header, &[0x00, 0x80, 0x00], b"payload");
+        assert_eq!(
+            decode_media_header(&datagram),
+            Err(WireError::TlvHeaderTruncated {
+                offset: 0,
+                remaining: 3,
+            })
+        );
+
+        // A well-formed list of two entries, one of them the FEC extension, is
+        // accepted and the payload still starts after the area.
+        let mut extensions = Vec::new();
+        encode_fec_extension(
+            &mut extensions,
+            &FecParams {
+                scheme_id: FEC_SCHEME_RS,
+                data_packets: 3,
+                repair_packets: 1,
+                group: 2,
+            },
+        );
+        put_tlv(&mut extensions, 0x8001, &[0xCC]);
+        let header = MediaHeader {
+            ext_len: extensions.len() as u16,
+            ..sample_header()
+        };
+        let datagram = packet(&header, &extensions, b"payload");
+        let (decoded, payload) = decode_media_header(&datagram).expect("a TLV list is accepted");
+        assert_eq!(payload, b"payload");
+        assert_eq!(decoded.ext_len as usize, extensions.len());
     }
 }

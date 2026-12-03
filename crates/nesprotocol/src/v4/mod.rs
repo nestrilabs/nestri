@@ -23,6 +23,7 @@ pub use wire::{
     MAX_CONTROL_BODY, TAG_REQUIRED_FEATURES, Tlv, check_required_features,
     check_required_features_against, check_required_features_for, decode_envelope,
     decode_envelope_prefix, encode_envelope, find_tlv, missing_features, put_tlv, read_tlvs,
+    validate_tlvs,
 };
 
 use self::audio::AudioError;
@@ -123,6 +124,12 @@ pub enum WireError {
     #[error("packet index {index} is not below the frame's packet count {count}")]
     PacketIndexPastCount { index: u16, count: u16 },
 
+    /// A packet marked as both a data packet and a repair packet. The two roles
+    /// are disjoint, and a receiver that had to pick one would mis-place the
+    /// packet in its FEC group.
+    #[error("media flags {flags:#04x} mark a packet both data and repair")]
+    ConflictingFecFlags { flags: u8 },
+
     /// The extension area's declared length reaches past the datagram.
     #[error("media extension declares {len} bytes but only {got} remain after the header")]
     TruncatedMediaExtension { len: usize, got: usize },
@@ -134,6 +141,12 @@ pub enum WireError {
     /// A media field that names nothing was zero.
     #[error("media {field} is zero")]
     ZeroMediaField { field: &'static str },
+
+    /// A reserved field carried something other than zero. Reserved fields are
+    /// the wire's promise that a future version can define them: a value this
+    /// build would have to ignore is not a value a sender may set.
+    #[error("media {field} is reserved and must be zero, but is {value}")]
+    ReservedMediaField { field: &'static str, value: u64 },
 
     /// A required stream-descriptor field did not arrive.
     #[error("stream descriptor is missing the {field} field")]

@@ -24,16 +24,19 @@
 //!
 //! A repair packet is the codec's output over those padded shards and has the
 //! full shard size, including the prefix. The sender's packetiser must reserve
-//! both the media header and [`FEC_PREFIX_LEN`], or every repair datagram will
-//! be MTU-sized plus the prefix and dropped under the loss it exists for:
+//! the media header, its extension area and [`FEC_PREFIX_LEN`], or every repair
+//! datagram will be over the path MTU and dropped under the loss it exists for:
 //!
 //! ```text
-//! payload_max = MTU - MEDIA_HEADER_LEN - FEC_PREFIX_LEN
+//! payload_max = MTU - MEDIA_HEADER_LEN - ext_len - FEC_PREFIX_LEN
 //! ```
 //!
-//! `MEDIA_HEADER_LEN` is the media layer's fixed header (24 bytes); no symbol
-//! for it exists in this crate yet. The prefix itself is public precisely so
-//! the packetiser can subtract it.
+//! `MEDIA_HEADER_LEN` is the media layer's fixed 24-byte header and `ext_len`
+//! is the extension area the packet carries: 14 bytes for a protected packet
+//! (`media::FEC_EXT_LEN`, the FEC TLV header plus its 10-byte value), zero when
+//! it carries no extension. Both are public so the packetiser can subtract them;
+//! so is the prefix. Leaving the extension out of the subtraction makes every
+//! protected datagram over the path MTU by exactly that many bytes.
 //!
 //! The data shards handed to [`encode_repair`] and returned by [`recover`] are
 //! bare payloads; the prefix is internal to this module. A receiver passes the

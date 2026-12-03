@@ -82,7 +82,10 @@ pub const KNOWN_FEATURES: FeatureSet = 0;
 //   0x0220..=0x023F  video descriptor fields, read inside the video
 //                    descriptor's own length-delimited TLV value.
 //   0x0240..=0x025F  receiver report and clock probe fields.
-//   0x0260..=0x7FFF  other control field tags: the fields of a control
+//   0x0260..=0x0261  stream descriptor wrapper tags: the descriptor kind and
+//                    the nested audio body, read only inside a stream
+//                    descriptor's own length-delimited TLV value.
+//   0x0262..=0x7FFF  other control field tags: the fields of a control
 //                    message that no narrower block above owns.
 //   0x8000..=0xFFFF  media-extension tags, per-packet fields in the datagram
 //                    extension area.
@@ -150,6 +153,10 @@ pub fn put_tlv(out: &mut Vec<u8>, tag: u16, value: &[u8]) {
 /// tag it does not understand, and the one thing it must not do is let the
 /// reader drop a field that a forwarding peer or a newer test wants to see.
 ///
+/// A caller that only needs to know whether the body is a list — a per-packet
+/// framing check — wants [`validate_tlvs`], which walks the same entries without
+/// collecting them.
+///
 /// # Errors
 ///
 /// [`WireError::TlvHeaderTruncated`] when the list ends mid-header, and
@@ -160,32 +167,59 @@ pub fn read_tlvs(body: &[u8]) -> Result<Vec<Tlv<'_>>, WireError> {
     let mut tlvs = Vec::new();
     let mut pos = 0;
     while pos < body.len() {
-        let rest = &body[pos..];
-        if rest.len() < 4 {
-            return Err(WireError::TlvHeaderTruncated {
-                offset: pos,
-                remaining: rest.len(),
-            });
-        }
-        let tag = u16::from_le_bytes([rest[0], rest[1]]);
-        let len = u16::from_le_bytes([rest[2], rest[3]]) as usize;
-        let value_start = pos + 4;
-        let value_end = value_start + len;
-        if value_end > body.len() {
-            return Err(WireError::TlvValueTruncated {
-                offset: pos,
-                tag,
-                len,
-                remaining: body.len() - value_start,
-            });
-        }
-        tlvs.push(Tlv {
-            tag,
-            value: &body[value_start..value_end],
-        });
-        pos = value_end;
+        let (tlv, next) = next_tlv(body, pos)?;
+        tlvs.push(tlv);
+        pos = next;
     }
     Ok(tlvs)
+}
+
+/// Check that `body` is a well-formed TLV list without collecting it.
+///
+/// The same walk as [`read_tlvs`] without the `Vec`. For a body whose entries
+/// are validated and then re-read by a specific reader — a media datagram's
+/// extension area is the case it exists for — this is the framing check without
+/// a per-packet allocation. A body that is not a list is refused exactly as
+/// [`read_tlvs`] refuses it, with the same offsets and lengths.
+pub fn validate_tlvs(body: &[u8]) -> Result<(), WireError> {
+    let mut pos = 0;
+    while pos < body.len() {
+        pos = next_tlv(body, pos)?.1;
+    }
+    Ok(())
+}
+
+/// The TLV at `pos`, and the offset just past it.
+///
+/// One walker for both readers above, so "is this a list" and "what is in it"
+/// can never disagree about where an entry starts or where a length may reach.
+fn next_tlv(body: &[u8], pos: usize) -> Result<(Tlv<'_>, usize), WireError> {
+    let rest = &body[pos..];
+    if rest.len() < 4 {
+        return Err(WireError::TlvHeaderTruncated {
+            offset: pos,
+            remaining: rest.len(),
+        });
+    }
+    let tag = u16::from_le_bytes([rest[0], rest[1]]);
+    let len = u16::from_le_bytes([rest[2], rest[3]]) as usize;
+    let value_start = pos + 4;
+    let value_end = value_start + len;
+    if value_end > body.len() {
+        return Err(WireError::TlvValueTruncated {
+            offset: pos,
+            tag,
+            len,
+            remaining: body.len() - value_start,
+        });
+    }
+    Ok((
+        Tlv {
+            tag,
+            value: &body[value_start..value_end],
+        },
+        value_end,
+    ))
 }
 
 /// The value of the last TLV with `tag`, if the body carries one.
@@ -474,6 +508,24 @@ mod tests {
             Err(WireError::TruncatedBody { len: 4, got: 2 }),
             "the prefix reader refuses a short tail too"
         );
+    }
+
+    #[test]
+    fn validate_tlvs_agrees_with_read_tlvs_without_collecting() {
+        let body = body_of(&[(0x0200, &[]), (0x0201, &[0xAA, 0xBB])]);
+        assert_eq!(validate_tlvs(&body), Ok(()));
+        assert_eq!(validate_tlvs(&body), read_tlvs(&body).map(|_| ()));
+
+        // The two refusals, and an empty body, behave identically: the walk is
+        // one walk, so "is this a list" cannot disagree with "what is in it".
+        for bad in [
+            &[0x01, 0x02, 0x0A, 0x00, 0xAA, 0xBB][..], // length past the body
+            &[0x01, 0x02, 0x00][..],                   // ends mid-header
+        ] {
+            assert_eq!(validate_tlvs(bad), read_tlvs(bad).map(|_| ()), "{bad:02x?}");
+            assert!(validate_tlvs(bad).is_err());
+        }
+        assert_eq!(validate_tlvs(&[]), Ok(()));
     }
 
     #[test]
