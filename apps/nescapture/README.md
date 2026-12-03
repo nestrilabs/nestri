@@ -8,6 +8,13 @@ CPU and back.
 Being a layer rather than a screen-scraper is the whole point: the frame is
 already on the GPU when we get it, and it never leaves.
 
+In v4 the layer also names the surface it presents to on
+`$XDG_RUNTIME_DIR/nestri-layer.sock`, so nescope can catalogue that window as a
+`LAYER` source when the compositor has no complete buffer for it. That registry
+carries only names and the encoder's picture; the frames still go to neshub on
+the video socket. See [The layer surface registry](#the-layer-surface-registry)
+below.
+
 ---
 
 ## Where it sits
@@ -66,10 +73,51 @@ That works everywhere and costs a copy each way.
 | `/tmp/nestri-video.sock` | nescapture → neshub | encoded frames |
 | `/tmp/nestri-stats.sock` | nescapture → neshub | capture fps, encode ms, drops |
 | `/tmp/nescapture-cmd.sock` | neshub → nescapture | IDR requests, encode settings |
+| `$XDG_RUNTIME_DIR/nestri-layer.sock` | nescapture → nescope | layer surface names and the encoder's picture |
 
-nescapture binds the command socket and connects to the other two. The stats
+nescapture binds the command socket and connects to the other three. The stats
 path is derived from `NESCAPTURE_IPC_PATH`'s directory, so moving the video
-socket moves both.
+socket moves both. The layer registry path is the one `nescope` binds
+(`$XDG_RUNTIME_DIR/nestri-layer.sock`, `/tmp/nestri-layer.sock` only when the
+runtime directory is unset), so the two cannot disagree without an environment
+difference.
+
+## The layer surface registry
+
+The video socket is not enough for a window the compositor cannot supply: the
+hub needs to know which catalogued window a process's frames belong to. The
+layer names the surface it presents to, once, on a dedicated registry:
+
+| message | when | bytes |
+| --- | --- | --- |
+| `Added(surface)` | a `vkCreate{Wayland,Xcb,Xlib}SurfaceKHR` succeeded | 12 |
+| `Removed(surface)` | the surface was destroyed, or its instance was | 12 |
+| `Format(surface, picture)` | the encoder that produces the frames was constructed (and again after a re-init) | 28 |
+
+`picture` is `{codec id, width, height, fps, bit depth, chroma}` taken from the
+encoder that actually produces the bytes — never from a client profile or a
+default. A surface that has been named but has not announced a picture is a
+candidate: nescope does not advertise `LAYER` for it. A re-init with another
+codec, size or rate announces the new picture; a failed init announces nothing.
+
+The registry is `SOCK_SEQPACKET`, non-blocking, and connected once, lazily, on
+the first surface that would be announced. `SO_PEERCRED` at connect refuses a
+socket owned by another uid. A missing socket logs one warning and disables
+announcing for the rest of the process; surface creation, swapchain creation
+and the existing video path are untouched. The compositor side is `0600` with
+`SO_PASSCRED`, and attributes a message only by the kernel's
+`SCM_CREDENTIALS` pid — the payload never names a process.
+
+One process has one tracked surface: the swapchain the layer currently
+captures. A process with a second Vulkan window keeps that window on the
+compositor source; the layer never guesses which surface a frame belongs to.
+
+When nescope retires a session on a source change, the host asks for a keyframe
+on the command socket. The layer logs `IDR requested by client` and produces an
+independently decodable picture, which is what the new session waits for. The
+layer's encoded stream is shared by every session on that window: its codec,
+picture and bitrate are the values this process was configured with
+(`NESCAPTURE_CODEC`, `NESCAPTURE_BITRATE`, …), not a per-client profile.
 
 ---
 

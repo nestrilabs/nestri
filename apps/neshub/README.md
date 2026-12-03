@@ -49,7 +49,7 @@ cargo run --bin neshub -- --relay none    # direct connections only
 RUST_LOG=neshub=debug cargo run --bin neshub
 ```
 
-### v4 mode (Plan 2A / 2B1)
+### v4 mode (Plan 2A / 2B1 / 2B2)
 
 `--v4` is a separate, opt-in slice: one client, video on v4 datagrams and
 control on `ALPN_V4`. It does not speak the v2 wire. It serves one client at a
@@ -57,8 +57,10 @@ time and keeps accepting: a failed handshake, a second client, or a disconnect
 closes that connection and returns to `accept()`, so a reconnect does not
 restart the hub.
 
-The default `--v4` host is Plan 2B1: it mirrors `nescope`'s window catalog and
-captures each subscribed window's committed DMA-BUF.
+The default `--v4` host is Plan 2B1 plus the 2B2 layer fallback: it mirrors
+`nescope`'s window catalog, captures each subscribed window's committed DMA-BUF
+when the compositor can supply one, and carries the client's already-encoded
+layer frames when it cannot.
 
 ```bash
 cargo run --bin neshub -- --v4 --relay none --window-ipc "$XDG_RUNTIME_DIR/nestri-window.sock"
@@ -67,11 +69,12 @@ cargo run --bin neshub -- --v4 --relay none --window-ipc "$XDG_RUNTIME_DIR/nestr
 | flag | default | meaning |
 | --- | --- | --- |
 | `--window-ipc` | `$XDG_RUNTIME_DIR/nestri-window.sock` (`/tmp` fallback) | where nescope dials in to publish its catalog and export buffers |
+| `--video-ipc` | `NESCAPTURE_IPC_PATH`, else `/tmp/nestri-video.sock` | where nescapture dials in with layer-encoded frames; the hub binds it `0600` with `SO_PASSCRED` |
 | `--max-encoders` | 8 | pixelforge encoders the process may hold at once; `0` is refused |
 | `--max-bitrate` (`--max-bitrate-kbps`) | 4000 | the stream peak; a profile above it is refused at create, `0` is refused |
 | `--layer-capture` | off | serve the Plan 2A synthetic layer window instead of the compositor catalog |
 
-What the 2B1 host does, per event:
+What the host does, per event:
 
 - `WindowOpened/Changed/Closed/PrimaryChanged` from nescope update `HostSession`
   and are broadcast to every client; the catalog's width/height become the
@@ -92,6 +95,55 @@ What the 2B1 host does, per event:
 A hub with no compositor is not broken: it binds the socket and serves an empty
 catalog until nescope connects. A compositor restart clears the mirror and the
 frame store before the new catalog is accepted.
+
+### Layer fallback and source switch (Plan 2B2)
+
+The catalog's `sources` is a bit set: `0x01` is a committed compositor DMA-BUF,
+`0x02` is the `nescapture` layer inside the client, `0x03` advertises both. The
+hub selects exactly one producer per window:
+
+- `COMPOSITOR` whenever its bit is set — its buffer contains the whole window,
+  overlays included, and its pixelforge encoder is made for the client's
+  profile;
+- `LAYER` only when it is the sole source and the window has no overlays. The
+  layer's frames are already encoded, so the session is a `PreEncodedFactory`
+  slot, not a second encoder.
+
+The layer's frames arrive on `--video-ipc` (or `NESCAPTURE_IPC_PATH` when the
+flag is unset). That socket is `0600` and read with `SO_PASSCRED` + `recvmsg`:
+the sender pid comes from `SCM_CREDENTIALS`, never from the datagram, and a
+datagram from another uid or without credentials is dropped and counted. The
+compositor's `LayerStream { window, pid, format }` is what maps that pid to a
+`WindowId`; a frame from an unbound pid is dropped, not guessed at. The format
+also registers a per-window `(codec, picture)` entry before a subscription can
+select the layer, and a profile that disagrees with it is refused before
+`StreamAssigned`. A selected `LAYER` with no registered entry is
+`CAPTURE_UNAVAILABLE` (after one `BufferRequest`, which re-sends the binding, so
+a lost `LayerStream` can heal).
+
+When the selected source changes, the hub:
+
+1. writes one `CAPTURE_UNAVAILABLE` per watching client **before** the catalog
+   broadcast — the in-tree client ignores a `WindowChanged` while its local
+   subscription still exists, so the reverse order would stall the switch;
+2. retires only that window's sessions and removes its stored frame and layer
+   slot; the next `Subscribe` creates the other branch;
+3. relies on nescope's `BufferCancel` and the client's re-subscribe
+   (`BufferRequest`) to move the request;
+4. starts the new session with `awaiting_keyframe = true`: the layer branch
+   forwards `request_keyframe` to the capture process, the compositor branch
+   asks its pixelforge encoder for an IDR, and no delta is emitted until an
+   independently decodable picture arrives.
+
+A layer frame for a compositor-selected window is dropped without being
+published; a compositor frame for a layer-selected window is dropped but still
+acked, because nescope holds that `wl_buffer`. The layer path carries one
+shared encoded stream per window: its codec, picture and bitrate are the
+capture process's, not the client's. Per-client layer encode isolation is not
+claimed in 2B2.
+
+See [docs/v4-plan2b2.md](../../docs/v4-plan2b2.md) and
+[docs/v4-plan2b2-acceptance.md](../../docs/v4-plan2b2-acceptance.md).
 
 See [docs/v4-plan2b1.md](../../docs/v4-plan2b1.md) and the runbook and recorded
 numbers in

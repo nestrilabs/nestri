@@ -140,10 +140,13 @@ What goes over the socket:
 
 - one stable, never-reused `WindowId` per mapped toplevel, plus title, app id,
   role, logical size, focus, fullscreen, primary hint and `sources`;
-- `sources = 0x01` (`COMPOSITOR`) only when the window's committed buffer is a
-  DMA-BUF with an exportable read fence; a `wl_shm` window, a window with no
-  buffer, or a buffer whose fence cannot be exported stays catalogued with
-  `sources = 0x00` and is refused by the hub;
+- `sources` is a bit set. `0x01` (`COMPOSITOR`) is set only when the window's
+  committed buffer is a DMA-BUF with an exportable read fence; a `wl_shm`
+  window, a window with no buffer, or a buffer whose fence cannot be exported
+  loses it. `0x02` (`LAYER`) is set when a capture layer in the client's
+  process names the window's surface and has announced the picture its encoder
+  produces. `0x03` advertises both; neshub prefers the compositor while it is
+  complete. `0x00` means neither producer exists and a subscription is refused;
 - a `BufferFrame` — plane geometry plus one fd per plane and a mandatory
   sync-file fd — only for a window the hub has requested with
   `BufferRequest`.
@@ -158,6 +161,63 @@ dead hub cannot leave the compositor holding buffers.
 cannot be streamed by Plan 2B1: the plan's only source is the compositor's
 committed DMA-BUF, and converting an shm buffer would be the CPU copy it
 forbids.
+
+## Layer surface registry (v4 Plan 2B2)
+
+A window the compositor cannot supply — an X11 window unmapped by a minimize or
+fullscreen transition, an exclusive-fullscreen client, eventually a client whose
+committed buffer is not a DMA-BUF — can still be captured by the `nescapture`
+layer inside its process. nescope listens on a dedicated registry so the layer
+can say which surface is which:
+
+| | |
+| --- | --- |
+| path | `$XDG_RUNTIME_DIR/nestri-layer.sock`, falling back to `/tmp/nestri-layer.sock` only when `XDG_RUNTIME_DIR` is unset |
+| transport | Unix `SOCK_SEQPACKET`, one message per datagram |
+| mode | `0600`; `SO_PASSCRED`; every message must carry `SCM_CREDENTIALS` |
+| messages | `Added(surface)`, `Removed(surface)`, `Format(surface, picture)` |
+
+The registry has no CLI flag: the same path function is used by nescope and
+nescapture, so the two cannot disagree. nescope binds it before a workload is
+launched. A missing socket disables layer attribution with one warning and
+leaves the compositor untouched.
+
+The pid on a message is the kernel's `SCM_CREDENTIALS`; a message without one,
+or from another uid, is dropped and never attributed. The key is the native
+surface name — `(wayland protocol id)` with the sender pid, or an X11 window id.
+nescope maps it to the catalogued `WindowId` by the window's surface tree; a key
+that arrives before its window opens is kept pending and consumed when the
+window is published. `Added` alone does not make a source: only `Format` says
+which codec, size, rate, bit depth and chroma the encoder behind that surface
+produces, and only then is `LAYER` advertised and a `LayerStream { window, pid,
+format }` sent to the hub. A repeated `Added`/`Format` after a remap or encoder
+re-init is idempotent; a `Removed`, a destroyed surface, or a peer going away
+retracts the bit and publishes `Changed` if the record actually moved.
+
+The same composition rule is used by every writer:
+
+```
+COMPOSITOR  when the committed buffer is a usable DMA-BUF
+LAYER       when a layer names the window and its encoder announced a picture
+both        advertised together; neshub selects COMPOSITOR
+neither     not streamable; a subscribe is refused with CAPTURE_UNAVAILABLE
+```
+
+A window with a mapped popup or subsurface keeps `COMPOSITOR` and does not
+advertise `LAYER`: the layer captures only the main swapchain, so its picture
+would omit the overlay. An unmapped X11 window keeps its catalog entry and id,
+loses `COMPOSITOR`, and keeps `LAYER` while the swapchain exists — that is the
+source-switch trigger recorded in the acceptance run.
+
+When the selected source changes, nescope sends `Changed` with the new bits and,
+for a layer picture, the layer's own width/height rather than the retired
+buffer's size. It cancels the old `BufferRequest` when the last session goes and
+serves the re-subscribe with a new `BufferRequest`; a `LAYER`-only window still
+receives that request because it is what re-sends a possibly lost `LayerStream`
+binding. The hub retires the old session and starts the new one on a keyframe.
+
+See [`docs/v4-plan2b2.md`](../../docs/v4-plan2b2.md) and
+[`docs/v4-plan2b2-acceptance.md`](../../docs/v4-plan2b2-acceptance.md).
 
 See [`docs/v4-plan2b1.md`](../../docs/v4-plan2b1.md) and
 [`docs/v4-plan2b1-acceptance.md`](../../docs/v4-plan2b1-acceptance.md).

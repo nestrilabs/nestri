@@ -5790,6 +5790,141 @@ mod tests {
         );
     }
 
+    /// One switch, counted end to end: exactly one catalog broadcast, exactly
+    /// one cancel of the old request, and exactly one assignment after the
+    /// client re-subscribes — on a new stream, gated on a keyframe.
+    ///
+    /// `WindowChanged` is the only switch signal the wire has: it carries the
+    /// new source bits, and the client's answer is a fresh `Subscribe`. The
+    /// host must not invent a second broadcast (a metadata update is not a
+    /// switch) and must not leave the old request alive, or nescope keeps
+    /// exporting a buffer nobody reads.
+    #[test]
+    fn a_source_switch_emits_window_changed_then_one_re_subscribe() {
+        let mut fixture = switch_host();
+        open_with(
+            &mut fixture,
+            SWITCH_WINDOW,
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+        );
+        fixture.host.handle(control(envelope(&hello())));
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+
+        // The old branch is live before the switch: one compositor frame is
+        // encoded and delivered under the first stream.
+        let before = fixture.host.handle(composer_event(SWITCH_WINDOW, 1, 1920, 1080));
+        assert!(
+            videos(&before) > 0,
+            "the compositor session delivers a frame before the switch: {before:?}"
+        );
+        let old_stream = fixture
+            .host
+            .host
+            .session(CLIENT, SWITCH_WINDOW)
+            .expect("the compositor session exists")
+            .stream_id;
+
+        // The compositor loses its buffer; the layer is still complete.
+        let switched = change_to(&mut fixture, SWITCH_WINDOW, CaptureSources::LAYER);
+
+        let changes: Vec<_> = switched
+            .iter()
+            .filter(|output| {
+                matches!(
+                    output,
+                    V4Output::Control { bytes, .. }
+                        if matches!(
+                            decode(bytes),
+                            ControlMessage::WindowChanged(info) if info.id == SWITCH_WINDOW
+                        )
+                )
+            })
+            .collect();
+        assert_eq!(
+            changes.len(),
+            1,
+            "exactly one WindowChanged is the switch signal: {switched:?}"
+        );
+        assert!(
+            window_changed_to(&switched, SWITCH_WINDOW, CaptureSources::LAYER),
+            "the broadcast carries the source the window moved to"
+        );
+        assert_eq!(
+            switched
+                .iter()
+                .filter(|output| {
+                    matches!(
+                        output,
+                        V4Output::WindowIpc(WindowIpc::BufferCancel(window))
+                            if *window == SWITCH_WINDOW
+                    )
+                })
+                .count(),
+            1,
+            "exactly one cancel retires the old request: {switched:?}"
+        );
+        assert!(
+            !switched.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(decode(bytes), ControlMessage::StreamAssigned { .. })
+            )),
+            "the host never assigns a stream without a Subscribe: {switched:?}"
+        );
+        assert_eq!(
+            error_codes(&switched),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "the watching client is told its session ended"
+        );
+        assert_eq!(fixture.host.session_count(), 0);
+
+        // The client follows the catalog change with one re-subscribe.
+        let re_subscribed = fixture
+            .host
+            .handle(control(envelope(&ControlMessage::Subscribe {
+                window: SWITCH_WINDOW,
+                profile: profile(),
+            })));
+        let assigned: Vec<_> = re_subscribed
+            .iter()
+            .filter_map(|output| match output {
+                V4Output::Control { bytes, .. } => match decode(bytes) {
+                    ControlMessage::StreamAssigned { window, stream, .. }
+                        if window == SWITCH_WINDOW =>
+                    {
+                        Some(stream)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            assigned.len(),
+            1,
+            "one re-subscribe produces exactly one assignment: {re_subscribed:?}"
+        );
+        assert_ne!(
+            assigned[0], old_stream,
+            "the switched session is a new stream, not the retired one"
+        );
+
+        // The new session has no reference picture from the layer yet: a delta
+        // is dropped and only a keyframe opens it.
+        fixture.layer_slot.publish(1, encoded(false));
+        assert_eq!(
+            feed_layer(&mut fixture, SWITCH_WINDOW, 1),
+            0,
+            "a delta cannot be the first frame of the new source"
+        );
+
+        fixture.layer_slot.publish(2, encoded(true));
+        assert!(
+            feed_layer(&mut fixture, SWITCH_WINDOW, 2) > 0,
+            "the first keyframe from the layer starts the switched session"
+        );
+    }
+
     /// A switch is one window's event. Another window's session, request and
     /// stored frame are untouched by it.
     #[test]
