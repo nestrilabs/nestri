@@ -285,9 +285,9 @@ git commit -m "feat(v4): host control and synthetic window catalog"
 - Produces:
 
 ```rust
-pub struct CaptureLoop { /* socket, host event sender */ }
+pub struct CaptureLoop { /* socket, expected codec, host event sender */ }
 impl CaptureLoop {
-    pub fn new(video_ipc: PathBuf, events: mpsc::Sender<V4Event>) -> Self;
+    pub fn new(video_ipc: PathBuf, codec_id: u16, events: mpsc::Sender<V4Event>) -> Self;
     pub async fn run(self) -> anyhow::Result<()>;
 }
 
@@ -317,7 +317,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-Read Unix datagrams from `NESCAPTURE_IPC_PATH` (default `/tmp/nestri-video.sock`). Refuse to start unless `NESCAPTURE_CODEC` (or the selected capture codec) matches the factory's codec id; `nescapture` defaults to AV1 when unpinned, so a fixed H.264 factory must not silently consume AV1 bytes. Keep a `u32` frame counter starting at 0; use it as `CapturedFrame.seq`, not the IPC millisecond timestamp, so two frames in the same millisecond cannot collide in the pre-encoded slot. For each valid frame, split `capture.data` into chunks of `1200 - nesprotocol::v4::media::MEDIA_HEADER_LEN` bytes (1176), build `EncodedFrame { data: chunks, keyframe: capture.keyframe }`, and send `V4Event::Frame { captured: CapturedFrame { window: 1, seq: next_frame_seq, width, height, sent_us, bytes: Vec::new() }, encoded, codec_id: capture.codec_id }` to the host task; the host also rejects a codec mismatch. `DatagramCommands` binds/connects to `/tmp/nescapture-cmd.sock` and sends `[MSG_IDR_REQUEST]` or a `MSG_ENCODE_SETTINGS` bitrate command. Drop malformed datagrams and increment a counter; do not emit media.
+Read Unix datagrams from `NESCAPTURE_IPC_PATH` (default `/tmp/nestri-video.sock`). `CaptureLoop::new` takes the expected `codec_id`; drop and count any frame whose parsed `codec_id` differs, and fail startup if the configured capture codec (`NESCAPTURE_CODEC`) is known to differ. `nescapture` defaults to AV1 when unpinned, so a fixed H.264 factory must not silently consume AV1 bytes. Keep a `u32` frame counter starting at 0; use it as `CapturedFrame.seq`, not the IPC millisecond timestamp, so two frames in the same millisecond cannot collide in the pre-encoded slot. For each valid frame, split `capture.data` into chunks of `1200 - nesprotocol::v4::media::MEDIA_HEADER_LEN` bytes (1176), build `EncodedFrame { data: chunks, keyframe: capture.keyframe }`, and send `V4Event::Frame { captured: CapturedFrame { window: 1, seq: next_frame_seq, width, height, sent_us, bytes: Vec::new() }, encoded, codec_id: capture.codec_id }` to the host task; the host also rejects a codec mismatch. `DatagramCommands` binds/connects to `/tmp/nescapture-cmd.sock` and sends `[MSG_IDR_REQUEST]` or a `MSG_ENCODE_SETTINGS` bitrate command. Drop malformed datagrams and increment a counter; do not emit media.
 
 - [ ] **Step 4: Run the tests**
 
