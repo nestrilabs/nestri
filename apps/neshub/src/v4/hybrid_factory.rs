@@ -52,6 +52,31 @@ pub struct SourceEntry {
     pub has_overlays: bool,
 }
 
+impl SourceEntry {
+    /// The one producer this entry selects for its window.
+    ///
+    /// Returns exactly one of [`CaptureSources::COMPOSITOR`],
+    /// [`CaptureSources::LAYER`] or [`CaptureSources::NONE`]. The compositor is
+    /// preferred whenever its bit is set: its buffer is the whole window,
+    /// overlays included, and its encoder is made for the client's profile. The
+    /// layer is selected only when it is the sole source and the window has no
+    /// overlays; a layer captures only the main swapchain, so an overlay
+    /// window's layer picture is incomplete.
+    ///
+    /// This is the single branch rule: the factory, the subscription refusal
+    /// and the host's source switch all ask it, so no two of them can disagree
+    /// about which producer a window has.
+    pub fn selected(&self) -> CaptureSources {
+        if self.sources.contains(CaptureSources::COMPOSITOR) {
+            CaptureSources::COMPOSITOR
+        } else if self.sources.intersects(CaptureSources::LAYER) && !self.has_overlays {
+            CaptureSources::LAYER
+        } else {
+            CaptureSources::NONE
+        }
+    }
+}
+
 /// The host's per-window source statement, shared with the encoder factory.
 ///
 /// The host writes it; the factory only reads it at subscription time. Sharing
@@ -223,30 +248,32 @@ impl<F: StoredFrame + 'static, B: EncodeBackend<F> + 'static> EncoderFactory
             });
         };
 
-        // The compositor's buffer is the whole window, overlays included, and
-        // its encoder can be made for this profile. Whenever it exists it is
-        // the source, even if the layer bit is also set.
-        if entry.sources.contains(CaptureSources::COMPOSITOR) {
+        // The one branch rule, shared with the host's refusal and its source
+        // switch. The compositor is preferred while its bit is set; the layer
+        // only when it is the sole source and the window has no overlays.
+        let selected = entry.selected();
+        if selected == CaptureSources::COMPOSITOR {
             return self.compositor.create(profile, window);
         }
 
-        if entry.sources.intersects(CaptureSources::LAYER) {
-            if entry.has_overlays {
-                // The layer intercepts the main swapchain only; subsurfaces and
-                // popups are drawn by the compositor and would be missing. The
-                // main swapchain alone is not this window's picture, so there
-                // is nothing honest to attach it to.
-                return Err(EncodeError::Refused {
-                    reason: format!(
-                        "window {window} has overlays: the layer carries only its main \
-                         swapchain, so its picture is incomplete"
-                    ),
-                });
-            }
+        if selected == CaptureSources::LAYER {
             // The layer's per-window codec and picture are the check: a profile
             // that disagrees is refused there, never attached to another
             // codec's bytes.
             return self.layer.create(profile, window);
+        }
+
+        if entry.sources.intersects(CaptureSources::LAYER) && entry.has_overlays {
+            // The layer intercepts the main swapchain only; subsurfaces and
+            // popups are drawn by the compositor and would be missing. The
+            // main swapchain alone is not this window's picture, so there
+            // is nothing honest to attach it to.
+            return Err(EncodeError::Refused {
+                reason: format!(
+                    "window {window} has overlays: the layer carries only its main \
+                     swapchain, so its picture is incomplete"
+                ),
+            });
         }
 
         Err(EncodeError::Refused {
