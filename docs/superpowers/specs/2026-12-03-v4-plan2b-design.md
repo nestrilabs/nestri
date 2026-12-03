@@ -122,10 +122,12 @@ sync fd. `BufferRequest`/`BufferCancel` are host → compositor; `BufferAck` is
 compositor → host? **No:** the host acknowledges a frame after every subscribed
 encoder has finished reading it, so `BufferAck` is neshub → nescope.
 
-The compositor holds the `wl_buffer` that produced a `BufferFrame` until the
-matching `BufferAck` arrives. Without an ack it exports no newer frame for that
+The compositor holds the renderer `Buffer` (an `Arc<InnerBuffer>` clone, not a raw
+`wl_buffer`) that produced a `BufferFrame` until the matching `BufferAck`
+arrives. Keeping that clone alive is what defers `wl_buffer.release`; a bare
+`WlBuffer` clone does not. Without an ack nescope exports no newer frame for that
 window; this is backpressure, not a timer. A window with no subscribers gets an
-immediate ack.
+immediate ack. A dead hub clears every request and hold.
 
 ### Readiness
 
