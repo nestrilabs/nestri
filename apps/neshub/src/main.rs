@@ -14,7 +14,7 @@ mod v4;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use iroh::endpoint::presets;
 
@@ -22,11 +22,11 @@ use crate::session::SessionManager;
 use crate::ticket::NestriTicket;
 use crate::v4::ALPN_V4;
 use crate::v4::capture::SYNTHETIC_WINDOW;
-use crate::v4::encoded::{CaptureCommands, PreEncodedFactory};
+use crate::v4::capture_loop::{CaptureLoop, DatagramCommands};
+use crate::v4::encoded::PreEncodedFactory;
 use crate::v4::host::{V4Event, V4Host, V4HostConfig, V4Server};
 use nesprotocol::v4::codec::CODEC_ID_H264;
 use nesprotocol::{ALPNS, Carrier};
-use nessession::EncodeError;
 
 #[derive(Parser, Debug)]
 #[command(name = "neshub")]
@@ -204,41 +204,54 @@ fn apply_relay(
     Ok(builder)
 }
 
-/// The layer command sink until the capture bridge lands.
-///
-/// Plan 2A's capture loop owns the Unix command socket, and it is the next
-/// task's deliverable. Standing the control endpoint up before it means there
-/// is nowhere to send a keyframe or bitrate request yet, so both are refused
-/// with [`EncodeError::Failed`]. A subscription that cannot be told to key is
-/// refused (`ENCODER_REFUSED`) instead of being left to wait for a keyframe the
-/// layer never heard about. Task 4 replaces this with the real datagram sink.
-struct UnbridgedCommands;
-
-impl CaptureCommands for UnbridgedCommands {
-    fn request_keyframe(&self) -> Result<(), EncodeError> {
-        tracing::warn!("v4 capture bridge is not wired yet; keyframe request refused");
-        Err(EncodeError::Failed {
-            reason: "the v4 capture bridge is not wired yet".to_owned(),
-        })
-    }
-
-    fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError> {
-        tracing::warn!(
-            kbps,
-            "v4 capture bridge is not wired yet; bitrate request refused"
-        );
-        Err(EncodeError::Failed {
-            reason: "the v4 capture bridge is not wired yet".to_owned(),
-        })
-    }
-}
-
 /// Serve the Plan 2A v4 host.
 ///
 /// One ALPN, one synthetic window, one client. The v2 stack is not started:
 /// the two modes share the endpoint type and nothing else, and running both
 /// listeners on one process would make "which client is this" ambiguous.
 async fn run_v4(args: Args) -> Result<()> {
+    // The layer's IPC frames are H.264 in the reference 2A configuration. A
+    // profile naming any other codec is refused by the factory rather than
+    // attached to bytes its client cannot decode. The same id is pinned in the
+    // host config so a frame from a differently configured layer is dropped
+    // instead of published under an H.264 session.
+    let codec_id = CODEC_ID_H264;
+    let commands = DatagramCommands::new(DatagramCommands::DEFAULT_PATH)
+        .context("create the layer command socket")?;
+    let factory = PreEncodedFactory::new(SYNTHETIC_WINDOW, codec_id, commands);
+    let host = V4Host::new(
+        factory,
+        V4HostConfig {
+            window: SYNTHETIC_WINDOW,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            codec_id,
+        },
+    );
+
+    // `nescapture` dials `NESCAPTURE_IPC_PATH`; the hub has to bind what the
+    // layer will actually send to, so the layer's own setting wins over the
+    // hub's default when it is set.
+    let video_ipc = match std::env::var_os("NESCAPTURE_IPC_PATH") {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            tracing::info!(
+                socket = %path.display(),
+                "binding the layer's configured NESCAPTURE_IPC_PATH"
+            );
+            path
+        }
+        None => args.video_ipc.clone(),
+    };
+
+    let (events, events_rx) = tokio::sync::mpsc::channel::<V4Event>(64);
+    let capture = CaptureLoop::new(video_ipc, codec_id, events);
+    // Refuse a configuration that cannot produce the pinned codec before the
+    // endpoint exists: otherwise every frame is dropped and the client waits on
+    // a stream that will never show a picture.
+    capture.startup_check()?;
+
     let builder = iroh::Endpoint::builder(presets::N0)
         .alpns(vec![ALPN_V4.to_vec()])
         .transport_config(crate::dgram::media_transport_config());
@@ -251,32 +264,23 @@ async fn run_v4(args: Args) -> Result<()> {
         NestriTicket::new(addr, ticket::generate_stream_name())
     );
 
-    // The layer's IPC frames are H.264 in the reference 2A configuration. A
-    // profile naming any other codec is refused by the factory rather than
-    // attached to bytes its client cannot decode. The same id is pinned in the
-    // host config so a frame from a differently configured layer is dropped
-    // instead of published under an H.264 session.
-    let codec_id = CODEC_ID_H264;
-    let factory = PreEncodedFactory::new(SYNTHETIC_WINDOW, codec_id, UnbridgedCommands);
-    let host = V4Host::new(
-        factory,
-        V4HostConfig {
-            window: SYNTHETIC_WINDOW,
-            width: 1920,
-            height: 1080,
-            fps: 60,
-            codec_id,
-        },
-    );
-
-    let (events, events_rx) = tokio::sync::mpsc::channel::<V4Event>(64);
-    // No capture loop exists yet. Holding the sender keeps the event channel
-    // open; otherwise the server would see it closed and exit before a client
-    // could connect.
-    let _events = events;
+    let mut capture_task = tokio::spawn(capture.run());
 
     tracing::info!("v4 host ready: one synthetic window, one client, no FEC and no audio");
-    V4Server::new(endpoint, host, events_rx).run().await
+    let server = V4Server::new(endpoint, host, events_rx).run();
+    tokio::select! {
+        served = server => {
+            capture_task.abort();
+            served
+        }
+        // The capture socket is gone: no media can arrive, so the session is
+        // over even if a client is still connected. Surface the reason.
+        captured = &mut capture_task => match captured {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(error.into()),
+        },
+    }
 }
 
 #[tokio::main]

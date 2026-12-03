@@ -116,9 +116,8 @@ pub enum V4Event {
     /// One capture event and the frame it was already encoded into.
     ///
     /// Both halves travel together so the slot publish and the session's frame
-    /// handling can happen without an await between them. The capture loop that
-    /// constructs this lands in the next task; until then only the tests do.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// handling can happen without an await between them. The capture loop
+    /// ([`super::capture_loop::CaptureLoop`]) is the only producer.
     Frame {
         /// What capture produced.
         captured: CapturedFrame,

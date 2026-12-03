@@ -10,7 +10,7 @@ use crate::session::SessionManager;
 use nesprotocol::pyrowave::FrameAssembler;
 use nesprotocol::{CODEC_OPUS, STREAM_AUDIO, STREAM_PYROWAVE, STREAM_VIDEO, decode_ipc_frame};
 
-fn set_recv_buffer(socket: &UnixDatagram, size: libc::c_int) {
+pub(crate) fn set_recv_buffer(socket: &UnixDatagram, size: libc::c_int) {
     unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
