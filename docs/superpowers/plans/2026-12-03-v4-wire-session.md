@@ -495,9 +495,16 @@ pub enum ControlMessage {
     ClockProbe(ClockProbe),
     Error { code: u16, message: String },
 }
+
+pub enum DecodedControl {
+    Message(ControlMessage),
+    Unknown { kind: u16, flags: u16 },
+}
+pub fn encode_control_message(message: &ControlMessage) -> Result<Envelope, WireError>;
+pub fn decode_control_message(envelope: &Envelope) -> Result<DecodedControl, WireError>;
 ```
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 #[test]
@@ -508,23 +515,31 @@ fn a_window_id_of_zero_is_refused()
 fn a_profile_with_zero_size_or_fps_is_refused()
 #[test]
 fn an_unknown_window_role_survives_as_unknown()
+#[test]
+fn a_client_profile_is_a_fixed_twenty_byte_record()
+#[test]
+fn an_unknown_control_kind_decodes_as_unknown()
+#[test]
+fn an_all_layouts_profile_is_accepted()
+#[test]
+fn a_stream_assignment_window_mismatch_is_refused()
 ```
 
-- [ ] **Step 2: Run the tests**
+- [x] **Step 2: Run the tests**
 
 Run: `cargo test -p nesprotocol v4::control`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
-Encode each variant as a tagged TLV body. The message discriminator uses `0x0100..=0x01FF`; general field tags use `0x0262..=0x7FFF`. Envelope-level tags are `0x0001..=0x00FF` (including `TAG_REQUIRED_FEATURES = 0x0001`); audio descriptor fields are `0x0200..=0x021F`; video descriptor fields are `0x0220..=0x023F`; report/clock fields are `0x0240..=0x025F`; descriptor-scoped wrapper tags are `0x0260..=0x0261` and must stay inside their length-delimited value; media-extension tags are `0x8000..=0xFFFF`. `WindowInfo` carries `sources` as a `u8` bitmask and `has_overlays` as a flag. `ClientProfile` is fixed-layout; reject zero width, height or FPS. `audio_layouts` is a bitmask of supported layout ids so the host can negotiate a layout instead of downmixing. Unknown enum values decode as their `Unknown` variant.
+Encode each variant as a tagged TLV body. The 16-bit envelope `kind` is the message discriminator (`0x0100..=0x01FF`); these are envelope kinds, not TLV tags. General field tags use `0x0262..=0x7FFF`. Envelope-level tags are `0x0001..=0x00FF` (including `TAG_REQUIRED_FEATURES = 0x0001`); audio descriptor fields are `0x0200..=0x021F`; video descriptor fields are `0x0220..=0x023F`; report/clock fields are `0x0240..=0x025F`; descriptor-scoped wrapper tags are `0x0260..=0x0261` and must stay inside their length-delimited value; media-extension tags are `0x8000..=0xFFFF`. `WindowInfo` is carried as one nested `TAG_WINDOW_INFO` record with its fields inside; `ClientProfile` is a fixed 20-byte record `[codec u16][bit_depth u8][chroma u8][width u32][height u32][fps u16][initial_bitrate u32][audio_layouts u16]` carried as one TLV value, not a nested TLV list. `ClientProfile` rejects zero width, height or FPS. `audio_layouts` is a bitmask: bit 15 means Custom, bit N (1..=15) means layout id N, bit 0 is reserved and masked off; `0xFFFF` is accepted. `StreamAssigned` requires a video descriptor's window to equal the message window and the descriptor stream to equal the message stream. Unknown control kinds decode to `DecodedControl::Unknown { kind, flags }`; a caller ignores them unless the message is a response to a pending request.
 
-- [ ] **Step 4: Run the tests**
+- [x] **Step 4: Run the tests**
 
 Run: `cargo test -p nesprotocol v4::control`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/nesprotocol/src/v4/control.rs
