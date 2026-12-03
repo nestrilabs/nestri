@@ -11,6 +11,7 @@
 //! media, FEC, audio and the session layers can be built on one definition of
 //! where a message starts and ends.
 
+pub mod audio;
 pub mod fec;
 pub mod ids;
 pub mod wire;
