@@ -474,7 +474,7 @@ git commit -m "feat(nesvideo): v4 one-window client mode"
 async fn one_client_receives_one_window_over_v4_iroh()
 ```
 
-Start a host endpoint and a client endpoint in-process. Send Hello, receive the synthetic window, select 1, receive StreamAssigned, publish one H.264 keyframe through the slot, assert the client receives exactly one frame with the same bytes and header fields. Then request a bitrate update and assert only the host's command sink receives it. Assert no control envelope contains media payload.
+Start a host endpoint and a client endpoint in-process. Send Hello, receive the synthetic window, select 1, receive StreamAssigned, send `V4Event::Frame` with one H.264 keyframe (the host, not the test, publishes the slot), assert the client receives exactly one frame with the same bytes and header fields and the catalog has exactly one window. Then request a bitrate update and assert only the host's command sink receives it. Assert no control envelope contains the media payload and the media datagram does not decode as a control envelope. A one-window slice cannot observe wrong-window routing at the client; assert an injected unknown-stream datagram is ignored instead of claiming frame.window proves routing.
 
 - [ ] **Step 2: Run the test**
 
@@ -483,7 +483,7 @@ Expected: FAIL until the host and client tasks are wired.
 
 - [ ] **Step 3: Implement the in-process host/client tasks**
 
-Use real iroh endpoints bound to local addresses, the v4 control stream and datagrams. The test host uses a `TestCaptureSink` instead of a Unix socket so it can publish bytes directly. The test must fail if the frame is routed to the wrong window or if the client receives a payload different from the published one.
+Use real iroh endpoints bound to local addresses, the v4 control stream and datagrams. The test host uses a `TestCaptureSink` instead of a Unix socket so it can publish bytes directly; the test must send the event, not publish the slot itself. The test must fail if the client receives a payload different from the published one, if the host stops publishing the slot, if the catalog advertises more than one window, or if an unknown-stream datagram is not ignored. One synthetic window means wrong-window routing is not observable at the client; state that limitation rather than asserting frame.window as proof.
 
 - [ ] **Step 4: Run the test and the workspace**
 
@@ -500,8 +500,10 @@ cargo build --release -p neshub -p nesvideo -p nescapture
 NESCAPTURE_ENABLE=1 NESCAPTURE_CODEC=h264 NESCAPTURE_FPS=60 \
   nescope --width 1920 --height 1080 --fps 60 -- vkcube
 ./target/release/neshub --v4 --relay none
-./target/release/nesvideo --v4 --codec h264 --bitrate-kbps 10000
+DISABLE_NESCAPTURE=1 ./target/release/nesvideo --v4 --codec h264 --bitrate-kbps 10000
 ```
+
+The client must not run its own capture layer: with the layer enabled it captures itself, mixes its window into window 1, and steals the global `/tmp/nescapture-cmd.sock` from the real encoder. Record host and client from the same run; use client v4 counters for received frames/s, decode FPS and datagram counts, not the client's own capture probe. This is compositor-output capture (nescope's swapchain), not per-window/vkcube capture; say so in the acceptance headline and table.
 
 Record in `docs/v4-plan2a-acceptance.md`: host/client commit, GPU and driver, capture resolution/FPS, encoded frames/s, received frames/s, decode FPS, end-to-end latency if the existing overlay provides it, and any dropped/malformed datagrams. A run is not accepted on "connected"; it must show frames reaching the client at the target rate.
 
