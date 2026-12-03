@@ -776,6 +776,17 @@ impl<S: CatalogSink> CatalogPublisher<S> {
         self.catalog.window(self.keys.get(identity).copied()?)
     }
 
+    /// The identity a wire id was given, if it is still catalogued.
+    ///
+    /// The reverse of [`Self::window_id`], and the lookup a binding refresh
+    /// needs: an unmapped window is not in the compositor's space, so its
+    /// identity can only come from the catalog.
+    pub fn identity(&self, window: WindowId) -> Option<&WindowIdentity> {
+        self.keys.iter().find_map(|(identity, key)| {
+            (self.catalog.window(*key) == Some(window)).then_some(identity)
+        })
+    }
+
     /// The process-local key a catalogued window holds.
     ///
     /// Read by the tests; a later task that keys buffer state by window wants

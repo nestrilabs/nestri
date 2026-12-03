@@ -1469,7 +1469,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 let window = info.id;
                 let sources = info.sources;
                 let catalog = self.host.window_changed(info);
-                let mut outputs = self.retire_for_source_switch(window, previous, catalog);
+                let outputs = self.retire_for_source_switch(window, previous, catalog);
                 if !switched
                     && !sources.intersects(CaptureSources::COMPOSITOR | CaptureSources::LAYER)
                 {
@@ -1650,6 +1650,17 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             );
             return Vec::new();
         }
+        // A binding for a window the catalog does not hold is not a source:
+        // registering it would leave a factory entry and a pid mapping no
+        // subscription could ever name.
+        if self.host.window(window).is_none() {
+            tracing::warn!(
+                window,
+                pid,
+                "ignoring a layer binding for a window the catalog does not hold"
+            );
+            return Vec::new();
+        }
         // The picture travels with the binding. Registering it is what lets a
         // subscription choose LAYER rather than learn at encode time that no
         // encoder exists.
@@ -1663,6 +1674,10 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         let previous = self.host.layer_entry(window);
         let changed = previous
             .is_some_and(|(codec_id, previous)| codec_id != format.codec_id || previous != picture);
+        // A binding that answers a refusal is the client's only re-subscribe
+        // cue: the earlier `CAPTURE_UNAVAILABLE` suspended it and nothing
+        // retries on its own.
+        let refresh_pending = self.layer_refresh_requested.contains(&window);
         let registered = self.host.register_layer(window, format.codec_id, picture);
         // The binding is the answer the refresh asked for, whatever it says.
         self.layer_refresh_requested.remove(&window);
@@ -1673,6 +1688,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             ?picture,
             registered,
             changed,
+            refresh_pending,
             "bound the layer's picture to its window"
         );
         let stale = self
@@ -1689,6 +1705,16 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 pid,
                 "the window's layer stream moved to another pid"
             );
+        }
+        // A pid has one window. When it moves, the old window's profile is no
+        // longer produced by anything: retract it before recording the new
+        // binding, so the factory entry and the live session cannot outlive
+        // the stream.
+        let mut outputs = Vec::new();
+        if let Some(previous_window) = self.layer_windows.get(&pid).copied()
+            && previous_window != window
+        {
+            outputs.extend(self.retract_moved_layer_window(previous_window));
         }
         match self.layer_windows.insert(pid, window) {
             Some(previous) if previous == window => {
@@ -1716,17 +1742,64 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             self.source_map.set_layer(window, true);
         }
 
-        if !changed {
-            return Vec::new();
+        if changed && self.layer_selected(window) {
+            // The factory swapped the window's slot; every live session holds
+            // the old one. Retire them only when this window's sessions are
+            // actually on the layer branch — a compositor session is unaffected
+            // by a layer re-init. The catalog record carries the new picture,
+            // including a same-geometry fps/depth change the geometry alone
+            // would hide.
+            let Some(mut info) = self.host.window(window).cloned() else {
+                return outputs;
+            };
+            self.publish_layer_picture(&mut info);
+            outputs.extend(self.retire_layer_sessions(
+                window,
+                "the layer's picture changed",
+                Some(info),
+            ));
+        } else if !changed && refresh_pending {
+            // The binding arrived after a refusal but the picture did not
+            // move. The client is still suspended, so the registration itself
+            // must be announced or it has no trigger to re-subscribe.
+            let Some(mut info) = self.host.window(window).cloned() else {
+                return outputs;
+            };
+            self.publish_layer_picture(&mut info);
+            outputs.extend(
+                self.host
+                    .window_changed(info)
+                    .into_iter()
+                    .filter_map(encode_output),
+            );
         }
-        // The factory swapped the window's slot; every live session holds the
-        // old one. Retire them only when this window's sessions are actually on
-        // the layer branch — a compositor session is unaffected by a layer
-        // re-init.
-        if !self.layer_selected(window) {
-            return Vec::new();
+        outputs
+    }
+
+    /// Retract `window`'s layer producer because its pid moved elsewhere.
+    ///
+    /// The binding is the producer, and a pid names one window. The old
+    /// window's `LAYER` bit, factory entry and live sessions all belonged to
+    /// that binding; leaving any of them behind would promise a stream nothing
+    /// supplies. The refusals come before the synthetic catalog record, the
+    /// same order every other retirement uses.
+    fn retract_moved_layer_window(&mut self, window: WindowId) -> Vec<V4Output> {
+        self.source_map.set_layer(window, false);
+        if self.slot.is_none() {
+            self.host.unregister_layer(window);
         }
-        self.retire_layer_sessions(window, "the layer's picture changed", None)
+        self.layer_refresh_requested.remove(&window);
+        let Some(mut info) = self.host.window(window).cloned() else {
+            return Vec::new();
+        };
+        info.sources = info.sources.without(CaptureSources::LAYER);
+        self.source_map
+            .set(info.id, info.sources, info.has_overlays);
+        self.retire_layer_sessions(
+            window,
+            "the layer's pid moved to another window",
+            Some(info),
+        )
     }
 
     /// Retire every session on `window` and tell its clients why.
@@ -5009,6 +5082,179 @@ mod tests {
         assert_eq!(host.session_count(), 1);
     }
 
+    /// A picture change that keeps the geometry still replaces the stream. The
+    /// client is refused and then handed the record with the new picture, so a
+    /// fps or bit-depth move is not a silent dead end.
+    #[test]
+    fn a_format_only_change_refuses_then_publishes_window_changed() {
+        let (mut host, factory) = registering_host();
+        host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+            sources: CaptureSources::LAYER,
+            has_overlays: false,
+            ..catalog_window(9, 1920, 1080)
+        })));
+        host.handle(control(envelope(&hello())));
+        host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 9,
+            pid: 4_242,
+            format: layer_format(),
+        }));
+        host.handle(control(envelope(&ControlMessage::Subscribe {
+            window: 9,
+            profile: profile(),
+        })));
+        assert_eq!(host.session_count(), 1, "the layer session is live");
+
+        // Same width and height; only the rate moves. Geometry alone would
+        // call this the same picture.
+        let changed = LayerFormat {
+            fps: 30,
+            ..layer_format()
+        };
+        let outputs = host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 9,
+            pid: 4_242,
+            format: changed,
+        }));
+
+        assert_eq!(
+            error_codes(&outputs),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "the live session on the old stream is refused"
+        );
+        assert!(
+            refusal_precedes_catalog(&outputs, 9),
+            "the refusal comes before the record that asks for a re-subscribe: {outputs:?}"
+        );
+        assert!(
+            window_changed_to(&outputs, 9, CaptureSources::LAYER),
+            "the same geometry still owes a catalog record: {outputs:?}"
+        );
+        assert_eq!(
+            factory.registered(9),
+            Some((
+                CODEC_ID_H264,
+                CaptureFormat {
+                    fps: 30,
+                    ..capture_format()
+                }
+            )),
+            "the factory holds the new rate"
+        );
+        assert_eq!(host.session_count(), 0);
+
+        let again = host.handle(control(envelope(&ControlMessage::Subscribe {
+            window: 9,
+            profile: profile(),
+        })));
+        assert!(error_codes(&again).is_empty(), "the re-subscribe succeeds");
+        assert_eq!(host.session_count(), 1);
+    }
+
+    /// A first binding after a refusal must announce itself: the client was
+    /// suspended by `CAPTURE_UNAVAILABLE` and has no retry timer, so nothing
+    /// would ever make it subscribe again.
+    #[test]
+    fn a_refused_subscription_resumes_when_the_binding_arrives() {
+        let (mut host, _factory) = registering_host();
+        host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+            sources: CaptureSources::LAYER,
+            has_overlays: false,
+            ..catalog_window(9, 1920, 1080)
+        })));
+        host.handle(control(envelope(&hello())));
+
+        let refused = host.handle(control(envelope(&ControlMessage::Subscribe {
+            window: 9,
+            profile: profile(),
+        })));
+        assert_eq!(error_codes(&refused), vec![errors::CAPTURE_UNAVAILABLE]);
+        assert_eq!(host.session_count(), 0);
+
+        let resumed = host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 9,
+            pid: 4_242,
+            format: layer_format(),
+        }));
+        assert!(
+            window_changed_to(&resumed, 9, CaptureSources::LAYER),
+            "the binding arrival is the suspended client's re-subscribe cue: {resumed:?}"
+        );
+
+        let again = host.handle(control(envelope(&ControlMessage::Subscribe {
+            window: 9,
+            profile: profile(),
+        })));
+        assert!(error_codes(&again).is_empty());
+        assert_eq!(host.session_count(), 1);
+    }
+
+    /// A pid names one window. When the compositor moves it, the old window
+    /// loses its layer bit, factory entry and live session before the new
+    /// binding is recorded.
+    #[test]
+    fn a_layer_pid_moving_windows_retracts_the_old_window() {
+        let (mut host, factory) = registering_host();
+        for id in [9, 10] {
+            host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+                sources: CaptureSources::LAYER,
+                has_overlays: false,
+                ..catalog_window(id, 1920, 1080)
+            })));
+        }
+        host.handle(control(envelope(&hello())));
+        host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 9,
+            pid: 4_242,
+            format: layer_format(),
+        }));
+        host.handle(control(envelope(&ControlMessage::Subscribe {
+            window: 9,
+            profile: profile(),
+        })));
+        assert_eq!(host.session_count(), 1);
+
+        let moved = host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 10,
+            pid: 4_242,
+            format: layer_format(),
+        }));
+
+        assert_eq!(
+            error_codes(&moved),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "the old window's watcher is refused"
+        );
+        assert!(
+            refusal_precedes_catalog(&moved, 9),
+            "the refusal precedes the old window's record: {moved:?}"
+        );
+        assert!(
+            window_changed_to(&moved, 9, CaptureSources::NONE),
+            "the old window's record loses LAYER: {moved:?}"
+        );
+        assert!(
+            !factory.layer_registered(9),
+            "the old window's factory entry goes with the binding"
+        );
+        assert_eq!(host.layer_window(4_242), Some(10), "the pid moved");
+        assert_eq!(host.session_count(), 0);
+        assert!(
+            moved.contains(&V4Output::WindowIpc(WindowIpc::BufferCancel(9))),
+            "the retired window's request is cancelled"
+        );
+
+        let again = host.handle(control(envelope(&ControlMessage::Subscribe {
+            window: 10,
+            profile: profile(),
+        })));
+        assert!(
+            error_codes(&again).is_empty(),
+            "the new window is subscribable"
+        );
+        assert_eq!(host.session_count(), 1);
+    }
+
     /// A selected `LAYER` with no registered entry is a lost binding, not an
     /// empty window. The refusal asks the compositor once for a fresh
     /// `LayerStream`, so a client retrying does not multiply requests.
@@ -5812,7 +6058,9 @@ mod tests {
 
         // The old branch is live before the switch: one compositor frame is
         // encoded and delivered under the first stream.
-        let before = fixture.host.handle(composer_event(SWITCH_WINDOW, 1, 1920, 1080));
+        let before = fixture
+            .host
+            .handle(composer_event(SWITCH_WINDOW, 1, 1920, 1080));
         assert!(
             videos(&before) > 0,
             "the compositor session delivers a frame before the switch: {before:?}"

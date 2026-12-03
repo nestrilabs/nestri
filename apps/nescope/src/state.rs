@@ -685,10 +685,10 @@ impl NescopeState {
     /// re-subscribe must not be left depending on the one datagram that was
     /// queued when the layer bit turned on.
     pub(crate) fn rebind_layer_stream(&mut self, id: WindowId) {
-        let Some(window) = self.window_by_id(id) else {
-            return;
-        };
-        let Some(identity) = identity_of(&window) else {
+        // An unmapped window is not in `space`; its catalog entry is the only
+        // identity it still has, and the layer map holds the binding by that
+        // identity.
+        let Some(identity) = self.catalog.identity(id).cloned() else {
             return;
         };
         if let Some((pid, format)) = self.layer_map.layer_binding(&identity) {
@@ -1136,12 +1136,26 @@ impl NescopeState {
                 // No overlays can be observed without a surface; the layer bit
                 // is the whole answer, and an overlay on a window that is not
                 // mapped cannot be presented anyway.
+                let had_layer = self
+                    .catalog
+                    .sources(identity)
+                    .is_some_and(|sources| sources.intersects(CaptureSources::LAYER));
                 let sources = layer_map::compose_sources(
                     CaptureSources::NONE,
                     self.layer_map.has_layer(identity),
                     false,
                 );
                 self.catalog.set_sources(identity, sources);
+                // An unmapped layer-only window still has a pid and a picture:
+                // a binding must be announced even though there is no surface
+                // to write through. This is the X11-unmap re-announce path.
+                if !had_layer
+                    && sources.intersects(CaptureSources::LAYER)
+                    && let Some((pid, format)) = self.layer_map.layer_binding(identity)
+                {
+                    self.catalog.announce_layer(identity, pid, format);
+                    self.layer_binding.insert(identity.clone());
+                }
             }
         }
     }
@@ -1969,6 +1983,75 @@ mod tests {
             state.catalog.sources(&identity),
             Some(CaptureSources::NONE),
             "the record must lose LAYER even with no window to probe"
+        );
+    }
+
+    /// An unmapped LAYER-only window is absent from `space`, but the hub can
+    /// still ask for its buffer. The refresh must resolve the id through the
+    /// catalog rather than the space, or the binding is never re-sent.
+    #[test]
+    fn a_hidden_unmapped_window_can_reannounce_its_layer_binding() {
+        let (_display, mut state) = headless();
+        let identity = WindowIdentity::X11(0x2c);
+
+        state.catalog.open(&identity, WindowMeta::default(), false);
+        assert!(
+            state.window_by_identity(&identity).is_none(),
+            "the window is catalogued but not mapped, as after an X11 unmap"
+        );
+        state.layer_map.note(4242, layer_key(0x2c));
+        assert!(
+            state
+                .layer_map
+                .resolve(4242, layer_key(0x2c), &identity)
+                .is_some()
+        );
+        state
+            .layer_map
+            .set_format(4242, layer_key(0x2c), layer_format(1920, 1080, 60));
+
+        let id = state
+            .catalog
+            .window_id(&identity)
+            .expect("the catalog holds the window");
+        state.rebind_layer_stream(id);
+
+        assert!(
+            state.layer_binding.contains(&identity),
+            "the binding was re-announced from the catalog identity, with no window in space"
+        );
+    }
+
+    /// The out-of-space branch of `publish_layer_sources` is where an unmapped
+    /// window gains `LAYER`; it must send the binding too, not only write the
+    /// record.
+    #[test]
+    fn a_hidden_unmapped_window_announces_the_layer_when_it_turns_on() {
+        let (_display, mut state) = headless();
+        let identity = WindowIdentity::X11(0x2d);
+
+        state.catalog.open(&identity, WindowMeta::default(), false);
+        state.layer_map.note(4242, layer_key(0x2d));
+        assert!(
+            state
+                .layer_map
+                .resolve(4242, layer_key(0x2d), &identity)
+                .is_some()
+        );
+        state
+            .layer_map
+            .set_format(4242, layer_key(0x2d), layer_format(1920, 1080, 60));
+
+        state.publish_layer_sources(&identity);
+
+        assert_eq!(
+            state.catalog.sources(&identity),
+            Some(CaptureSources::LAYER),
+            "the unmapped window advertises its layer source"
+        );
+        assert!(
+            state.layer_binding.contains(&identity),
+            "the LAYER bit turning on out of space also announced the pid binding"
         );
     }
 

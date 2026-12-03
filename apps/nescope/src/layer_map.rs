@@ -288,11 +288,14 @@ impl LayerMap {
     /// key, so the binding never pairs one surface's process with another's
     /// picture.
     pub fn layer_binding(&self, identity: &WindowIdentity) -> Option<(u32, LayerFormat)> {
-        self.by_window.get(identity)?.iter().find_map(|(pid, key)| {
-            self.formats
-                .get(&(*pid, *key))
-                .map(|format| (*pid, *format))
-        })
+        // Deterministic when more than one key names the window: sorted by
+        // pid, then the key's own fields, so the binding does not depend on
+        // hash iteration order.
+        let mut keys: Vec<(u32, LayerSurfaceKey)> =
+            self.by_window.get(identity)?.iter().copied().collect();
+        keys.sort_unstable_by_key(|(pid, key)| (*pid, key.kind as u8, key.id));
+        keys.into_iter()
+            .find_map(|(pid, key)| self.formats.get(&(pid, key)).map(|format| (pid, *format)))
     }
 
     /// Consume a pending key for the window that just opened.

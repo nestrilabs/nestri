@@ -794,17 +794,23 @@ fn sender_of(mhdr: &libc::msghdr) -> Sender {
 /// this path, so leaving a dead one behind means frames go to a socket nobody
 /// reads.
 fn bind_video_socket(path: &Path) -> std::io::Result<UnixDatagram> {
+    // The synthetic 2A path has no credentials and no other user to exclude;
+    // its historical `0666` is preserved. Only the pid-attributed path narrows
+    // to `0600`, where the mode is part of the same-uid gate.
     UnixDatagram::from_std(bind_layer_socket(path, false)?)
 }
 
 /// Bind the layer's video socket, non-blocking and ready for either reader.
 ///
-/// The socket is `0600`: only this user's processes may send a layer frame. The
-/// credential check inside the reader is the gate that decides attribution, and
-/// the mode is the gate that keeps other users from reaching the socket at all —
-/// a layer in someone else's process is not this hub's to encode. The receive
-/// buffer is sized for a burst of keyframes: a full socket drops datagrams, and
-/// a dropped keyframe is a client that waits for the next one.
+/// With `passcred` the socket is `0600`: only this user's processes may send a
+/// layer frame. The credential check inside the reader is the gate that decides
+/// attribution, and the mode is the gate that keeps other users from reaching
+/// the socket at all — a layer in someone else's process is not this hub's to
+/// encode. The synthetic 2A path (`passcred == false`) keeps its `0666`: it has
+/// no credential gate and no cross-user claim to protect.
+///
+/// The receive buffer is sized for a burst of keyframes: a full socket drops
+/// datagrams, and a dropped keyframe is a client that waits for the next one.
 ///
 /// With `passcred`, `SO_PASSCRED` is set on the unbound socket, before the path
 /// exists for any layer to dial: the kernel decides per send whether to attach
@@ -833,7 +839,10 @@ fn bind_layer_socket(path: &Path, passcred: bool) -> io::Result<std::os::unix::n
         }
     }
     bind_unix(&socket, path)?;
-    let _ = std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    // `0600` only where the credential gate exists; the synthetic 2A socket
+    // keeps the `0666` it has always had.
+    let mode = if passcred { 0o600 } else { 0o666 };
+    let _ = std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode));
     // SAFETY: `socket` is a live unix datagram socket and the value is a
     // `c_int` of the size `setsockopt` expects for `SO_RCVBUF`.
     let receive_buffer: libc::c_int = 4 * 1024 * 1024;
@@ -1890,6 +1899,7 @@ mod tests {
     #[test]
     fn a_layer_frame_for_an_unknown_pid_is_dropped() {
         let mut host = catalog_host();
+        host.handle(V4Event::Window(WindowIpc::Opened(window_info(7))));
 
         assert_eq!(host.layer_window(4242), None, "nothing is bound yet");
         let outputs = host.handle(V4Event::LayerFrame(layer_capture(4242, 0)));
@@ -1927,6 +1937,9 @@ mod tests {
     #[test]
     fn a_layer_stream_maps_pid_to_window() {
         let mut host = catalog_host();
+        for id in [7, 8, 9] {
+            host.handle(V4Event::Window(WindowIpc::Opened(window_info(id))));
+        }
 
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 7,
@@ -2090,6 +2103,33 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// The synthetic 2A socket has no credential gate and must keep the
+    /// `0666` it has always had; only the pid-attributed socket narrows.
+    #[tokio::test]
+    async fn the_synthetic_layer_socket_stays_world_writable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!(
+            "neshub-v4-layer-synthetic-mode-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let socket = bind_video_socket(&path).expect("bind the synthetic socket");
+
+        let mode = std::fs::metadata(&path)
+            .expect("the bound socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o666,
+            "2A's synthetic socket is not a credential-gated path"
+        );
+
+        drop(socket);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// `Synthetic(window)` is the window the 2A host advertises, and the value
     /// it names is what every frame is labelled with.
     #[tokio::test]
@@ -2163,6 +2203,7 @@ mod tests {
     #[test]
     fn a_layer_gone_unbinds_the_pid() {
         let mut host = catalog_host();
+        host.handle(V4Event::Window(WindowIpc::Opened(window_info(7))));
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 7,
             pid: 4242,
@@ -2233,6 +2274,7 @@ mod tests {
     #[test]
     fn a_layer_binding_replaces_the_previous_pid_for_the_window() {
         let mut host = catalog_host();
+        host.handle(V4Event::Window(WindowIpc::Opened(window_info(7))));
 
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 7,
@@ -2256,6 +2298,9 @@ mod tests {
     #[test]
     fn a_layer_pid_that_moves_to_another_window_is_rebound() {
         let mut host = catalog_host();
+        for id in [7, 8] {
+            host.handle(V4Event::Window(WindowIpc::Opened(window_info(id))));
+        }
 
         host.handle(V4Event::Window(WindowIpc::LayerStream {
             window: 7,
