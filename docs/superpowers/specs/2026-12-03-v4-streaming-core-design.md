@@ -37,11 +37,11 @@ those, with a new wire and a controller built only from measured data.
    envelopes; codec and FEC implementations are IDs plus opaque configuration,
    not assumptions in the framing.
 6. **Fan-out:** 2–4 concurrent clients for the first v4 core. Clients may
-   subscribe to different windows independently. Each client negotiates a fixed
-   profile once — codec, depth, chroma, resolution and FPS — and that profile
-   stays for the session. Only the bitrate target adapts, in steps. Encoders are
-   shared by clients on the same window, profile and bitrate level. One client's
-   degradation must not move another client's stream.
+   subscribe to different windows independently. Each client gets its own encode
+   session per subscribed window. Its profile — codec, depth, chroma, resolution
+   and FPS — is negotiated once and stays for the session; only the bitrate
+   target changes. Shared encode sessions are deferred until the GPU budget is
+   actually a problem.
 7. **Rate control:** measured feedback only. No wall-clock ratchet, no sawtooth,
    no probe just to satisfy a timer. Decisions consume sample records.
 8. **FEC:** Reed-Solomon is the first video FEC implementation. Dynamic parity
@@ -61,8 +61,9 @@ those, with a new wire and a controller built only from measured data.
 
 - One client, one window, 1080p60 on a LAN, with audio and input, on the new
   wire.
-- Two to four clients with independent window subscriptions, sharing encoders
-  only when they are on the same window, profile and bitrate level.
+- Two to four clients with independent window subscriptions; each has its own
+  encoder per window, so one client's bitrate changes never touch another's
+  stream.
 - A window can move between compositor and implicit-layer capture without
   reconnecting the client.
 - A client can be moved to a lower bitrate level without changing its
@@ -85,8 +86,7 @@ those, with a new wire and a controller built only from measured data.
 ## Anti-goals
 
 - One global bitrate lowered by the worst client.
-- A shared encode session's target lowered by one member's samples.
-- A client automatically rejoining a shared session after being forked out.
+- A client's bitrate change altering another client's encoder or target.
 - A timer changing bitrate, FEC, encode-session profile or window selection.
 - A reliable stream used for video or audio media.
 - Duplicating an audio packet "just in case".
@@ -106,7 +106,7 @@ capture broker (in neshub or a small host service)
   implicit layer    ── swapchain ───────┤
                                         ▼
                                   encoder pool
-                         (window × codec × profile × bitrate level)
+                         (client × window × codec × profile)
                                         │
                                   FEC + pacing
                                         │
@@ -120,10 +120,9 @@ capture broker (in neshub or a small host service)
 
 The host has one window catalog and one capture broker. The broker does not
 composite. It selects a source for each window and hands frames to the encoder
-pool. The encoder pool owns one encoder per
-`(window, codec, profile, bitrate level)` and encodes only windows that at least
-one client subscribes to. `neshub` owns the clients' connections, bitrate-level
-assignments, per-client FEC and the reliable control channel.
+pool. The encoder pool owns one encoder per `(client, window, codec, profile)`
+and encodes only windows that client subscribes to. `neshub` owns the clients'
+connections, per-client FEC and the reliable control channel.
 
 ## Window catalog and capture
 
@@ -289,8 +288,8 @@ FEC is per client and per frame:
 - Repair packets are computed with the FEC scheme named in the stream
   descriptor; Reed-Solomon is the first implementation.
 - `R = 0` when the measured loss is zero.
-- The repair packets are client-specific; data packets are shared by clients on
-  the same stream.
+- The repair packets are client-specific, computed over that client's own
+  session data.
 - A frame's FEC group is identified in the packet extension, so repair packets
   can arrive in any order.
 - The FEC overhead is included when deciding which bitrate level a client can
@@ -302,11 +301,12 @@ keyframe request, not by a retransmit of every fragment.
 
 ## Multi-client encode sessions
 
-An encode session is one concrete encoder instance. Its profile is fixed for
-the session's life:
+Each client gets its own encode session per subscribed window. An encode session
+is one concrete encoder instance, owned by exactly one client:
 
 ```
 session_id
+client_id
 window_id
 codec_id, bit depth, chroma
 width, height
@@ -318,45 +318,23 @@ A client negotiates its profile once: the highest codec, resolution, FPS and
 depth both ends support. That profile does not change for the session. Only the
 bitrate target moves.
 
-The host looks for an existing session on the same window whose codec, profile
-and current bitrate match the client's request:
+The host creates a session for each `(client, window, codec, profile)`. If the
+GPU cannot create another encoder, the subscription is refused with a typed
+error. It never attaches a client to another client's session or changes an
+existing profile to make room.
 
-- **Match:** attach the client to that session.
-- **No match:** create a new encode session for that client.
-- **Hardware limit:** refuse the subscription with a typed error. Never attach
-  a client to a codec or profile it cannot decode, and never change an existing
-  session's profile to make room.
+This is the v1 isolation rule: one client's bitrate, loss or relay path cannot
+change another client's encoder, target, FEC or picture. A client on a
+bandwidth-limited public relay simply has a session sized to that relay;
+direct-P2P clients keep theirs. Shared encode sessions are deferred until the
+GPU budget is measured as a real problem, not assumed.
 
-A session with one subscriber is dedicated: its bitrate retunes from that
-client's samples. When a second compatible client joins at the same target, the
-session becomes shared and its current target is frozen. From then on it is not
-an input to any one member's controller: a client that cannot sustain it is
-moved out, not accommodated by lowering the shared target. Shared-session
-bitrate can only be renegotiated explicitly by all of its clients; it never
-moves automatically.
+When a client joins, the host starts its session at the bitrate the client
+proposed during negotiation. This is plain negotiation, not a probe, and there
+is no cold-start-at-the-lowest step. The first samples may move that session's
+bitrate, but they never change resolution, FPS or codec.
 
-When a member of a shared session cannot sustain the shared target, the host
-creates a dedicated session for that client at a lower bitrate and pins the
-client there. The shared session and every other member are untouched. A
-dedicated session retunes its own bitrate from its client's samples; if its path
-improves it may raise that bitrate in place, but it does not automatically
-rejoin a shared session. Rejoining requires a new explicit subscription or
-negotiation, so a flapping path cannot create a fork/rejoin loop.
-
-The same rule covers relayed clients. If iroh cannot punch through NAT and the
-client is on a bandwidth-limited public relay, that client gets its own session
-sized to the relay. Direct-P2P clients keep the shared session and its target.
-Relay status is an input to session assignment, never a reason to lower a
-shared session for clients that are not on the relay.
-
-When a client joins, the host starts it at the bitrate the client proposed
-during negotiation, provided a compatible session can be created or joined.
-This is plain negotiation, not a probe, and there is no cold-start-at-the-lowest
-step. The first samples may move a dedicated session's bitrate, but they never
-change resolution, FPS or codec, and they never change a shared session's
-target.
-
-The controller consumes per-client samples:
+The controller consumes that session's samples:
 
 - delivered bytes and packets per stream,
 - lost and repaired packets,
@@ -364,19 +342,16 @@ The controller consumes per-client samples:
 - RTT and path changes,
 - decode/present capacity reported by the client.
 
-For a dedicated session, a bitrate change requires evidence from that client's
-own samples. For a shared session, the same samples are used only to decide
-whether that client still belongs in the session; they do not alter the shared
-target. There is no timer that promotes or demotes a client. A promotion needs
-enough delivered payload to prove the higher target is sustainable; a reduction
-happens when the current target is not being delivered or queue delay is
-persistently above the path's measured baseline. The exact sample counts and
-margins are builder decisions; they are expressed in packets, frames and bytes,
-not seconds.
+A bitrate change requires evidence from that client's own samples. There is no
+timer that promotes or demotes it. A promotion needs enough delivered payload to
+prove the higher target is sustainable; a reduction happens when the current
+target is not being delivered or queue delay is persistently above the path's
+measured baseline. The exact sample counts and margins are builder decisions;
+they are expressed in packets, frames and bytes, not seconds.
 
-Audio has no bitrate ladder: one encoder per `(codec, layout, bitrate)`, shared
-by all clients that use it. Its bitrate is small enough that per-client
-isolation is not worth a second encode.
+Audio has no bitrate ladder: one logical mix, encoded per `(codec, layout,
+bitrate)` and shared by clients that use the same layout. Its bitrate is small
+enough that per-client isolation is not worth a second encode.
 
 ## Client core and presentation
 
@@ -411,10 +386,10 @@ a separate protocol path.
   last frame.
 - **Window closes:** catalog close event; unsubscribe all clients; destroy its
   encoders when the last subscriber leaves.
-- **Encode session fails:** recreate the same profile for the clients attached;
-  never switch their codec, resolution or FPS. If no replacement can be made,
-  fail those clients explicitly; do not move them onto an incompatible session.
-- **Encoder budget exhausted:** refuse new subscriptions with a typed error
+- **Encode session fails:** recreate the same profile for that client; never
+  switch its codec, resolution or FPS. If no replacement can be made, fail that
+  client explicitly.
+- **Encoder budget exhausted:** refuse the new subscription with a typed error
   naming the cap; do not silently change an existing client's profile or
   bitrate.
 - **Client cannot decode the assigned codec:** choose the highest common codec
@@ -422,9 +397,7 @@ a separate protocol path.
 - **Audio layout unsupported:** select the nearest supported layout and report
   the choice; never silently encode a different channel count.
 - **Path changes:** reset delay/FEC baselines for that client only; do not reset
-  other clients or the shared encoders.
-- **Encoder budget exhausted:** refuse new subscriptions with a typed error
-  naming the cap; do not silently lower an existing client.
+  other clients or their encoders.
 - **Window has overlays:** compositor capture; never layer capture of the
   viewport alone.
 - **Layer surface cannot be mapped to a window:** use compositor capture; a
@@ -438,9 +411,10 @@ Unit and loopback:
 
 - Wire envelope/TLV round trips, unknown-tag skipping, required-feature failure.
 - Window catalog state machine and subscription transitions.
-- Encode-session matching and reuse from synthetic client profiles, including
-  an AV1 client and an H.264-only client on the same window; one bad client and
-  two good clients.
+- Encode-session creation for an AV1 client and an H.264-only client on the same
+  window; both get independent sessions.
+- One client under induced loss or on a relay; verify the other clients' sessions,
+  bitrate and FEC do not change.
 - FEC encode/repair under deterministic loss patterns; zero loss yields zero
   repair packets.
 - Audio layout negotiation and FEC/PLC fallback.
@@ -453,10 +427,8 @@ Integration:
   capture includes both and layer capture is not selected.
 - Two to four clients, independent window sets, one client under induced loss;
   verify the others' sessions, bitrate and FEC do not change.
-- A client moved to a dedicated session does not rejoin the shared session when
-  its path improves; its dedicated bitrate rises instead.
-- A relayed client on a limited public relay gets a dedicated session while
-  direct-P2P clients keep the shared target.
+- A relayed client on a limited public relay keeps its own lower-bitrate session;
+  direct-P2P clients keep their targets.
 - H.264/H.265/AV1, 8/10-bit, 720p–4K, 60/120 fps as negotiated.
 - LAN with 0% loss and sub-10 ms RTT: FEC zero, no added buffering.
 - 200 ms RTT with bursty loss: stream remains decodable, FEC reacts from measured
@@ -474,7 +446,7 @@ follow in the same phase, not as a rewrite.
 |---|---|---|
 | Client shape | Two clients; one core + modes; one core + frontends | Two implementations diverge in transport, FEC and feedback. One core preserves one protocol and one measurement model. Frontends remain packaging. |
 | Capture source | Always compositor; always layer; Vulkan means layer | Always compositor misses exclusive/fullscreen; always layer misses GUI/overlays. Per-window completeness is the only rule that covers Blender, CEF and games. |
-| Fan-out | Global worst-client bitrate; one encoder per window; per-client sessions only on mismatch | Global worst punishes good clients. One encoder per window blocks a client whose codec differs. Reuse on exact compatibility, otherwise a separate session; the profile stays fixed. |
+| Fan-out | Global worst-client bitrate; one encoder per window; shared encoder pool | One encoder per window blocks a client whose codec differs. Per-client sessions isolate every client and fit the 2–4 client target. Sharing is deferred until GPU budget is measured. |
 | Wire encoding | Protobuf/JSON; fixed structs; TLV | Schema dependencies and fixed structs both make additive change expensive. A compact TLV envelope keeps unknown fields skippable and codecs/FEC opaque. |
 | FEC | XOR parity; fountain code; Reed-Solomon | XOR repairs one loss per group; fountain codes add latency/decoder complexity. RS repairs multiple losses per frame and is well understood; the scheme id keeps the door open. |
 
@@ -482,8 +454,6 @@ follow in the same phase, not as a rewrite.
 
 - Bitrate ladder and target ranges, initial bitrate negotiation, and the maximum
   number of concurrent encode sessions. These are hardware- and product-dependent.
-- How a shared session's bitrate is explicitly renegotiated by all its clients,
-  and whether that ever replaces the session without a visible stall.
 - The sample counts and margins that promote/demote a client. They must be
   evidence-based and expressed without wall-clock timers.
 - How the compositor reports "the buffer covers the whole window", including
