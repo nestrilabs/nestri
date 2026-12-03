@@ -80,6 +80,7 @@ git commit -m "build: move to iroh 1.5 and add reed-solomon"
 - Create: `crates/nesprotocol/src/v4/ids.rs`
 - Create: `crates/nesprotocol/src/v4/wire.rs`
 - Modify: `crates/nesprotocol/src/lib.rs` (`pub mod v4;`)
+- Modify: `crates/nesprotocol/Cargo.toml` (`thiserror.workspace = true`)
 - Test: unit tests in `v4/wire.rs`
 
 **Interfaces:**
@@ -285,6 +286,7 @@ pub struct MediaHeader {
     pub version: u8,
     pub kind: MediaKind,
     pub flags: u8,
+    pub reserved: u8,
     pub stream_id: StreamId,
     pub frame_seq: u32,
     pub packet_index: u16,
@@ -336,7 +338,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-Header is fixed at 24 bytes, little-endian, then `ext_len` bytes of TLV extensions, then payload. `decode_media_header` returns the remaining payload without copying.
+Header is fixed at 24 bytes: `[version u8][kind u8][flags u8][reserved u8][stream u16][frame u32][index u16][count u16][sent_us u64][ext_len u16]`, little-endian, then `ext_len` bytes of TLV extensions, then payload. `decode_media_header` returns the remaining payload without copying.
 
 - [ ] **Step 4: Run the tests**
 
@@ -611,6 +613,7 @@ pub enum ClientInput { ControlBytes(Vec<u8>), MediaDatagram(Vec<u8>) }
 pub enum ClientOutput {
     Subscribe { window: WindowId, profile: ClientProfile },
     Unsubscribe { window: WindowId },
+    BitrateUpdate { window: WindowId, kbps: u32 },
     Frame { window: WindowId, stream: StreamId, data: Vec<u8> },
     Audio { stream: StreamId, data: Vec<u8> },
     Feedback(ReceiverReport),
