@@ -207,6 +207,7 @@ pub struct V4HostConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u16,
+    pub codec_id: u16,
 }
 
 pub struct V4Host { /* HostSession, config */ }
@@ -216,7 +217,7 @@ impl V4Host {
 }
 pub enum V4Event {
     Control { client: ClientId, bytes: Vec<u8> },
-    Frame { captured: CapturedFrame, encoded: EncodedFrame },
+    Frame { captured: CapturedFrame, encoded: EncodedFrame, codec_id: u16 },
     ClientGone(ClientId),
 }
 pub enum V4Output {
@@ -253,7 +254,9 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-`V4Host::new` opens the synthetic `WindowInfo` in `HostSession`, obtains the window's `EncodedSlot`, and stores the catalog. `Control` decodes an `Envelope`, calls `decode_control_message`, ignores `DecodedControl::Unknown`, and feeds `HostInput::Control`. Encode every `HostOutput::Control` with `encode_control_message` then `encode_envelope`; encode `HostOutput::Video` as the already-built datagram. `Frame { captured, encoded }` publishes `encoded` into the slot with `captured.seq` and immediately calls `HostInput::Frame(captured)` in the same task, so the slot cannot be overwritten between event and encode. `ClientGone` calls `HostInput::ClientGone`. Never put media bytes in a control output. `V4Server::run` accepts one `ALPN_V4` connection, opens its bidi control stream, forwards incoming envelopes to the event loop as `V4Event::Control`, and writes `V4Output::Control`/`Video` back on the same connection.
+`V4Host::new` stores `config.codec_id`, opens the synthetic `WindowInfo` in `HostSession`, obtains the window's `EncodedSlot`, and stores the catalog. `Control` decodes an `Envelope`, calls `decode_control_message`, ignores `DecodedControl::Unknown`, and feeds `HostInput::Control`. Encode every `HostOutput::Control` with `encode_control_message` then `encode_envelope`; encode `HostOutput::Video` as the already-built datagram. `Frame { captured, encoded, codec_id }` ignores the frame when `codec_id != config.codec_id` (the layer default is AV1, so a mismatched capture must never reach a client asking for H.264); otherwise it publishes `encoded` into the slot with `captured.seq` and immediately calls `HostInput::Frame(captured)` in the same task, so the slot cannot be overwritten between event and encode. `ClientGone` calls `HostInput::ClientGone`. Never put media bytes in a control output.
+
+The control stream is **client-opened**: the client opens one bidi stream and sends Hello immediately. The host accepts that stream; a host-opened idle stream is not visible to the peer. The frame format is `[u32 LE length][envelope]`, with `length <= MAX_CONTROL_BODY + ENVELOPE_HEADER_LEN`; implement `encode_control_frame`/`decode_control_frame` once in `crates/nesprotocol/src/v4/wire.rs` and use them from both host and client. A control-read EOF or framing error ends the session (do not silently drop the control branch). Bound each control write with a short timeout so a client that stops reading cannot freeze media; timeout ends the session. Bound `accept_bi` with a short timeout and close the connection on expiry. `V4Server::run` accepts one `ALPN_V4` connection, forwards incoming envelopes to the event loop as `V4Event::Control`, and writes `V4Output::Control`/`Video` back on the same connection.
 
 - [ ] **Step 4: Run the tests**
 
@@ -314,7 +317,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-Read Unix datagrams from `NESCAPTURE_IPC_PATH` (default `/tmp/nestri-video.sock`). Keep a `u32` frame counter starting at 0; use it as `CapturedFrame.seq`, not the IPC millisecond timestamp, so two frames in the same millisecond cannot collide in the pre-encoded slot. For each valid frame, split `capture.data` into chunks of `1200 - nesprotocol::v4::media::MEDIA_HEADER_LEN` bytes (1176), build `EncodedFrame { data: chunks, keyframe: capture.keyframe }`, and send `V4Event::Frame { captured: CapturedFrame { window: 1, seq: next_frame_seq, width, height, sent_us, bytes: Vec::new() }, encoded }` to the host task. The host publishes and encodes in one task, so there is no slot race. `DatagramCommands` binds/connects to `/tmp/nescapture-cmd.sock` and sends `[MSG_IDR_REQUEST]` or a `MSG_ENCODE_SETTINGS` bitrate command. Drop malformed datagrams and increment a counter; do not emit media.
+Read Unix datagrams from `NESCAPTURE_IPC_PATH` (default `/tmp/nestri-video.sock`). Refuse to start unless `NESCAPTURE_CODEC` (or the selected capture codec) matches the factory's codec id; `nescapture` defaults to AV1 when unpinned, so a fixed H.264 factory must not silently consume AV1 bytes. Keep a `u32` frame counter starting at 0; use it as `CapturedFrame.seq`, not the IPC millisecond timestamp, so two frames in the same millisecond cannot collide in the pre-encoded slot. For each valid frame, split `capture.data` into chunks of `1200 - nesprotocol::v4::media::MEDIA_HEADER_LEN` bytes (1176), build `EncodedFrame { data: chunks, keyframe: capture.keyframe }`, and send `V4Event::Frame { captured: CapturedFrame { window: 1, seq: next_frame_seq, width, height, sent_us, bytes: Vec::new() }, encoded, codec_id: capture.codec_id }` to the host task; the host also rejects a codec mismatch. `DatagramCommands` binds/connects to `/tmp/nescapture-cmd.sock` and sends `[MSG_IDR_REQUEST]` or a `MSG_ENCODE_SETTINGS` bitrate command. Drop malformed datagrams and increment a counter; do not emit media.
 
 - [ ] **Step 4: Run the tests**
 
@@ -380,7 +383,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-Connect with `Endpoint::connect(ticket.endpoint_addr, ALPN_V4)`, open one bidirectional control stream. `connect` builds `ClientSession::new(profile)` and sends `hello()` before returning. `send` maps `ClientOutput::{Hello, Subscribe, Unsubscribe, BitrateUpdate, RequestKeyframe, Feedback, ClockProbe}` to `ControlMessage`, encodes with `encode_control_message` + `encode_envelope`, and writes one length-delimited envelope. `next` selects between control bytes and `recv_datagram`: control bytes go through `ClientInput::ControlBytes`; datagrams through `ClientInput::MediaDatagram`. Return only `Frame`/`Audio` outputs; `Closed` on EOF. Ignore `DecodedControl::Unknown` unless it answers a pending request; for 2A no pending request exists.
+Connect with `Endpoint::connect(ticket.endpoint_addr, ALPN_V4)`, open one bidirectional control stream and send Hello immediately (the host accepts that stream). `connect` builds `ClientSession::new(profile)` and sends `hello()` before returning. `send` maps `ClientOutput::{Hello, Subscribe, Unsubscribe, BitrateUpdate, RequestKeyframe, Feedback, ClockProbe}` to `ControlMessage`, encodes with `encode_control_message` + `encode_envelope`, then writes one `encode_control_frame` (`[u32 LE length][envelope]`). `next` selects between control bytes and `recv_datagram`: read control bytes with `decode_control_frame`; control output goes through `ClientInput::ControlBytes`; datagrams through `ClientInput::MediaDatagram`. Return only `Frame`/`Audio` outputs; `Closed` on EOF. Ignore `DecodedControl::Unknown` unless it answers a pending request; for 2A no pending request exists.
 
 - [ ] **Step 4: Run the tests**
 
