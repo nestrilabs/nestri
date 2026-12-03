@@ -72,6 +72,7 @@ mod hdr;
 mod input;
 mod input_ipc;
 mod layer_ipc;
+mod layer_map;
 mod libinput_backend;
 //mod screenshot_ipc;
 //mod screenshot_wire;
@@ -432,20 +433,18 @@ fn main() {
     if let Some(server) = layer_ipc {
         let registered = loop_handle.insert_source(
             Generic::new(server, Interest::READ, Mode::Level),
-            |_, server, _data| {
+            |_, server, data| {
                 // One wake can carry several clients' messages, so drain a
                 // bounded batch rather than until the socket is empty: one
                 // `recv` is one message, and a client that floods the registry
                 // must not hold the compositor inside this callback. What is
-                // left stays level-triggered and wakes the loop again. Task 3
-                // maps these into the catalog; until then they are drained so
-                // no capture layer backs up on a socket nobody reads.
+                // left stays level-triggered and wakes the loop again. Each
+                // message is attributed by the pid the kernel credentialed the
+                // datagram with, never by anything the sender wrote.
                 let mut buf = [0u8; nesprotocol::v4::layer_ipc::LAYER_IPC_HEADER_LEN];
                 for _ in 0..layer_ipc::MESSAGES_PER_WAKE {
                     match server.recv(&mut buf) {
-                        Ok(Some((pid, message))) => {
-                            tracing::debug!("layer registry — {message:?} from pid {pid}");
-                        }
+                        Ok(Some((pid, message))) => data.state.note_layer_surface(pid, message),
                         Ok(None) => break,
                         Err(error) => {
                             tracing::debug!("layer registry — {error}");

@@ -24,19 +24,20 @@ use std::time::Duration;
 use calloop::channel::Sender;
 use nesprotocol::v4::control::CaptureSources;
 use nesprotocol::v4::ids::WindowId;
+use nesprotocol::v4::layer_ipc::{LayerMessage, LayerSurfaceKey, LayerSurfaceKind};
 use smithay::desktop::utils::{
     OutputPresentationFeedback, send_frames_surface_tree,
     surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
     take_presentation_feedback_surface_tree,
 };
-use smithay::desktop::{Space, Window};
+use smithay::desktop::{PopupManager, Space, Window};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
 use smithay::reexports::calloop::{LoopHandle, LoopSignal};
 use smithay::reexports::wayland_server::backend::ClientData;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Display, DisplayHandle};
+use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource};
 use smithay::utils::{Clock, Monotonic, Point, Rectangle};
 use smithay::wayland::compositor::{CompositorClientState, CompositorState};
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState};
@@ -57,9 +58,11 @@ use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use crate::focus::KeyboardFocusTarget;
 use crate::hdr::HdrState;
 use crate::input::InputEvent;
+use crate::layer_map::{self, LayerMap, SurfaceFacts};
 use crate::window_export::{self, SourceRefusal, WindowExportState};
 use crate::window_ipc::{
     CatalogPublisher, WindowIdentity, identity_of, meta_from_window, window_has_overlays,
+    window_has_subsurface_overlays,
 };
 
 // ---------------------------------------------------------------------------
@@ -223,6 +226,18 @@ pub struct NescopeState {
     /// Separate from the catalog because it is per-request state, not metadata:
     /// a window is catalogued whether or not anyone is watching its pixels.
     pub window_export: WindowExportState,
+    /// The layer surfaces the capture layers named, and the windows they name.
+    ///
+    /// A key can arrive before its window (a layer that loads first), so this
+    /// is where the ordering is absorbed: the announcement waits here until
+    /// `publish_opened` consumes it.
+    pub layer_map: LayerMap,
+    /// The xdg popups a client has created, tracked by Smithay so a mapped one
+    /// can be seen as an overlay of its toplevel.
+    ///
+    /// Smithay's `PopupManager` is a plain tracker in 0.7 — not a global and not
+    /// a handler — so this is the whole registration.
+    pub popups: PopupManager,
 }
 
 // ---------------------------------------------------------------------------
@@ -355,6 +370,8 @@ impl NescopeState {
             no_clients_since: None,
             catalog,
             window_export: WindowExportState::new(),
+            layer_map: LayerMap::new(),
+            popups: PopupManager::default(),
         };
 
         (state, input_tx)
@@ -531,6 +548,10 @@ impl NescopeState {
         };
         let meta = meta_from_window(window, (self.width, self.height), primary);
         self.catalog.open(&identity, meta, primary);
+        // A capture layer can load before the window it belongs to: the
+        // announcement has been waiting in the map, and this is the moment its
+        // window exists.
+        self.adopt_pending_layer_surfaces(window, &identity);
     }
 
     /// Re-read a window's metadata and publish it if a field changed.
@@ -567,6 +588,10 @@ impl NescopeState {
         if let Some(window) = self.catalog.window_id(identity) {
             self.window_export.close(window);
         }
+        // The layer mappings go with the window. No `LayerGone` is sent: the
+        // `Closed` below retires the id, and a message about a window the hub
+        // has been told is gone would name an id nothing answers to.
+        self.layer_map.forget_window(identity);
         self.catalog.close(identity);
     }
 
@@ -599,7 +624,15 @@ impl NescopeState {
                 "window hidden while a frame is unacknowledged; keeping its buffer held"
             );
         }
-        self.catalog.set_sources(&identity, CaptureSources::NONE);
+        // A window with no compositor buffer can still be shown by its layer:
+        // hiding the window does not destroy the swapchain the layer reads, so
+        // the layer source survives. Without one there is nothing to capture.
+        let sources = if self.layer_map.has_layer(&identity) {
+            CaptureSources::LAYER
+        } else {
+            CaptureSources::NONE
+        };
+        self.catalog.set_sources(&identity, sources);
     }
 
     /// The mapped window the catalog gave `id`, if any.
@@ -672,10 +705,18 @@ impl NescopeState {
             .catalog
             .sources(&identity)
             .is_some_and(|current| !current.is_empty());
-        let sources =
+        // Two different questions, deliberately. `has_overlays` is the record's
+        // field and covers popups too: a consumer selecting a capture source
+        // must not choose the layer for a window whose main swapchain cannot
+        // contain what is on screen. The compositor source is narrower — a
+        // popup is not painted into the window's buffer, so only a mapped
+        // *subsurface* makes that buffer incomplete.
+        let has_overlays = window_has_overlays(window);
+        let composite_overlays = window_has_subsurface_overlays(window);
+        let compositor =
             match self
                 .window_export
-                .sources_for(id, buffer.as_ref(), window_has_overlays(window))
+                .sources_for(id, buffer.as_ref(), composite_overlays)
             {
                 Ok(sources) => sources,
                 // The question could not be asked, so nothing about the window has
@@ -700,6 +741,12 @@ impl NescopeState {
                     CaptureSources::NONE
                 }
             };
+        // A layer surface names the window, and nothing on screen is outside
+        // the swapchain: the window can also be captured from inside the
+        // client. `COMPOSITOR` is not removed by this — the hub prefers it
+        // while it is complete.
+        let layer = self.layer_map.has_layer(&identity) && !has_overlays;
+        let sources = layer_map::with_layer(compositor, layer);
         self.catalog.set_sources(&identity, sources);
 
         if sources.is_empty() {
@@ -768,6 +815,161 @@ impl NescopeState {
         if let Some(identity) = identity_of(window) {
             self.catalog.set_primary(Some(&identity));
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Layer surfaces
+    // -----------------------------------------------------------------------
+
+    /// A capture layer announced a native surface, or that one is gone.
+    ///
+    /// This is the one statement the layer registry source makes: the server
+    /// owns the socket and the kernel owns the pid, and every consequence of
+    /// the announcement is here.
+    pub(crate) fn note_layer_surface(&mut self, pid: u32, message: LayerMessage) {
+        match message {
+            LayerMessage::Added(key) => self.layer_surface_added(pid, key),
+            LayerMessage::Removed(key) => self.layer_surface_removed(pid, key),
+        }
+    }
+
+    /// A surface now exists: attribute it to its window, or keep it pending.
+    ///
+    /// The key resolves against the windows currently in the space — by
+    /// `(protocol id, client pid)` for a Wayland surface, by window id for an
+    /// X11 one. A surface whose window is not mapped yet is kept, not dropped:
+    /// a layer that loads before the window opens is the normal case for a
+    /// launcher that creates its swapchain early.
+    fn layer_surface_added(&mut self, pid: u32, key: LayerSurfaceKey) {
+        if let Some(identity) = self.layer_map.note(pid, key) {
+            // Announced again for a window that is already attributed. The
+            // sources are already what they should be; recomputing is how a
+            // record that predates this announcement stops being stale.
+            self.publish_layer_sources(&identity);
+            return;
+        }
+        let Some(identity) = self.resolve_layer_key(pid, key) else {
+            tracing::debug!(
+                pid,
+                ?key,
+                "layer surface announced before its window; keeping it pending"
+            );
+            return;
+        };
+        if self.layer_map.resolve(pid, key, &identity).is_some() {
+            self.publish_layer_gained(&identity);
+        }
+    }
+
+    /// A surface is gone: retract the layer source it named, if any.
+    fn layer_surface_removed(&mut self, pid: u32, key: LayerSurfaceKey) {
+        let Some(identity) = self.layer_map.forget(pid, key) else {
+            tracing::debug!(pid, ?key, "layer surface removed before it named a window");
+            return;
+        };
+        let still_layer = self.layer_map.has_layer(&identity);
+        self.publish_layer_sources(&identity);
+        if !still_layer {
+            // The window stays catalogued; only the layer attribution ends. A
+            // close needs no such message — `Closed` already retires the id.
+            self.catalog.announce_layer_gone(&identity);
+        }
+    }
+
+    /// A window gained its first layer surface: recompute its sources and tell
+    /// the hub whose datagrams now carry it.
+    fn publish_layer_gained(&mut self, identity: &WindowIdentity) {
+        self.publish_layer_sources(identity);
+        if let Some(pid) = self.layer_map.pid_of(identity) {
+            tracing::debug!(
+                ?identity,
+                pid,
+                sources = ?self.catalog.sources(identity),
+                "a layer surface now supplies this window"
+            );
+            self.catalog.announce_layer(identity, pid);
+        }
+    }
+
+    /// Recompute a window's sources after its layer mapping moved.
+    ///
+    /// The compositor decision is unchanged by a layer surface, so this reuses
+    /// the commit path: the buffer probe answers from its cache when it is the
+    /// same buffer, and the layer bit is composed on top.
+    fn publish_layer_sources(&mut self, identity: &WindowIdentity) {
+        let Some(window) = self.window_by_identity(identity) else {
+            return;
+        };
+        self.publish_committed_buffer(&window);
+    }
+
+    /// Consume the announcements that were waiting for a window that just
+    /// opened.
+    fn adopt_pending_layer_surfaces(&mut self, window: &Window, identity: &WindowIdentity) {
+        let Some(facts) = self.surface_facts(window) else {
+            return;
+        };
+        let mut adopted = false;
+        for (pid, key) in self.layer_map.pending_naming(&facts) {
+            if self.layer_map.take_resolved(pid, key, identity).is_some() {
+                tracing::debug!(
+                    pid,
+                    ?key,
+                    "a layer surface announced before its window is now attributed"
+                );
+                adopted = true;
+            }
+        }
+        if adopted {
+            self.publish_layer_gained(identity);
+        }
+    }
+
+    /// The window a layer key names, if it is mapped.
+    fn resolve_layer_key(&self, pid: u32, key: LayerSurfaceKey) -> Option<WindowIdentity> {
+        let windows: Vec<SurfaceFacts> = self
+            .space
+            .elements()
+            .filter_map(|window| self.surface_facts(window))
+            .collect();
+        layer_map::resolve_in(pid, key, windows)
+    }
+
+    /// What a mapped window says about the surface a layer key could name.
+    ///
+    /// A Wayland surface's pid is its client's credential pid — the same fact
+    /// the registry socket reports for the announcing process. An X11 window's
+    /// pid is the client one the XWM recorded; it is not used to match, because
+    /// the Wayland client here is XWayland, not the game.
+    fn surface_facts(&self, window: &Window) -> Option<SurfaceFacts> {
+        if let Some(toplevel) = window.toplevel() {
+            let surface = toplevel.wl_surface();
+            let pid = surface
+                .client()
+                .and_then(|client| client.get_credentials(&self.display_handle).ok())
+                .and_then(|credentials| u32::try_from(credentials.pid).ok());
+            return Some(SurfaceFacts {
+                identity: WindowIdentity::wayland(surface),
+                kind: LayerSurfaceKind::Wayland,
+                id: surface.id().protocol_id(),
+                pid,
+            });
+        }
+        let x11 = window.x11_surface()?;
+        Some(SurfaceFacts {
+            identity: WindowIdentity::x11(x11.window_id()),
+            kind: LayerSurfaceKind::X11,
+            id: x11.window_id(),
+            pid: x11.pid(),
+        })
+    }
+
+    /// The mapped window a [`WindowIdentity`] names, if it is in the space.
+    fn window_by_identity(&self, identity: &WindowIdentity) -> Option<Window> {
+        self.space
+            .elements()
+            .find(|window| identity_of(window).as_ref() == Some(identity))
+            .cloned()
     }
 
     /// True when the seat's keyboard focus is this window.

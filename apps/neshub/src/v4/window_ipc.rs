@@ -1010,21 +1010,25 @@ mod tests {
         assert_eq!(window_messages(&outputs), vec![WindowIpc::BufferRequest(8)]);
         assert_eq!(host.requested_windows(), vec![7, 8]);
 
-        // A layer-sourced catalog window is not a compositor source: the
-        // subscription is refused with the typed code before a session exists,
-        // and it is never requested from the compositor (whose ids would
-        // otherwise collide with Plan 2A's layer window).
+        // A layer-sourced catalog window is one the hub can serve: the
+        // subscription is accepted, because a capture layer inside the client
+        // is a source with a producer. It is never requested from the
+        // compositor — a `LAYER` bit with no `COMPOSITOR` bit means nothing
+        // exports a buffer for it, and a request would collide with Plan 2A's
+        // layer window.
         host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
             sources: CaptureSources::LAYER,
             ..window(9)
         })));
         let outputs = host.handle(control(CLIENT, &subscribe(9)));
-        assert_eq!(
-            error_codes(&outputs),
-            vec![errors::CAPTURE_UNAVAILABLE],
-            "a layer-sourced window has no compositor capture to offer"
+        assert!(
+            error_codes(&outputs).is_empty(),
+            "a layer-sourced window is a source the host can serve"
         );
-        assert_eq!(assigned_stream(&outputs, 9), None, "no session was created");
+        assert!(
+            assigned_stream(&outputs, 9).is_some(),
+            "a session was created for the layer stream"
+        );
         assert!(
             window_messages(&outputs).is_empty(),
             "a layer-sourced window is never requested from the compositor"

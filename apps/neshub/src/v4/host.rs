@@ -1245,9 +1245,14 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             // A 2A host has exactly one source: the layer slot's window. A
             // catalogued compositor window has no encoder in this host.
             Some(_) => (window != self.config.window).then_some(HostError::CaptureUnavailable),
-            // A catalog host encodes only a window the compositor can supply.
-            None => (!info.sources.contains(CaptureSources::COMPOSITOR))
-                .then_some(HostError::CaptureUnavailable),
+            // A catalog host encodes a window the compositor can supply, or one
+            // a capture layer inside the client can: both are sources the host
+            // has a path for. Which of the two a session actually uses is
+            // `SourceMap`'s decision, made once the window's frames exist.
+            None => (!info
+                .sources
+                .intersects(CaptureSources::COMPOSITOR | CaptureSources::LAYER))
+            .then_some(HostError::CaptureUnavailable),
         }
     }
 

@@ -30,15 +30,18 @@
 //! and drops the mapping when the window closes. The [`WindowId`] the catalog
 //! allocates is the only identity on the wire, and it is never reused.
 //!
-//! # Metadata in 2B1
+//! # Metadata
 //!
-//! `has_overlays` means "has a mapped subsurface". nescope registers no
-//! `PopupManager`, so an xdg popup is invisible to the compositor's window
-//! bounding box; 2B1 deliberately does not claim popup detection and 2B2 owns
-//! popup tracking. X11 override-redirect windows are separate, uncatalogued
-//! windows, not overlays of a catalogue entry. X11 fullscreen is likewise not
-//! tracked in 2B1 and is recorded as `false`; only an xdg toplevel's committed
-//! fullscreen state is reported.
+//! `has_overlays` means "has a mapped subsurface or a mapped xdg popup".
+//! Popups are tracked by a [`smithay::desktop::PopupManager`], so a menu that a
+//! client actually maps is visible here; a popup the client creates and never
+//! commits is not. Their consequence differs from a subsurface's: a mapped
+//! subsurface means the window's *own buffer* cannot be a compositor source,
+//! while a popup only takes the window off the layer path (`LAYER`), because
+//! the layer reads the main swapchain. X11 override-redirect windows are
+//! separate, uncatalogued windows, not overlays of a catalogue entry. X11
+//! fullscreen is likewise not tracked in 2B1 and is recorded as `false`; only
+//! an xdg toplevel's committed fullscreen state is reported.
 
 use std::collections::HashMap;
 use std::io;
@@ -281,6 +284,14 @@ pub struct WindowFacts {
     pub fullscreen: bool,
     /// The window's subsurface tree, whether mapped or not.
     pub subsurfaces: Vec<SurfaceNode>,
+    /// The xdg popups below the window's root surface, whether mapped or not.
+    ///
+    /// A popup is a second surface tree, like a subsurface, but it is tracked
+    /// separately because the two have different consequences: a mapped
+    /// subsurface means the window's own buffer is incomplete (so it is not a
+    /// compositor source either), while a popup only takes the window off the
+    /// layer path — the compositor still exports the window's buffer.
+    pub popups: Vec<SurfaceNode>,
     /// The window's committed logical size, absent before its first buffer.
     pub size: Option<(u32, u32)>,
 }
@@ -293,6 +304,7 @@ impl Default for WindowFacts {
             role: nesprotocol::v4::control::WindowRole::Regular,
             fullscreen: false,
             subsurfaces: Vec::new(),
+            popups: Vec::new(),
             size: None,
         }
     }
@@ -328,15 +340,21 @@ pub(crate) fn meta_from_facts(
         height,
         focused,
         fullscreen: facts.fullscreen,
-        // A mapped subsurface is a second surface tree the window's committed
-        // buffer cannot contain. An unmapped child is not presented, so it is
-        // not an overlay. Popups are 2B2: nescope tracks none in 2B1.
+        // A mapped subsurface or popup is a second surface tree the window's
+        // committed buffer cannot contain. An unmapped child is not presented,
+        // so it is not an overlay.
         has_overlays: facts
             .subsurfaces
             .iter()
             .map(SurfaceNode::mapped_count)
             .sum::<usize>()
-            > 0,
+            > 0
+            || facts
+                .popups
+                .iter()
+                .map(SurfaceNode::mapped_count)
+                .sum::<usize>()
+                > 0,
     }
 }
 
@@ -363,6 +381,7 @@ fn window_facts(window: &Window) -> WindowFacts {
                 .states
                 .contains(xdg_toplevel::State::Fullscreen),
             subsurfaces: window_subsurfaces(window),
+            popups: window_popups(window),
             size,
         }
     } else if let Some(x11) = window.x11_surface() {
@@ -380,6 +399,7 @@ fn window_facts(window: &Window) -> WindowFacts {
             // agrees with.
             fullscreen: false,
             subsurfaces: window_subsurfaces(window),
+            popups: window_popups(window),
             size,
         }
     } else {
@@ -402,25 +422,66 @@ fn committed_size(window: &Window) -> Option<(u32, u32)> {
     (size.w > 0 && size.h > 0).then_some((size.w as u32, size.h as u32))
 }
 
+/// The window's root surface: the toplevel's, or the one XWayland gave it.
+fn window_root_surface(window: &Window) -> Option<WlSurface> {
+    window
+        .toplevel()
+        .map(|toplevel| toplevel.wl_surface().clone())
+        .or_else(|| window.x11_surface().and_then(|x11| x11.wl_surface()))
+}
+
 /// The subsurface trees below a window's root surface, mapped or not.
 ///
 /// An X11 window's tree hangs off the wl_surface XWayland gave it, so both
 /// surface kinds are read the same way.
 fn window_subsurfaces(window: &Window) -> Vec<SurfaceNode> {
-    let root = window
-        .toplevel()
-        .map(|toplevel| toplevel.wl_surface().clone())
-        .or_else(|| window.x11_surface().and_then(|x11| x11.wl_surface()));
-    root.map(|surface| subsurface_tree(&surface))
+    window_root_surface(window)
+        .map(|surface| subsurface_tree(&surface))
         .unwrap_or_default()
+}
+
+/// The xdg popups below a window's root surface, mapped or not.
+///
+/// Popups are tracked by Smithay's [`PopupManager`], which stores the tree on
+/// the parent surface: a popup that was never tracked is not here, and that is
+/// the honest answer — an untracked popup never commits a buffer either.
+fn window_popups(window: &Window) -> Vec<SurfaceNode> {
+    let Some(root) = window_root_surface(window) else {
+        return Vec::new();
+    };
+    smithay::desktop::PopupManager::popups_for_surface(&root)
+        .map(|(popup, _)| SurfaceNode {
+            mapped: surface_has_buffer(popup.wl_surface()),
+            children: Vec::new(),
+        })
+        .collect()
 }
 
 /// Whether a window presents more than its own committed buffer.
 ///
 /// This is the same `has_overlays` the catalog reports, asked directly of a
 /// [`Window`]: the buffer-export path needs the answer without building a whole
-/// metadata record for it.
+/// metadata record for it. It counts popups as well as subsurfaces, because a
+/// consumer that selects a capture source must not choose the layer for a
+/// window whose main swapchain cannot contain everything on screen.
 pub fn window_has_overlays(window: &Window) -> bool {
+    window_has_subsurface_overlays(window)
+        || window_popups(window)
+            .iter()
+            .map(SurfaceNode::mapped_count)
+            .sum::<usize>()
+            > 0
+}
+
+/// Whether a mapped subsurface makes the window's own buffer incomplete.
+///
+/// This is narrower than [`window_has_overlays`] on purpose. A subsurface is
+/// painted into the window and its buffer genuinely cannot contain it, so the
+/// compositor source is refused. A popup is a separate top-level tree the
+/// compositor draws above the window: the window's buffer still describes the
+/// window, so the compositor source stays — only the layer path is refused,
+/// because the layer captures the swapchain alone.
+pub fn window_has_subsurface_overlays(window: &Window) -> bool {
     window_subsurfaces(window)
         .iter()
         .map(SurfaceNode::mapped_count)
@@ -623,6 +684,31 @@ impl<S: CatalogSink> CatalogPublisher<S> {
         self.dispatch(changes);
     }
 
+    /// Tell the hub which process a window's layer frames arrive from.
+    ///
+    /// Sent once when the window gains its first layer surface. The catalog's
+    /// `Changed` says the window now advertises `LAYER`; this says whose layer
+    /// datagrams carry it, which the catalog record does not carry and must not:
+    /// a pid is capture transport, not window metadata.
+    pub fn announce_layer(&mut self, identity: &WindowIdentity, pid: u32) {
+        let Some(window) = self.window_id(identity) else {
+            return;
+        };
+        self.send_one(WindowIpc::LayerStream { window, pid });
+    }
+
+    /// Tell the hub the window no longer has a layer surface.
+    ///
+    /// Sent when the last key goes away but the window stays catalogued. A
+    /// close needs none: `Closed` already retires the id, and a `LayerGone` for
+    /// it would name a window the hub has been told is gone.
+    pub fn announce_layer_gone(&mut self, identity: &WindowIdentity) {
+        let Some(window) = self.window_id(identity) else {
+            return;
+        };
+        self.send_one(WindowIpc::LayerGone { window });
+    }
+
     /// The sources a catalogued window currently reports.
     pub fn sources(&self, identity: &WindowIdentity) -> Option<CaptureSources> {
         let key = self.keys.get(identity).copied()?;
@@ -706,29 +792,37 @@ impl<S: CatalogSink> CatalogPublisher<S> {
                 CatalogChange::Closed(window) => WindowIpc::Closed(window),
                 CatalogChange::PrimaryChanged(window) => WindowIpc::Primary(window),
             };
-            let Some(sink) = self.sink.as_mut() else {
-                return;
-            };
-            if let Err(error) = sink.send_message(&message, &[]) {
-                if !hub_is_gone(&error) {
-                    // A full socket is not a dead hub. This one message is
-                    // lost; the next `Changed` carries the whole record, so a
-                    // metadata update repairs itself. (A lost `Opened` cannot;
-                    // wedging the connection would lose everything instead.)
-                    tracing::debug!(%error, "window IPC send failed; the hub stays connected");
-                    continue;
-                }
-                // The hub is gone. Dropping the client keeps the send path
-                // from retrying a dead socket on every commit; the catalog
-                // keeps its state so the compositor is unaffected.
-                tracing::warn!(
-                    %error,
-                    "window IPC send failed — catalog publishing disabled for this session"
-                );
-                self.sink = None;
+            // A message a live-but-full socket refused is lost, not fatal; a
+            // message whose failure means the hub is gone ends the connection.
+            if !self.send_one(message) {
                 return;
             }
         }
+    }
+
+    /// Send one message, and say whether the connection survives it.
+    ///
+    /// A full socket is not a dead hub: this one message is lost and the next
+    /// `Changed` carries the whole record, so a metadata update repairs itself.
+    /// Only the errors a closed peer produces drop the sink; without a sink the
+    /// catalog keeps every window and the compositor is unaffected.
+    fn send_one(&mut self, message: WindowIpc) -> bool {
+        let Some(sink) = self.sink.as_mut() else {
+            return false;
+        };
+        if let Err(error) = sink.send_message(&message, &[]) {
+            if !hub_is_gone(&error) {
+                tracing::debug!(%error, "window IPC send failed; the hub stays connected");
+                return true;
+            }
+            tracing::warn!(
+                %error,
+                "window IPC send failed — catalog publishing disabled for this session"
+            );
+            self.sink = None;
+            return false;
+        }
+        true
     }
 }
 
@@ -1184,6 +1278,59 @@ mod catalog_tests {
             io::Error::last_os_error()
         );
         socket
+    }
+
+    /// A layer mapping is transport, not metadata: the catalog `Changed` says
+    /// the window advertises `LAYER`, and these two messages say whose frames
+    /// carry it and when that stops.
+    #[test]
+    fn a_layer_mapping_is_announced_to_the_hub() {
+        let (sink, sent) = recorder();
+        let mut publisher = CatalogPublisher::with_sink(Some(sink));
+        let identity = WindowIdentity::x11(21);
+
+        let id = publisher
+            .open(&identity, meta("Game", 1280, 720), false)
+            .expect("catalogued");
+        sent.borrow_mut().clear();
+
+        publisher.set_sources(
+            &identity,
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+        );
+        publisher.announce_layer(&identity, 4_242);
+        match sent.borrow().as_slice() {
+            [
+                WindowIpc::Changed(info),
+                WindowIpc::LayerStream { window, pid },
+            ] => {
+                assert_eq!(info.id, id);
+                assert_eq!(
+                    info.sources,
+                    CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+                    "the record says which sources the window has"
+                );
+                assert_eq!(*window, id);
+                assert_eq!(*pid, 4_242, "the process the layer runs in");
+            }
+            other => panic!("expected the record then the attribution, got {other:?}"),
+        }
+
+        sent.borrow_mut().clear();
+        publisher.announce_layer_gone(&identity);
+        assert_eq!(
+            sent.borrow().as_slice(),
+            &[WindowIpc::LayerGone { window: id }],
+            "the window keeps its id when only the layer goes"
+        );
+
+        // A window that is not catalogued has no id to name, so nothing is
+        // sent for it — there is nothing a hub could retract.
+        publisher.close(&identity);
+        sent.borrow_mut().clear();
+        publisher.announce_layer(&identity, 4_242);
+        publisher.announce_layer_gone(&identity);
+        assert!(sent.borrow().is_empty());
     }
 
     #[test]

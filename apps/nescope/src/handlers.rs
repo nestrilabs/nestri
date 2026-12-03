@@ -8,7 +8,7 @@
 
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
-use smithay::desktop::Window;
+use smithay::desktop::{PopupKind, Window, find_popup_root_surface};
 use smithay::input::pointer::{CursorImageStatus, PointerHandle};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::Output;
@@ -32,7 +32,7 @@ use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
 };
 use smithay::wayland::shell::xdg::{
-    PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+    PopupSurface, PositionerState, ToplevelSurface, XDG_POPUP_ROLE, XdgShellHandler, XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState, with_buffer_contents};
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
@@ -81,6 +81,20 @@ impl CompositorHandler for NescopeState {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+
+        // A popup becomes mapped on its first commit after it has a parent.
+        // This is the only place that knows: `window_has_overlays` reads the
+        // tree this keeps, and a popup that never commits a buffer is not an
+        // overlay.
+        self.popups.commit(surface);
+
+        // A popup is not in the compositor's surface tree, so its commit does
+        // not walk up to the toplevel the way a subsurface's does below. Re-read
+        // the window it belongs to here, or the window would keep advertising
+        // the sources it had when the menu opened.
+        if smithay::wayland::compositor::get_role(surface) == Some(XDG_POPUP_ROLE) {
+            self.refresh_popup_owner(surface);
+        }
 
         self.hdr.commit(surface);
 
@@ -133,6 +147,9 @@ impl CompositorHandler for NescopeState {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.hdr.surface_destroyed(surface);
+        // A destroyed popup must not keep its window off the layer path, and
+        // only the tracker knows which surface was a popup.
+        self.popups.cleanup();
     }
 }
 
@@ -231,7 +248,27 @@ impl XdgShellHandler for NescopeState {
         surface.send_configure();
     }
 
-    fn new_popup(&mut self, _: PopupSurface, _: PositionerState) {}
+    // A popup is a second surface tree over its toplevel, and the layer
+    // captures the toplevel's main swapchain, which cannot contain it. nescope
+    // does not composite, so the only thing it owes the popup is a configure (a
+    // client maps nothing it was not configured) and a place in the window's
+    // overlay record — which is what keeps that window off the layer path.
+    // Positioning and grabs are not implemented: there is no output layout to
+    // place a menu against.
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        let geometry = positioner.get_geometry();
+        surface.with_pending_state(|state| {
+            state.geometry = geometry;
+        });
+        if let Err(error) = surface.send_configure() {
+            tracing::warn!(%error, "popup configure failed; the client will not map it");
+            return;
+        }
+        if let Err(error) = self.popups.track_popup(PopupKind::Xdg(surface)) {
+            tracing::debug!(%error, "popup was destroyed before it could be tracked");
+        }
+    }
+
     fn grab(&mut self, _: PopupSurface, _: WlSeat, _: Serial) {}
     fn reposition_request(&mut self, _: PopupSurface, _: PositionerState, _: u32) {}
 }
@@ -686,6 +723,39 @@ fn shows_surface(window: &Window, surface: &WlSurface) -> bool {
         .x11_surface()
         .and_then(|x11| x11.wl_surface())
         .is_some_and(|root| &root == surface)
+}
+
+impl NescopeState {
+    /// Re-read the window a popup belongs to after the popup committed.
+    ///
+    /// `PopupManager` knows which surfaces are tracked popups;
+    /// [`find_popup_root_surface`] walks the popup's parent chain to the
+    /// toplevel the window was built from. A popup whose first commit is the
+    /// one that tracks it is already in the tracker here, because the commit
+    /// handler above runs it first.
+    ///
+    /// Only the mapping direction needs this. A destroyed popup is removed by
+    /// `cleanup`, and a window that keeps an overlay bit until its next commit
+    /// is conservative: it stays off the layer path, which is the safe side.
+    fn refresh_popup_owner(&mut self, surface: &WlSurface) {
+        let Some(popup) = self.popups.find_popup(surface) else {
+            return;
+        };
+        let Ok(root) = find_popup_root_surface(&popup) else {
+            return;
+        };
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|window| shows_surface(window, &root))
+            .cloned()
+        else {
+            return;
+        };
+        let focused = self.window_has_keyboard_focus(&window);
+        self.publish_changed(&window, focused);
+        self.publish_committed_buffer(&window);
+    }
 }
 
 // ===========================================================================

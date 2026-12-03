@@ -40,6 +40,8 @@
 //! BufferFrame         window u64, seq u32, width u32, height u32, fourcc u32,
 //!                     modifier u64, plane_count u16,
 //!                     plane_count × (offset u32, stride u32)
+//! LayerStream         window u64, pid u32
+//! LayerGone           window u64
 //! ```
 //!
 //! The catalog record is the same TLV shape the control wire uses, produced and
@@ -170,6 +172,10 @@ pub const KIND_BUFFER_CANCEL: u8 = 6;
 pub const KIND_BUFFER_FRAME: u8 = 7;
 /// `BufferAck`: every subscribed encoder has finished reading that frame.
 pub const KIND_BUFFER_ACK: u8 = 8;
+/// `LayerStream`: a capture layer in `pid` now supplies this window's frames.
+pub const KIND_LAYER_STREAM: u8 = 9;
+/// `LayerGone`: the window no longer has a layer surface.
+pub const KIND_LAYER_GONE: u8 = 10;
 
 // ── Header offsets ─────────────────────────────────────────────
 
@@ -244,6 +250,23 @@ pub enum WindowIpc {
         /// The frame sequence the ack is for.
         seq: u32,
     },
+    /// A capture layer in `pid` supplies this window's frames from now on.
+    ///
+    /// The pid is the process whose layer datagrams carry the window, and it is
+    /// the credential pid the registry attributed the surface to — never a
+    /// value a client wrote for itself. The hub keys its layer attribution on
+    /// it until the matching [`Self::LayerGone`].
+    LayerStream {
+        /// The window the layer names.
+        window: WindowId,
+        /// The process the layer runs in.
+        pid: u32,
+    },
+    /// The window no longer has a layer surface.
+    LayerGone {
+        /// The window whose layer stream ended.
+        window: WindowId,
+    },
 }
 
 impl WindowIpc {
@@ -258,6 +281,8 @@ impl WindowIpc {
             Self::BufferCancel(_) => KIND_BUFFER_CANCEL,
             Self::BufferFrame(_) => KIND_BUFFER_FRAME,
             Self::BufferAck { .. } => KIND_BUFFER_ACK,
+            Self::LayerStream { .. } => KIND_LAYER_STREAM,
+            Self::LayerGone { .. } => KIND_LAYER_GONE,
         }
     }
 
@@ -531,6 +556,17 @@ fn message_body(message: &WindowIpc) -> Result<Vec<u8>, WindowIpcError> {
             body.extend_from_slice(&seq.to_le_bytes());
             body
         }
+        WindowIpc::LayerStream { window, pid } => {
+            check_window(*window)?;
+            let mut body = Vec::with_capacity(12);
+            body.extend_from_slice(&window.to_le_bytes());
+            body.extend_from_slice(&pid.to_le_bytes());
+            body
+        }
+        WindowIpc::LayerGone { window } => {
+            check_window(*window)?;
+            window.to_le_bytes().to_vec()
+        }
     })
 }
 
@@ -596,6 +632,23 @@ fn decode_body(kind: u8, body: &[u8]) -> Result<WindowIpc, WindowIpcError> {
             let seq = u32_at(body, 8);
             Ok(WindowIpc::BufferAck { window, seq })
         }
+        KIND_LAYER_STREAM => {
+            // window u64, pid u32: twelve bytes, the same fixed width as an ack.
+            if body.len() != 12 {
+                return Err(WindowIpcError::BadBodyLength {
+                    kind: kind_name(kind),
+                    expected: 12,
+                    got: body.len(),
+                });
+            }
+            let window = u64_at(body, 0);
+            check_window(window)?;
+            let pid = u32_at(body, 8);
+            Ok(WindowIpc::LayerStream { window, pid })
+        }
+        KIND_LAYER_GONE => Ok(WindowIpc::LayerGone {
+            window: window_of(kind, body)?,
+        }),
         kind => Err(WindowIpcError::UnknownKind { kind }),
     }
 }
@@ -738,6 +791,8 @@ fn kind_name(kind: u8) -> &'static str {
         KIND_BUFFER_CANCEL => "buffer cancel",
         KIND_BUFFER_FRAME => "buffer frame",
         KIND_BUFFER_ACK => "buffer ack",
+        KIND_LAYER_STREAM => "layer stream",
+        KIND_LAYER_GONE => "layer gone",
         _ => "unknown",
     }
 }
@@ -1381,7 +1436,7 @@ mod tests {
             })
         );
 
-        for kind in [0u8, 9, 0xFF] {
+        for kind in [0u8, KIND_LAYER_GONE + 1, 0xFF] {
             let mut bad = good.clone();
             bad[6] = kind;
             assert_eq!(
@@ -1470,6 +1525,11 @@ mod tests {
             WindowIpc::BufferRequest(7),
             WindowIpc::BufferCancel(7),
             WindowIpc::BufferAck { window: 7, seq: 3 },
+            WindowIpc::LayerStream {
+                window: 7,
+                pid: 4_242,
+            },
+            WindowIpc::LayerGone { window: 7 },
         ];
 
         for message in &messages {
@@ -1599,6 +1659,8 @@ mod tests {
                 ..frame()
             }),
             WindowIpc::BufferAck { window: 0, seq: 1 },
+            WindowIpc::LayerStream { window: 0, pid: 9 },
+            WindowIpc::LayerGone { window: 0 },
         ] {
             assert_eq!(
                 encode_window_ipc(&message),
@@ -1614,6 +1676,70 @@ mod tests {
         assert_eq!(decode_window_ipc(&bytes), Err(WindowIpcError::ZeroWindowId));
 
         assert!(encode_window_ipc(&WindowIpc::Primary(None)).is_ok());
+    }
+
+    /// The layer messages: a pid beside a window id, at the documented offsets,
+    /// with no descriptors. The pid is capture transport, so it is its own
+    /// field rather than part of the catalog record.
+    #[test]
+    fn layer_messages_round_trip_and_name_their_bodies() {
+        let stream = WindowIpc::LayerStream {
+            window: 7,
+            pid: 4_242,
+        };
+        let gone = WindowIpc::LayerGone { window: 7 };
+
+        let bytes = encode_window_ipc(&stream).expect("encodes");
+        assert_eq!(
+            bytes.len(),
+            WINDOW_IPC_HEADER_LEN + 12,
+            "window u64, pid u32"
+        );
+        assert_eq!(bytes[6], KIND_LAYER_STREAM);
+        let body = &bytes[WINDOW_IPC_HEADER_LEN..];
+        assert_eq!(&body[0..8], &7u64.to_le_bytes(), "window at offset 0");
+        assert_eq!(&body[8..12], &4_242u32.to_le_bytes(), "pid at offset 8");
+        assert_eq!(stream.fd_count(), 0, "a layer message carries no fds");
+        assert_eq!(decode_window_ipc(&bytes).expect("decodes"), stream);
+
+        let bytes = encode_window_ipc(&gone).expect("encodes");
+        assert_eq!(bytes.len(), WINDOW_IPC_HEADER_LEN + 8, "window u64");
+        assert_eq!(bytes[6], KIND_LAYER_GONE);
+        assert_eq!(&bytes[WINDOW_IPC_HEADER_LEN..], &7u64.to_le_bytes());
+        assert_eq!(gone.fd_count(), 0);
+        assert_eq!(decode_window_ipc(&bytes).expect("decodes"), gone);
+
+        // The first kind this build does not define is still refused, so a
+        // later version cannot hand this one a message it would misread.
+        let mut unknown = encode_window_ipc(&gone).expect("encodes");
+        unknown[6] = KIND_LAYER_GONE + 1;
+        assert_eq!(
+            decode_window_ipc(&unknown),
+            Err(WindowIpcError::UnknownKind { kind: 11 })
+        );
+
+        // A body the wrong width is refused in the decoder, not padded or
+        // read past: an eight-byte body is a `LayerGone`, not a `LayerStream`
+        // missing its pid.
+        let mut short = encode_window_ipc(&stream).expect("encodes");
+        short.truncate(short.len() - 4);
+        short[8..12].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(
+            decode_window_ipc(&short),
+            Err(WindowIpcError::BadBodyLength {
+                kind: "layer stream",
+                expected: 12,
+                got: 8,
+            })
+        );
+
+        // Over a real socket, with the message boundary intact.
+        let (sender, receiver) = seqpacket_pair();
+        send_window_ipc(&sender, &stream, &[]).expect("sends");
+        let mut buf = vec![0u8; MAX_WINDOW_IPC];
+        let (got, fds) = recv_window_ipc(&receiver, &mut buf).expect("receives");
+        assert_eq!(got, stream);
+        assert!(fds.is_empty());
     }
 
     #[test]
