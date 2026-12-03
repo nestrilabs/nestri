@@ -8,6 +8,7 @@ mod overlay;
 mod signal_probe;
 mod stream_colour;
 mod ui;
+pub mod v4;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -223,6 +224,12 @@ pub enum Source {
     Live {
         ticket: nesclient::NestriTicket,
     },
+    /// The v4 wire: one window, one client, the v4 transport.
+    ///
+    /// Deliberately a separate source rather than a flag threaded through
+    /// `Live`: the v2 receiver and the v4 driver share the window, the surface
+    /// and the decoder, and nothing else.
+    V4(v4::V4SessionConfig),
     /// No source yet: the hosts on this network, and a ticket from one of
     /// them once a game is picked. See `lobby.rs`.
     Lobby,
@@ -262,6 +269,9 @@ pub struct NestriApp {
     paint_overlay: Option<PaintOverlay>,
 
     iroh_handle: Option<nesclient::ReceiveHandle>,
+    /// The v4 transport task, when `--v4` is in use. Distinct from
+    /// `iroh_handle`, which is the v2 receiver; only one is ever set.
+    v4_handle: Option<v4::V4SessionHandle>,
     audio_decode_handle: Option<nesclient::AudioDecodeHandle>,
     // Declared before `renderer` so it drops (joining the decode thread and
     // freeing GPU resources) before the renderer destroys the shared device.
@@ -386,6 +396,7 @@ impl NestriApp {
             paint_overlay: None,
 
             iroh_handle: None,
+            v4_handle: None,
             audio_decode_handle: None,
             video_decode_handle: None,
             input_tx: None,
@@ -697,6 +708,19 @@ impl NestriApp {
 
     /// Start streaming from `source` in the open window.
     fn start_session(&mut self, source: Source) {
+        // The v4 path is a different transport over the same window, surface
+        // and decoder. It builds its own decode channel and returns, so none of
+        // the v2 receiver, audio or input setup below runs for it.
+        if matches!(source, Source::V4(_)) {
+            let Source::V4(config) = source else {
+                unreachable!("checked just above")
+            };
+            if let Err(error) = v4::spawn_v4_session(config, self) {
+                tracing::error!("v4 session: {error:#}");
+                self.stop_signal.store(true, Ordering::SeqCst);
+            }
+            return;
+        }
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -741,6 +765,8 @@ impl NestriApp {
             // Not a stream: the host list is opened by `resumed`, and a
             // session is only ever started from it with a ticket.
             Source::Lobby => return,
+            // Handled above, before any v2 setup ran.
+            Source::V4(_) => return,
             Source::Live { ticket } => {
                 let mut iroh_handle = nesclient::spawn_receiver(
                     ticket,
@@ -962,6 +988,9 @@ impl ApplicationHandler for NestriApp {
         match event {
             WindowEvent::CloseRequested => {
                 self.stop_signal.store(true, Ordering::SeqCst);
+                if let Some(h) = self.v4_handle.take() {
+                    h.stop();
+                }
                 if let Some(ref h) = self.iroh_handle {
                     h.stop();
                 }
@@ -1230,6 +1259,9 @@ impl ApplicationHandler for NestriApp {
                 }
 
                 if self.stop_signal.load(Ordering::Relaxed) {
+                    if let Some(h) = self.v4_handle.take() {
+                        h.stop();
+                    }
                     if let Some(ref h) = self.iroh_handle {
                         h.stop();
                     }
@@ -1727,6 +1759,11 @@ impl ApplicationHandler for NestriApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(handle) = self.v4_handle.take() {
+            // Aborts the transport task; `next` is cancellation-safe, so no
+            // control frame is left half-written.
+            handle.stop();
+        }
         if let Some(dumper) = self.dumper.take() {
             if let Err(e) = dumper.finish() {
                 tracing::error!("run.json: {e}");

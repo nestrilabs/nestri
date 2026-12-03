@@ -17,6 +17,15 @@ struct Args {
     #[arg(long, conflicts_with = "from_file")]
     ticket: Option<String>,
 
+    /// Use the v4 wire: one client, one window.
+    ///
+    /// Connects the v4 transport, subscribes to the host's single window and
+    /// presents it in this window. Bypasses the v2 receiver entirely. `--codec`
+    /// and `--bitrate-kbps` become the negotiated profile instead of a request
+    /// on an established v2 session.
+    #[arg(long, conflicts_with = "from_file")]
+    v4: bool,
+
     /// Replay an Annex-B elementary stream from disk instead of connecting.
     ///
     /// This is the deterministic input a measurement needs — a live stream is
@@ -89,6 +98,9 @@ struct Args {
 
     /// Ask the sender for this video bitrate, in kbps, on connect.
     ///
+    /// On the v4 wire (`--v4`) this is the profile's initial target, the one
+    /// piece of the profile that may move later without renegotiation.
+    ///
     /// The encoder's own default is 10000, which is more than many real paths
     /// carry. Offering 10 Mbps to a link that sustains 3 does not degrade the
     /// picture, it removes it: nothing paces the sender down, so most fragments
@@ -101,8 +113,8 @@ struct Args {
     /// that makes such a path usable, and it had no way to be set: no flag, no
     /// environment variable reaching the encoder, only a slider behind an
     /// undiscoverable keystroke.
-    #[arg(long, value_name = "KBPS")]
-    bitrate: Option<u32>,
+    #[arg(long = "bitrate-kbps", visible_alias = "bitrate", value_name = "KBPS")]
+    bitrate_kbps: Option<u32>,
 
     /// Ask the sender for this codec on connect, instead of letting it pick
     /// the best both ends can do.
@@ -110,8 +122,11 @@ struct Args {
     /// For testing one codec's path without going through the overlay. The
     /// sender still refuses what its hardware cannot encode.
     ///
-    /// `pyrowave` is the LAN codec: hundreds of Mbit/s, at `--bitrate` or the
-    /// hub's default without one.
+    /// `pyrowave` is the LAN codec: hundreds of Mbit/s, at `--bitrate-kbps` or
+    /// the hub's default without one.
+    ///
+    /// On the v4 wire (`--v4`) PyroWave is refused: the 2A host has no v4
+    /// PyroWave framing yet.
     #[arg(long, value_parser = ["av1", "h265", "h264", "pyrowave"])]
     codec: Option<String>,
 
@@ -134,32 +149,62 @@ fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    let source = match (args.ticket, args.from_file) {
-        (Some(t), None) => match nesclient::NestriTicket::decode(&t) {
-            Some(ticket) => nesvideo::Source::Live { ticket },
-            None => bail!("that is not a Nestri ticket: it should start with \"nestri:\""),
-        },
-        (None, Some(path)) => {
-            if !path.exists() {
-                bail!("{} does not exist", path.display());
+    let source = if args.v4 {
+        let Some(ticket) = args.ticket else {
+            bail!("--v4 needs --ticket: the v4 host is reached the same way a v2 one is");
+        };
+        let ticket = nesclient::NestriTicket::decode(&ticket).ok_or_else(|| {
+            anyhow::anyhow!("that is not a Nestri ticket: it should start with \"nestri:\"")
+        })?;
+        let codec = match args.codec.as_deref() {
+            None | Some("h264") => nesrecon::VideoCodec::H264,
+            Some("h265") => nesrecon::VideoCodec::H265,
+            Some("av1") => nesrecon::VideoCodec::AV1,
+            // Registered in the v4 codec table, but the 2A host refuses a
+            // PyroWave profile until v4 PyroWave framing and a v4 decoder
+            // exist. Selecting it would only earn a typed refusal and a black
+            // window, so it is refused here with the reason.
+            Some("pyrowave") => bail!(
+                "--v4 cannot use PyroWave: the v4 host refuses that profile until v4 \
+                 PyroWave framing exists"
+            ),
+            Some(other) => bail!("unknown codec `{other}`"),
+        };
+        nesvideo::Source::V4(nesvideo::v4::V4SessionConfig {
+            ticket,
+            codec,
+            bitrate_kbps: args
+                .bitrate_kbps
+                .unwrap_or(nesvideo::v4::V4_DEFAULT_BITRATE_KBPS),
+        })
+    } else {
+        match (args.ticket, args.from_file) {
+            (Some(t), None) => match nesclient::NestriTicket::decode(&t) {
+                Some(ticket) => nesvideo::Source::Live { ticket },
+                None => bail!("that is not a Nestri ticket: it should start with \"nestri:\""),
+            },
+            (None, Some(path)) => {
+                if !path.exists() {
+                    bail!("{} does not exist", path.display());
+                }
+                nesvideo::Source::File {
+                    path,
+                    codec: match args.file_codec.as_str() {
+                        "h265" => nesrecon::VideoCodec::H265,
+                        _ => nesrecon::VideoCodec::H264,
+                    },
+                    pacing: if args.file_fps == 0 {
+                        nesvideo::Pacing::Lockstep
+                    } else {
+                        nesvideo::Pacing::Realtime(args.file_fps)
+                    },
+                    looping: args.file_loop,
+                }
             }
-            nesvideo::Source::File {
-                path,
-                codec: match args.file_codec.as_str() {
-                    "h265" => nesrecon::VideoCodec::H265,
-                    _ => nesrecon::VideoCodec::H264,
-                },
-                pacing: if args.file_fps == 0 {
-                    nesvideo::Pacing::Lockstep
-                } else {
-                    nesvideo::Pacing::Realtime(args.file_fps)
-                },
-                looping: args.file_loop,
-            }
+            // No source named: open the list of hosts on this network.
+            (None, None) => nesvideo::Source::Lobby,
+            (Some(_), Some(_)) => unreachable!("clap enforces conflicts_with"),
         }
-        // No source named: open the list of hosts on this network.
-        (None, None) => nesvideo::Source::Lobby,
-        (Some(_), Some(_)) => unreachable!("clap enforces conflicts_with"),
     };
 
     // Refuse, rather than warn: a run that cannot be compared looks exactly
@@ -200,7 +245,7 @@ fn main() -> Result<()> {
         stop_signal,
         args.reorder_tolerance,
         nesvideo::EncodeRequest {
-            bitrate_kbps: args.bitrate,
+            bitrate_kbps: args.bitrate_kbps,
             codec: args.codec.as_deref().map(nesvideo::codec_id),
             depth: args.depth.as_deref().map(nesvideo::depth_id),
             chroma: args.chroma.as_deref().map(|c| {
