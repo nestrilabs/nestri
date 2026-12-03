@@ -307,6 +307,8 @@ pub enum StreamDescriptor {
     Video(VideoStreamDescriptor),
     Audio(AudioStreamDescriptor),
 }
+pub fn encode_stream_descriptor(out: &mut Vec<u8>, descriptor: &StreamDescriptor) -> Result<(), WireError>;
+pub fn decode_stream_descriptor(buf: &[u8]) -> Result<StreamDescriptor, WireError>;
 
 pub struct VideoStreamDescriptor {
     pub stream_id: StreamId,
@@ -333,6 +335,8 @@ fn a_media_header_carries_extension_bytes()
 #[test]
 fn a_media_header_carries_per_frame_fec_params()
 #[test]
+fn a_video_and_audio_descriptor_round_trip()
+#[test]
 fn a_header_with_a_packet_index_past_the_count_is_refused()
 #[test]
 fn a_zero_stream_id_is_refused()
@@ -345,7 +349,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-Header is fixed at 24 bytes: `[version u8][kind u8][flags u8][reserved u8][stream u16][frame u32][index u16][count u16][sent_us u64][ext_len u16]`, little-endian, then `ext_len` bytes of TLV extensions, then payload. `decode_media_header` returns the remaining payload without copying. `packet_count` is `K + R`; indices `0..K` are data and `K..K+R` are repair. The per-frame `FEC_EXT_TAG` extension carries `FecParams` (scheme u16, data u16, repair u16, group u32, 10 bytes); without it a packet is unprotected. A sender sizes data payloads to `MTU - MEDIA_HEADER_LEN - FEC_PREFIX_LEN`, so a repair packet (largest payload plus the FEC prefix) still fits the path MTU. Video descriptor fields use `0x0220..=0x023F`; the audio descriptor is nested as one length-delimited TLV whose inner fields use `0x0200..=0x021F`.
+Header is fixed at 24 bytes: `[version u8][kind u8][flags u8][reserved u8][stream u16][frame u32][index u16][count u16][sent_us u64][ext_len u16]`, little-endian, then `ext_len` bytes of TLV extensions, then payload. `decode_media_header` returns the remaining payload without copying. `packet_count` is `K + R`; indices `0..K` are data and `K..K+R` are repair. The per-frame `FEC_EXT_TAG` extension carries `FecParams` (scheme u16, data u16, repair u16, group u32, 10 bytes); without it a packet is unprotected. A sender sizes data payloads to `MTU - MEDIA_HEADER_LEN - FEC_PREFIX_LEN`, so a repair packet (largest payload plus the FEC prefix) still fits the path MTU. Video descriptor fields use `0x0220..=0x023F`; the audio descriptor is nested as one length-delimited TLV whose inner fields use `0x0200..=0x021F`. `StreamDescriptor` is a tagged union: a video discriminator plus video fields, or an audio discriminator plus the nested audio body. Reject zero stream id and a packet index at or past packet count.
 
 - [ ] **Step 4: Run the tests**
 
