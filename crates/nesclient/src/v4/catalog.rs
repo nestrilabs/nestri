@@ -1,7 +1,7 @@
 //! The client's view of the host's window catalog.
 //!
-//! The host publishes windows on the reliable control channel as
-//! [`WindowInfo`](nesprotocol::v4::control::WindowInfo) records. This module is
+//! The host publishes windows on the reliable control channel as [`WindowInfo`]
+//! records. This module is
 //! only that view: it remembers which windows are open, what the host said
 //! about them, and which one the host currently calls primary. It does not
 //! subscribe, route media, or keep pixels — a catalog entry is a hint for
@@ -45,6 +45,11 @@ impl WindowCatalog {
     pub fn open(&mut self, info: WindowInfo) -> bool {
         if info.primary {
             self.set_primary(Some(info.id));
+        } else if self.primary == Some(info.id) {
+            // The record says this window is no longer primary. Keeping the
+            // hint would leave the catalog claiming a window the host just
+            // denied.
+            self.set_primary(None);
         }
         self.windows.insert(info.id, info).is_none()
     }
@@ -60,6 +65,8 @@ impl WindowCatalog {
         }
         if info.primary {
             self.set_primary(Some(info.id));
+        } else if self.primary == Some(info.id) {
+            self.set_primary(None);
         }
         self.windows.insert(info.id, info).is_some()
     }

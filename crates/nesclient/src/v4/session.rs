@@ -5,28 +5,33 @@
 //! and returns the messages the transport should send and the media the
 //! presentation should receive.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use nesprotocol::v4::WireError;
 use nesprotocol::v4::clock::ClockProbe;
 use nesprotocol::v4::control::{ClientProfile, ControlMessage, DecodedControl};
+use nesprotocol::v4::errors::{
+    ENCODE_FAILED, ENCODER_BUDGET_EXHAUSTED, ENCODER_REFUSED, INVALID_PROFILE, PROFILE_LOCKED,
+    UNKNOWN_WINDOW, UNSUPPORTED_WIRE_VERSION,
+};
 use nesprotocol::v4::ids::{StreamId, WindowId};
-use nesprotocol::v4::media::{MediaKind, StreamDescriptor, decode_media_header};
-use nesprotocol::v4::report::ReceiverReport;
+use nesprotocol::v4::media::{MediaHeader, MediaKind, StreamDescriptor, decode_media_datagram};
+use nesprotocol::v4::report::{PathKind, ReceiverReport, StreamSample};
 use nesprotocol::v4::wire::decode_envelope;
 
 use super::catalog::WindowCatalog;
 
 /// Something the client could not accept.
 ///
-/// The only refusal this layer owns is a wire refusal. A control kind this
-/// build does not know is not an error (it is ignored), and a datagram for an
-/// unassigned stream is not an error (it is counted). What is left is a known
-/// message or a media datagram whose bytes do not decode.
+/// The only refusal this layer owns is a wire refusal in a *control* message.
+/// A control kind this build does not know is not an error (it is ignored), a
+/// datagram for an unassigned stream is not an error (it is counted), and a
+/// malformed media datagram is dropped and counted rather than ending the
+/// session. What is left is a known control message whose bytes do not decode.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ClientError {
-    /// A known control message or a media datagram did not decode.
+    /// A known control message did not decode.
     Wire(WireError),
 }
 
@@ -90,47 +95,56 @@ pub enum ClientOutput {
         /// The requested target in kbit/s.
         kbps: u32,
     },
-    /// One video datagram's payload, routed to its window.
+    /// One video datagram, routed to its window.
     ///
-    /// `data` is the payload after the fixed media header and extension area.
-    /// The header is consumed for routing and is not repeated here.
+    /// The header and extension area travel with the payload so a later
+    /// reassembly or FEC layer sees `frame_seq`, the packet index/count, the
+    /// keyframe/repair flags and the per-frame [`FEC_EXT_TAG`] bytes exactly as
+    /// they arrived. `data` is only the payload after those bytes.
+    ///
+    /// [`FEC_EXT_TAG`]: nesprotocol::v4::media::FEC_EXT_TAG
     Frame {
         /// The window the stream belongs to.
         window: WindowId,
         /// The stream the datagram named.
         stream: StreamId,
+        /// The validated fixed header.
+        header: MediaHeader,
+        /// The extension area, `header.ext_len` bytes. Not parsed here.
+        extensions: Vec<u8>,
         /// The datagram payload.
         data: Vec<u8>,
     },
-    /// One audio datagram's payload. Audio is one mix for the session and has
-    /// no window.
+    /// One audio datagram. Audio is one mix for the session and has no window.
     Audio {
         /// The audio stream the datagram named.
         stream: StreamId,
+        /// The validated fixed header.
+        header: MediaHeader,
+        /// The extension area, `header.ext_len` bytes. Not parsed here.
+        extensions: Vec<u8>,
         /// The datagram payload.
         data: Vec<u8>,
     },
-    /// A receiver report for the controller.
+    /// A receiver report built by [`ClientSession::report`].
     ///
-    /// This core does not schedule reports and makes no decision from one. The
-    /// variant is the output shape the layer that produces reports uses; a
-    /// report received from the host is kept and exposed through
-    /// [`ClientSession::last_report`].
+    /// The core makes no decision from it and schedules nothing; a caller asks
+    /// for a report when it has evidence to send.
     Feedback(ReceiverReport),
-    /// A clock probe for the transport.
+    /// A clock probe built by [`ClientSession::clock_probe`] or completed by
+    /// [`ClientSession::complete_clock_probe`].
     ///
-    /// The core originates no probe and has no clock: a probe is emitted by the
-    /// layer that owns the clock. A probe received from the host is kept and
-    /// exposed through [`ClientSession::last_probe`], and its `client_recv_us`
-    /// is left for that layer to fill in.
+    /// The core has no clock: the caller supplies the timestamp.
     ClockProbe(ClockProbe),
 }
 
 /// A window this client has selected.
 ///
-/// The subscription exists from the moment the window opens; the stream stays
+/// The subscription is created when a selected window is open; the stream stays
 /// `None` until the host assigns one. That is what makes "wait for
 /// `StreamAssigned`" explicit rather than inferred from a stream map entry.
+/// Selection itself is caller intent and survives the window closing, so a
+/// selected window that opens again is subscribed again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subscription {
     /// The selected window.
@@ -156,6 +170,97 @@ pub struct StreamState {
     pub datagrams: u64,
     /// Payload bytes routed for this stream.
     pub bytes: u64,
+    /// Distinct `frame_seq` values seen on this stream.
+    pub frames: u64,
+    /// The last `frame_seq` counted, so a multi-packet frame counts once.
+    pub last_frame_seq: Option<u32>,
+}
+
+/// A host refusal code, as the shared session-error block defines it.
+///
+/// The raw `u16` is kept for codes this build does not name, but a caller
+/// matches the variants. The message is for a person; the code is the contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Refusal {
+    /// [`UNKNOWN_WINDOW`]: the subscription named a window not in the catalog.
+    UnknownWindow,
+    /// [`PROFILE_LOCKED`]: the request would change a negotiated profile.
+    ProfileLocked,
+    /// [`INVALID_PROFILE`]: a profile has zero width, height or FPS.
+    InvalidProfile,
+    /// [`ENCODER_BUDGET_EXHAUSTED`]: no encoder slot for the subscription.
+    EncoderBudgetExhausted,
+    /// [`ENCODER_REFUSED`]: the factory refused the profile or window.
+    EncoderRefused,
+    /// [`ENCODE_FAILED`]: an encode session failed and could not be replaced.
+    EncodeFailed,
+    /// [`UNSUPPORTED_WIRE_VERSION`]: the handshake version is not this build's.
+    UnsupportedWireVersion,
+    /// A code this build does not name.
+    Other(u16),
+}
+
+impl Refusal {
+    /// Classify a wire code.
+    pub const fn from_code(code: u16) -> Self {
+        match code {
+            UNKNOWN_WINDOW => Self::UnknownWindow,
+            PROFILE_LOCKED => Self::ProfileLocked,
+            INVALID_PROFILE => Self::InvalidProfile,
+            ENCODER_BUDGET_EXHAUSTED => Self::EncoderBudgetExhausted,
+            ENCODER_REFUSED => Self::EncoderRefused,
+            ENCODE_FAILED => Self::EncodeFailed,
+            UNSUPPORTED_WIRE_VERSION => Self::UnsupportedWireVersion,
+            other => Self::Other(other),
+        }
+    }
+
+    /// The wire code for this refusal.
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::UnknownWindow => UNKNOWN_WINDOW,
+            Self::ProfileLocked => PROFILE_LOCKED,
+            Self::InvalidProfile => INVALID_PROFILE,
+            Self::EncoderBudgetExhausted => ENCODER_BUDGET_EXHAUSTED,
+            Self::EncoderRefused => ENCODER_REFUSED,
+            Self::EncodeFailed => ENCODE_FAILED,
+            Self::UnsupportedWireVersion => UNSUPPORTED_WIRE_VERSION,
+            Self::Other(code) => code,
+        }
+    }
+
+    /// Whether this refusal ends the subscription it answers.
+    ///
+    /// These are the refusals that leave no stream to wait for: the window is
+    /// gone, the profile is unacceptable, the host has no encoder slot, or the
+    /// handshake itself is refused. A profile change or an encode failure is a
+    /// refusal of something else and does not silently drop a working route.
+    pub const fn retires_subscription(self) -> bool {
+        matches!(
+            self,
+            Self::UnknownWindow
+                | Self::EncoderBudgetExhausted
+                | Self::EncoderRefused
+                | Self::InvalidProfile
+                | Self::UnsupportedWireVersion
+        )
+    }
+}
+
+/// A typed host refusal and the subscription it retired, when it retired one.
+///
+/// The `Error` message carries no window field, so the core relates it to the
+/// one subscription still waiting for a `StreamAssigned`. `window` is `None`
+/// when no such single subscription exists or when the refusal does not retire
+/// one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRefusal {
+    /// The classified code.
+    pub refusal: Refusal,
+    /// The human-readable message the host sent.
+    pub message: String,
+    /// The subscription retired by this refusal, if exactly one was waiting.
+    pub window: Option<WindowId>,
 }
 
 /// What the core has heard from the host that is not a route.
@@ -163,7 +268,7 @@ pub struct StreamState {
 struct Feedback {
     last_report: Option<ReceiverReport>,
     last_probe: Option<ClockProbe>,
-    last_error: Option<(u16, String)>,
+    last_status: Option<HostRefusal>,
 }
 
 /// The v4 client state machine.
@@ -175,11 +280,16 @@ struct Feedback {
 pub struct ClientSession {
     profile: ClientProfile,
     catalog: WindowCatalog,
+    /// Windows the caller has selected, whether or not they are open. Intent
+    /// survives a close so a reopening selected window subscribes again.
+    selected: HashSet<WindowId>,
+    /// Active subscriptions; an entry exists only while its window is open.
     subscriptions: HashMap<WindowId, Subscription>,
     streams: HashMap<StreamId, StreamState>,
     feedback: Feedback,
     ignored_media_datagrams: u64,
     ignored_stream_assignments: u64,
+    retired_stream_routes: u64,
 }
 
 impl ClientSession {
@@ -191,11 +301,13 @@ impl ClientSession {
         Self {
             profile,
             catalog: WindowCatalog::new(),
+            selected: HashSet::new(),
             subscriptions: HashMap::new(),
             streams: HashMap::new(),
             feedback: Feedback::default(),
             ignored_media_datagrams: 0,
             ignored_stream_assignments: 0,
+            retired_stream_routes: 0,
         }
     }
 
@@ -203,14 +315,74 @@ impl ClientSession {
     ///
     /// # Errors
     ///
-    /// A known control message or a media datagram whose bytes do not decode.
-    /// An unknown control kind and a datagram for an unassigned stream are not
-    /// errors; they leave state alone and are counted where counting applies.
+    /// A known control message whose bytes do not decode. An unknown control
+    /// kind leaves state alone. A media datagram never errors here: one for an
+    /// unassigned stream, a header kind that disagrees with the descriptor, or
+    /// a datagram whose header does not decode is dropped and counted in
+    /// [`Self::ignored_media_datagrams`].
     pub fn handle(&mut self, input: ClientInput) -> Result<Vec<ClientOutput>, ClientError> {
         match input {
             ClientInput::ControlBytes(bytes) => self.handle_control(&bytes),
             ClientInput::MediaDatagram(bytes) => self.handle_media(&bytes),
         }
+    }
+
+    /// Select a window and ask the host for it.
+    ///
+    /// Catalog messages are metadata only; they never subscribe by themselves.
+    /// The first `select` for a window marks the caller's intent. If the window
+    /// is open it emits exactly one [`ClientOutput::Subscribe`]; if it is not
+    /// open yet, the subscribe is emitted when its `WindowOpened` arrives. A
+    /// window that is already selected emits nothing, so a retry cannot
+    /// subscribe twice.
+    pub fn select(&mut self, window: WindowId) -> Vec<ClientOutput> {
+        if !self.selected.insert(window) {
+            return Vec::new();
+        }
+        self.subscribe_if_open(window)
+    }
+
+    /// Stop asking for a window.
+    ///
+    /// Removes the selection and, if the window has an active subscription,
+    /// emits exactly one [`ClientOutput::Unsubscribe`] and retires its video
+    /// route. A window that is not selected and has no subscription emits
+    /// nothing. The session audio mix is not a window route and is untouched.
+    pub fn deselect(&mut self, window: WindowId) -> Vec<ClientOutput> {
+        self.selected.remove(&window);
+        let was_subscribed = self.subscriptions.remove(&window).is_some();
+        self.streams.retain(|_, state| state.window != Some(window));
+        if was_subscribed {
+            vec![ClientOutput::Unsubscribe { window }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether the caller has selected this window.
+    pub fn is_selected(&self, window: WindowId) -> bool {
+        self.selected.contains(&window)
+    }
+
+    /// Create the subscription for an open window and emit its subscribe.
+    ///
+    /// The caller has already established that the window is open, selected
+    /// and not currently subscribed.
+    fn subscribe_if_open(&mut self, window: WindowId) -> Vec<ClientOutput> {
+        if !self.catalog.contains(window) || self.subscriptions.contains_key(&window) {
+            return Vec::new();
+        }
+        let profile = self.profile.clone();
+        self.subscriptions.insert(
+            window,
+            Subscription {
+                window,
+                profile: profile.clone(),
+                stream: None,
+                requested_kbps: profile.initial_bitrate_kbps,
+            },
+        );
+        vec![ClientOutput::Subscribe { window, profile }]
     }
 
     fn handle_control(&mut self, bytes: &[u8]) -> Result<Vec<ClientOutput>, ClientError> {
@@ -242,34 +414,25 @@ impl ClientSession {
             ControlMessage::WindowOpened(info) => {
                 let window = info.id;
                 self.catalog.open(info);
-                if self.subscriptions.contains_key(&window) {
-                    // A repeated open is a retry, not a second selection.
-                    return outputs;
+                // The catalog is metadata only. A subscribe is emitted here
+                // only because the caller already selected this window, and
+                // only if the close that preceded the reopen retired its
+                // subscription.
+                if self.selected.contains(&window) && !self.subscriptions.contains_key(&window) {
+                    outputs.extend(self.subscribe_if_open(window));
                 }
-                let profile = self.profile.clone();
-                self.subscriptions.insert(
-                    window,
-                    Subscription {
-                        window,
-                        profile: profile.clone(),
-                        stream: None,
-                        requested_kbps: profile.initial_bitrate_kbps,
-                    },
-                );
-                outputs.push(ClientOutput::Subscribe { window, profile });
             }
             ControlMessage::WindowChanged(info) => {
                 self.catalog.changed(info);
             }
             ControlMessage::WindowClosed(window) => {
                 self.catalog.close(window);
-                let was_subscribed = self.subscriptions.remove(&window).is_some();
-                // Only video streams name a window; the session audio mix has
-                // none and is not dropped by a window closing.
+                // The host closed the window; it already knows. Retire the
+                // subscription and route without inventing an Unsubscribe.
+                // Selection intent remains, so a reopening window is subscribed
+                // again by the `WindowOpened` branch above.
+                self.subscriptions.remove(&window);
                 self.streams.retain(|_, state| state.window != Some(window));
-                if was_subscribed {
-                    outputs.push(ClientOutput::Unsubscribe { window });
-                }
             }
             ControlMessage::PrimaryChanged(primary) => {
                 self.catalog.set_primary(primary);
@@ -291,7 +454,25 @@ impl ClientSession {
                 self.feedback.last_probe = Some(probe);
             }
             ControlMessage::Error { code, message } => {
-                self.feedback.last_error = Some((code, message));
+                let refusal = Refusal::from_code(code);
+                // The Error body names no window. Relate it to the one
+                // subscription still waiting for an assignment; if more than
+                // one is outstanding the core cannot tell which failed and
+                // retires none.
+                let window = if refusal.retires_subscription() {
+                    self.outstanding_subscription()
+                } else {
+                    None
+                };
+                if let Some(window) = window {
+                    self.subscriptions.remove(&window);
+                    self.streams.retain(|_, state| state.window != Some(window));
+                }
+                self.feedback.last_status = Some(HostRefusal {
+                    refusal,
+                    message,
+                    window,
+                });
             }
             // These are the client's own outbound kinds, or a host
             // notification that changes no route. A host echoing a subscribe
@@ -306,7 +487,12 @@ impl ClientSession {
         outputs
     }
 
-    /// Bind a host assignment to its subscription, or count it and ignore it.
+    /// Bind a host assignment to its subscription, retiring an older route.
+    ///
+    /// A new assignment for the same owner — a window's video or the session
+    /// audio mix — replaces the previous stream: the old id is removed and
+    /// counted in [`Self::retired_stream_routes`]. Assigning the same stream id
+    /// again is a descriptor refresh and keeps the route's counters.
     fn accept_assignment(
         &mut self,
         window: WindowId,
@@ -327,15 +513,35 @@ impl ClientSession {
         // A stream id that already belongs elsewhere is contradictory. Keep
         // the existing route and count the assignment rather than silently
         // pointing the id at a second window.
-        let (datagrams, bytes) = match self.streams.get(&stream) {
-            Some(existing) if existing.window == stream_window => {
-                (existing.datagrams, existing.bytes)
-            }
-            Some(_) => {
-                self.ignored_stream_assignments += 1;
-                return;
-            }
-            None => (0, 0),
+        if let Some(existing) = self.streams.get(&stream)
+            && existing.window != stream_window
+        {
+            self.ignored_stream_assignments += 1;
+            return;
+        }
+
+        // One route per owner. A reassignment to a new stream id retires the
+        // previous route so no datagram can keep arriving on a stream the host
+        // has replaced.
+        let previous: Vec<StreamId> = self
+            .streams
+            .iter()
+            .filter(|(id, state)| state.window == stream_window && **id != stream)
+            .map(|(id, _)| *id)
+            .collect();
+        for retired in previous {
+            self.streams.remove(&retired);
+            self.retired_stream_routes += 1;
+        }
+
+        let (datagrams, bytes, frames, last_frame_seq) = match self.streams.get(&stream) {
+            Some(existing) => (
+                existing.datagrams,
+                existing.bytes,
+                existing.frames,
+                existing.last_frame_seq,
+            ),
+            None => (0, 0, 0, None),
         };
 
         if let Some(window) = stream_window
@@ -352,12 +558,36 @@ impl ClientSession {
                 descriptor,
                 datagrams,
                 bytes,
+                frames,
+                last_frame_seq,
             },
         );
     }
 
+    /// The one subscription still waiting for a `StreamAssigned`, if exactly
+    /// one exists. An `Error` names no window, so more than one candidate is
+    /// ambiguous and retires nothing.
+    fn outstanding_subscription(&self) -> Option<WindowId> {
+        let mut waiting = self
+            .subscriptions
+            .values()
+            .filter(|subscription| subscription.stream.is_none());
+        let first = waiting.next()?;
+        if waiting.next().is_some() {
+            None
+        } else {
+            Some(first.window)
+        }
+    }
+
     fn handle_media(&mut self, bytes: &[u8]) -> Result<Vec<ClientOutput>, ClientError> {
-        let (header, payload) = decode_media_header(bytes)?;
+        // A datagram has no handshake of its own. One malformed datagram is
+        // dropped and counted; it must not end the session.
+        let Ok(datagram) = decode_media_datagram(bytes) else {
+            self.ignored_media_datagrams += 1;
+            return Ok(Vec::new());
+        };
+        let header = datagram.header;
         let stream = header.stream_id;
 
         // The header's stream id is the route. A stream that was never
@@ -378,19 +608,26 @@ impl ClientSession {
             return Ok(Vec::new());
         }
 
-        let data = payload.to_vec();
+        let extensions = datagram.extensions.to_vec();
+        let data = datagram.payload.to_vec();
         let Some(state) = self.streams.get_mut(&stream) else {
             self.ignored_media_datagrams += 1;
             return Ok(Vec::new());
         };
         state.datagrams += 1;
         state.bytes += data.len() as u64;
+        if state.last_frame_seq != Some(header.frame_seq) {
+            state.frames += 1;
+            state.last_frame_seq = Some(header.frame_seq);
+        }
 
         match header.kind {
             MediaKind::Video => match window {
                 Some(window) => Ok(vec![ClientOutput::Frame {
                     window,
                     stream,
+                    header,
+                    extensions,
                     data,
                 }]),
                 // A video descriptor with no window would name no route; it
@@ -401,20 +638,91 @@ impl ClientSession {
                     Ok(Vec::new())
                 }
             },
-            MediaKind::Audio => Ok(vec![ClientOutput::Audio { stream, data }]),
+            MediaKind::Audio => Ok(vec![ClientOutput::Audio {
+                stream,
+                header,
+                extensions,
+                data,
+            }]),
         }
     }
 
     /// Ask the host to change one subscribed window's bitrate target.
     ///
-    /// An unsubscribed window has no stream to retarget, so the request is
+    /// A window has no target until the host has assigned its stream: an
+    /// unassigned subscription has nothing to retarget, so the request is
     /// dropped rather than sent against nothing. The profile is untouched.
     pub fn request_bitrate(&mut self, window: WindowId, kbps: u32) -> Vec<ClientOutput> {
         let Some(subscription) = self.subscriptions.get_mut(&window) else {
             return Vec::new();
         };
+        if subscription.stream.is_none() {
+            return Vec::new();
+        }
         subscription.requested_kbps = kbps;
         vec![ClientOutput::BitrateUpdate { window, kbps }]
+    }
+
+    /// Build a receiver report from this session's counters.
+    ///
+    /// The caller chooses `sample_seq`; this core has no timer and never
+    /// schedules a report. One sample is produced per assigned stream, carrying
+    /// the frames and payload bytes routed so far. Values this core does not
+    /// measure — loss, repair, queue delay, RTT and decode rate — are zero, and
+    /// the path is [`PathKind::Unknown`]: a report is evidence, and inventing
+    /// numbers would be worse than saying nothing was measured.
+    pub fn report(&self, sample_seq: u64) -> ClientOutput {
+        let mut samples: Vec<StreamSample> = self
+            .streams
+            .values()
+            .map(|state| StreamSample {
+                stream_id: state.stream,
+                frames: state.frames,
+                bytes: state.bytes,
+                lost_packets: 0,
+                repaired_packets: 0,
+                queue_delay_us: 0,
+                rtt_us: 0,
+                path: PathKind::Unknown,
+                decode_fps: 0,
+            })
+            .collect();
+        samples.sort_by_key(|sample| sample.stream_id);
+        ClientOutput::Feedback(ReceiverReport {
+            sample_seq,
+            samples,
+        })
+    }
+
+    /// Build a clock probe for the caller to send.
+    ///
+    /// The caller owns the clock, so it supplies the nonce and the send
+    /// timestamp. The host fills its two timestamps; `client_recv_us` stays
+    /// zero until [`Self::complete_clock_probe`] is given the receive time.
+    pub fn clock_probe(&self, nonce: u64, client_send_us: u64) -> ClientOutput {
+        ClientOutput::ClockProbe(ClockProbe {
+            nonce,
+            client_send_us,
+            host_recv_us: 0,
+            host_send_us: 0,
+            client_recv_us: 0,
+        })
+    }
+
+    /// Complete the last host clock probe with the caller's receive timestamp.
+    ///
+    /// Returns one probe ready to send back when a probe is waiting for its
+    /// receive stamp. A probe already completed, or no probe at all, produces
+    /// nothing: the core does not invent a timestamp and does not answer twice.
+    pub fn complete_clock_probe(&mut self, client_recv_us: u64) -> Vec<ClientOutput> {
+        let Some(probe) = self.feedback.last_probe.as_mut() else {
+            return Vec::new();
+        };
+        if probe.client_recv_us != 0 {
+            return Vec::new();
+        }
+        probe.client_recv_us = client_recv_us;
+        vec![ClientOutput::ClockProbe(*probe)]
     }
 
     /// The negotiated profile this session subscribes with.
@@ -437,7 +745,8 @@ impl ClientSession {
         self.streams.get(&stream)
     }
 
-    /// How many datagrams named a stream this client has not been assigned.
+    /// How many media datagrams were dropped: unassigned stream, a header kind
+    /// that disagrees with the descriptor, or bytes that do not decode.
     pub fn ignored_media_datagrams(&self) -> u64 {
         self.ignored_media_datagrams
     }
@@ -445,6 +754,11 @@ impl ClientSession {
     /// How many assignments named an unselected window or a conflicting stream.
     pub fn ignored_stream_assignments(&self) -> u64 {
         self.ignored_stream_assignments
+    }
+
+    /// How many old stream routes a reassignment retired.
+    pub fn retired_stream_routes(&self) -> u64 {
+        self.retired_stream_routes
     }
 
     /// The last receiver report the host sent, if any.
@@ -457,27 +771,26 @@ impl ClientSession {
         self.feedback.last_probe.as_ref()
     }
 
-    /// The last typed refusal the host sent, if any.
-    pub fn last_error(&self) -> Option<(u16, &str)> {
-        self.feedback
-            .last_error
-            .as_ref()
-            .map(|(code, message)| (*code, message.as_str()))
+    /// The last typed refusal the host sent, and the subscription it retired.
+    pub fn last_status(&self) -> Option<&HostRefusal> {
+        self.feedback.last_status.as_ref()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nesprotocol::v4::audio::{AudioStreamDescriptor, CODEC_OPUS, ChannelLayout};
     use nesprotocol::v4::control::{
         AUDIO_LAYOUT_STEREO, AUDIO_LAYOUT_SURROUND_51, CaptureSources, KIND_WINDOW_CLOSED,
         WindowInfo, WindowRole,
     };
     use nesprotocol::v4::fec::{FEC_SCHEME_RS, FecParams};
     use nesprotocol::v4::media::{
-        FLAG_KEYFRAME, MEDIA_VERSION, MediaHeader, VideoStreamDescriptor, encode_media_header,
+        FEC_EXT_TAG, FLAG_FEC_REPAIR, FLAG_KEYFRAME, MEDIA_VERSION, VideoStreamDescriptor,
+        decode_fec_extension, encode_fec_extension, encode_media_header,
     };
-    use nesprotocol::v4::wire::{Envelope, encode_envelope, put_tlv};
+    use nesprotocol::v4::wire::{Envelope, encode_envelope, find_tlv, put_tlv, read_tlvs};
 
     fn profile() -> ClientProfile {
         ClientProfile {
@@ -508,6 +821,13 @@ mod tests {
         }
     }
 
+    fn primary_window(id: WindowId) -> WindowInfo {
+        WindowInfo {
+            primary: true,
+            ..window(id)
+        }
+    }
+
     fn video_descriptor(window: WindowId, stream: StreamId) -> StreamDescriptor {
         StreamDescriptor::Video(VideoStreamDescriptor {
             stream_id: stream,
@@ -529,6 +849,91 @@ mod tests {
         })
     }
 
+    fn audio_descriptor(stream: StreamId) -> StreamDescriptor {
+        StreamDescriptor::Audio(AudioStreamDescriptor {
+            stream_id: stream,
+            codec_id: CODEC_OPUS,
+            sample_rate: 48_000,
+            channels: 2,
+            layout: ChannelLayout::Stereo,
+            frame_duration_us: 20_000,
+            config: vec![0x01, 0x00, 0x02],
+            fec: vec![0x01, 0x0A],
+        })
+    }
+
+    fn video_header(stream: StreamId) -> MediaHeader {
+        MediaHeader {
+            version: MEDIA_VERSION,
+            kind: MediaKind::Video,
+            flags: FLAG_KEYFRAME,
+            reserved: 0,
+            stream_id: stream,
+            frame_seq: 1,
+            packet_index: 0,
+            packet_count: 1,
+            sent_us: 0,
+            ext_len: 0,
+        }
+    }
+
+    fn audio_header(stream: StreamId) -> MediaHeader {
+        MediaHeader {
+            version: MEDIA_VERSION,
+            kind: MediaKind::Audio,
+            flags: 0,
+            reserved: 0,
+            stream_id: stream,
+            frame_seq: 1,
+            packet_index: 0,
+            packet_count: 1,
+            sent_us: 0,
+            ext_len: 0,
+        }
+    }
+
+    fn video_frame(window: WindowId, stream: StreamId, payload: &[u8]) -> ClientOutput {
+        ClientOutput::Frame {
+            window,
+            stream,
+            header: video_header(stream),
+            extensions: Vec::new(),
+            data: payload.to_vec(),
+        }
+    }
+
+    fn audio_output(stream: StreamId, payload: &[u8]) -> ClientOutput {
+        ClientOutput::Audio {
+            stream,
+            header: audio_header(stream),
+            extensions: Vec::new(),
+            data: payload.to_vec(),
+        }
+    }
+
+    fn datagram_from(mut header: MediaHeader, extensions: &[u8], payload: &[u8]) -> Vec<u8> {
+        header.ext_len = extensions.len() as u16;
+        let mut bytes = Vec::new();
+        encode_media_header(&mut bytes, &header);
+        bytes.extend_from_slice(extensions);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    fn datagram(stream: StreamId, payload: &[u8]) -> Vec<u8> {
+        datagram_from(video_header(stream), &[], payload)
+    }
+
+    fn datagram_seq(stream: StreamId, frame_seq: u32, payload: &[u8]) -> Vec<u8> {
+        let mut header = video_header(stream);
+        header.frame_seq = frame_seq;
+        datagram_from(header, &[], payload)
+    }
+
+    fn audio_datagram(stream: StreamId, payload: &[u8]) -> Vec<u8> {
+        datagram_from(audio_header(stream), &[], payload)
+    }
+
     fn control_bytes(message: &ControlMessage) -> Vec<u8> {
         let envelope = message.encode().expect("message encodes");
         let mut bytes = Vec::new();
@@ -542,33 +947,24 @@ mod tests {
             .expect("control message is accepted")
     }
 
-    fn datagram(stream: StreamId, payload: &[u8]) -> Vec<u8> {
-        let header = MediaHeader {
-            version: MEDIA_VERSION,
-            kind: MediaKind::Video,
-            flags: FLAG_KEYFRAME,
-            reserved: 0,
-            stream_id: stream,
-            frame_seq: 1,
-            packet_index: 0,
-            packet_count: 1,
-            sent_us: 0,
-            ext_len: 0,
-        };
-        let mut bytes = Vec::new();
-        encode_media_header(&mut bytes, &header);
-        bytes.extend_from_slice(payload);
-        bytes
-    }
-
     fn media(session: &mut ClientSession, bytes: Vec<u8>) -> Vec<ClientOutput> {
         session
             .handle(ClientInput::MediaDatagram(bytes))
-            .expect("media datagram is accepted")
+            .expect("a media datagram never ends the session")
     }
 
-    fn subscribe(session: &mut ClientSession, window_id: WindowId) -> ClientOutput {
+    fn open(session: &mut ClientSession, window_id: WindowId) {
         let outputs = control(session, ControlMessage::WindowOpened(window(window_id)));
+        assert!(
+            outputs.is_empty(),
+            "an open for an unselected window subscribes nobody"
+        );
+        assert!(session.catalog().contains(window_id));
+    }
+
+    fn select(session: &mut ClientSession, window_id: WindowId) -> ClientOutput {
+        open(session, window_id);
+        let outputs = session.select(window_id);
         assert_eq!(outputs.len(), 1, "one subscribe per selected window");
         outputs.into_iter().next().expect("one output")
     }
@@ -585,19 +981,31 @@ mod tests {
         assert!(outputs.is_empty(), "an assignment alone emits nothing");
     }
 
+    fn assign_audio(session: &mut ClientSession, window: WindowId, stream: StreamId) {
+        let outputs = control(
+            session,
+            ControlMessage::StreamAssigned {
+                window,
+                stream,
+                descriptor: audio_descriptor(stream),
+            },
+        );
+        assert!(outputs.is_empty(), "an assignment alone emits nothing");
+    }
+
     #[test]
     fn a_window_catalog_opens_and_closes_without_dropping_other_subscriptions() {
         let mut session = ClientSession::new(profile());
 
         assert_eq!(
-            subscribe(&mut session, 1),
+            select(&mut session, 1),
             ClientOutput::Subscribe {
                 window: 1,
                 profile: profile(),
             }
         );
         assert_eq!(
-            subscribe(&mut session, 2),
+            select(&mut session, 2),
             ClientOutput::Subscribe {
                 window: 2,
                 profile: profile(),
@@ -607,10 +1015,9 @@ mod tests {
         assign(&mut session, 1, 9);
         assign(&mut session, 2, 10);
 
-        assert_eq!(
-            control(&mut session, ControlMessage::WindowClosed(1)),
-            vec![ClientOutput::Unsubscribe { window: 1 }],
-            "closing one window unsubscribes exactly that window"
+        assert!(
+            control(&mut session, ControlMessage::WindowClosed(1)).is_empty(),
+            "closing a window retires its subscription without inventing an unsubscribe"
         );
 
         assert!(!session.catalog().contains(1), "the closed window is gone");
@@ -629,11 +1036,7 @@ mod tests {
 
         assert_eq!(
             media(&mut session, datagram(10, b"still streaming")),
-            vec![ClientOutput::Frame {
-                window: 2,
-                stream: 10,
-                data: b"still streaming".to_vec(),
-            }],
+            vec![video_frame(2, 10, b"still streaming")],
             "the surviving subscription still routes its stream"
         );
         assert!(
@@ -642,8 +1045,91 @@ mod tests {
         );
         assert!(
             control(&mut session, ControlMessage::WindowClosed(1)).is_empty(),
-            "closing an already-closed window emits no second unsubscribe"
+            "closing an already-closed window emits nothing"
         );
+    }
+
+    #[test]
+    fn an_opened_window_is_not_subscribed_until_selected() {
+        let mut session = ClientSession::new(profile());
+
+        assert!(
+            control(&mut session, ControlMessage::WindowOpened(window(7))).is_empty(),
+            "catalog metadata never subscribes by itself"
+        );
+        assert!(session.catalog().contains(7));
+        assert!(session.subscription(7).is_none());
+        assert!(!session.is_selected(7));
+
+        assert_eq!(
+            session.select(7),
+            vec![ClientOutput::Subscribe {
+                window: 7,
+                profile: profile(),
+            }]
+        );
+        assert!(session.is_selected(7));
+        assert!(session.subscription(7).is_some());
+
+        assert!(
+            session.select(7).is_empty(),
+            "selecting an already selected window does not subscribe twice"
+        );
+    }
+
+    #[test]
+    fn a_selected_window_that_opens_is_subscribed_then() {
+        let mut session = ClientSession::new(profile());
+
+        assert!(
+            session.select(7).is_empty(),
+            "a selected window that is not open has nothing to subscribe to yet"
+        );
+        assert!(session.is_selected(7));
+        assert!(session.subscription(7).is_none());
+
+        assert_eq!(
+            control(&mut session, ControlMessage::WindowOpened(window(7))),
+            vec![ClientOutput::Subscribe {
+                window: 7,
+                profile: profile(),
+            }],
+            "the open arrives after the selection and completes it"
+        );
+    }
+
+    #[test]
+    fn a_deselect_emits_one_unsubscribe_and_drops_its_route() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 1);
+        select(&mut session, 2);
+        assign(&mut session, 1, 9);
+        assign(&mut session, 2, 10);
+
+        assert_eq!(
+            session.deselect(1),
+            vec![ClientOutput::Unsubscribe { window: 1 }]
+        );
+        assert!(
+            session.catalog().contains(1),
+            "deselecting does not close the catalog entry"
+        );
+        assert!(session.subscription(1).is_none());
+        assert!(session.stream(9).is_none(), "the video route is retired");
+        assert!(
+            media(&mut session, datagram(9, b"gone")).is_empty(),
+            "the deselected stream is no longer routable"
+        );
+        assert_eq!(
+            media(&mut session, datagram(10, b"other")),
+            vec![video_frame(2, 10, b"other")]
+        );
+
+        assert!(
+            session.deselect(1).is_empty(),
+            "a second deselect is silent"
+        );
+        assert!(session.deselect(99).is_empty());
     }
 
     #[test]
@@ -651,7 +1137,7 @@ mod tests {
         let mut session = ClientSession::new(profile());
 
         assert_eq!(
-            subscribe(&mut session, 7),
+            select(&mut session, 7),
             ClientOutput::Subscribe {
                 window: 7,
                 profile: profile(),
@@ -679,11 +1165,7 @@ mod tests {
 
         assert_eq!(
             media(&mut session, datagram(9, b"now")),
-            vec![ClientOutput::Frame {
-                window: 7,
-                stream: 9,
-                data: b"now".to_vec(),
-            }]
+            vec![video_frame(7, 9, b"now")]
         );
 
         assert!(
@@ -695,7 +1177,7 @@ mod tests {
     #[test]
     fn an_unknown_control_message_does_not_change_state() {
         let mut session = ClientSession::new(profile());
-        subscribe(&mut session, 7);
+        select(&mut session, 7);
         assign(&mut session, 7, 9);
 
         // A kind this build does not define, with a body whose tags it also
@@ -725,11 +1207,7 @@ mod tests {
 
         assert_eq!(
             media(&mut session, datagram(9, b"after")),
-            vec![ClientOutput::Frame {
-                window: 7,
-                stream: 9,
-                data: b"after".to_vec(),
-            }],
+            vec![video_frame(7, 9, b"after")],
             "routing still works after an unknown message"
         );
 
@@ -752,29 +1230,21 @@ mod tests {
         assert!(session.subscription(7).is_some());
         assert_eq!(
             media(&mut session, datagram(9, b"still")),
-            vec![ClientOutput::Frame {
-                window: 7,
-                stream: 9,
-                data: b"still".to_vec(),
-            }]
+            vec![video_frame(7, 9, b"still")]
         );
     }
 
     #[test]
     fn a_media_datagram_is_routed_to_its_window_stream() {
         let mut session = ClientSession::new(profile());
-        subscribe(&mut session, 1);
-        subscribe(&mut session, 2);
+        select(&mut session, 1);
+        select(&mut session, 2);
         assign(&mut session, 1, 9);
         assign(&mut session, 2, 10);
 
         assert_eq!(
             media(&mut session, datagram(10, b"window two")),
-            vec![ClientOutput::Frame {
-                window: 2,
-                stream: 10,
-                data: b"window two".to_vec(),
-            }],
+            vec![video_frame(2, 10, b"window two")],
             "the header's stream id selects the window"
         );
 
@@ -793,12 +1263,79 @@ mod tests {
             Some(1),
             "the routed stream counts what it delivered"
         );
+    }
 
-        // A malformed media header is refused, unlike an unknown stream id.
-        assert!(matches!(
-            session.handle(ClientInput::MediaDatagram(vec![0; 4])),
-            Err(ClientError::Wire(WireError::TruncatedMediaHeader { .. }))
-        ));
+    #[test]
+    fn a_malformed_media_datagram_is_dropped_and_counted() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        assert!(
+            media(&mut session, vec![0; 4]).is_empty(),
+            "a malformed datagram is dropped, not returned as an error"
+        );
+        assert_eq!(session.ignored_media_datagrams(), 1);
+        assert_eq!(
+            media(&mut session, datagram(9, b"still alive")),
+            vec![video_frame(7, 9, b"still alive")],
+            "the session survives a malformed media datagram"
+        );
+    }
+
+    #[test]
+    fn a_frame_carries_its_media_header_and_extensions() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        let fec = FecParams {
+            scheme_id: FEC_SCHEME_RS,
+            data_packets: 4,
+            repair_packets: 1,
+            group: 7,
+        };
+        let mut extensions = Vec::new();
+        encode_fec_extension(&mut extensions, &fec);
+        let header = MediaHeader {
+            flags: FLAG_FEC_REPAIR,
+            frame_seq: 42,
+            packet_index: 3,
+            packet_count: 5,
+            ..video_header(9)
+        };
+        let datagram = datagram_from(header, &extensions, b"repair payload");
+
+        let outputs = media(&mut session, datagram);
+        assert_eq!(outputs.len(), 1);
+        match &outputs[0] {
+            ClientOutput::Frame {
+                window,
+                stream,
+                header,
+                extensions: got_extensions,
+                data,
+            } => {
+                assert_eq!(*window, 7);
+                assert_eq!(*stream, 9);
+                assert_eq!(header.flags & FLAG_FEC_REPAIR, FLAG_FEC_REPAIR);
+                assert_eq!(header.flags & FLAG_KEYFRAME, 0);
+                assert_eq!(header.frame_seq, 42);
+                assert_eq!(header.packet_index, 3);
+                assert_eq!(header.packet_count, 5);
+                assert_eq!(header.ext_len as usize, extensions.len());
+                assert_eq!(got_extensions, &extensions);
+                assert_eq!(data, b"repair payload");
+
+                let tlvs = read_tlvs(got_extensions).expect("the area is a TLV list");
+                let value = find_tlv(&tlvs, FEC_EXT_TAG).expect("the FEC tag survives");
+                assert_eq!(
+                    decode_fec_extension(value).expect("the FEC value survives"),
+                    fec
+                );
+            }
+            other => panic!("expected a frame, got {other:?}"),
+        }
     }
 
     #[test]
@@ -826,7 +1363,7 @@ mod tests {
     #[test]
     fn a_bitrate_request_names_only_a_subscribed_window() {
         let mut session = ClientSession::new(profile());
-        subscribe(&mut session, 7);
+        select(&mut session, 7);
         assign(&mut session, 7, 9);
 
         assert_eq!(
@@ -852,62 +1389,160 @@ mod tests {
     }
 
     #[test]
-    fn an_audio_stream_is_routed_to_audio_not_to_a_window() {
+    fn a_bitrate_request_before_assignment_emits_nothing() {
         let mut session = ClientSession::new(profile());
-        subscribe(&mut session, 7);
+        select(&mut session, 7);
 
-        let audio = StreamDescriptor::Audio(nesprotocol::v4::audio::AudioStreamDescriptor {
-            stream_id: 11,
-            codec_id: nesprotocol::v4::audio::CODEC_OPUS,
-            sample_rate: 48_000,
-            channels: 2,
-            layout: nesprotocol::v4::audio::ChannelLayout::Stereo,
-            frame_duration_us: 20_000,
-            config: vec![0x01, 0x00, 0x02],
-            fec: vec![0x01, 0x0A],
-        });
+        assert!(
+            session
+                .subscription(7)
+                .is_some_and(|sub| sub.stream.is_none())
+        );
+        assert!(
+            session.request_bitrate(7, 8_000).is_empty(),
+            "a subscription with no stream has no target to change"
+        );
+        assert_eq!(
+            session.subscription(7).map(|sub| sub.requested_kbps),
+            Some(profile().initial_bitrate_kbps),
+            "the request is not recorded before an assignment"
+        );
+    }
+
+    #[test]
+    fn a_host_error_retires_the_outstanding_subscribe() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+
         assert!(
             control(
                 &mut session,
-                ControlMessage::StreamAssigned {
-                    window: 7,
-                    stream: 11,
-                    descriptor: audio,
+                ControlMessage::Error {
+                    code: UNKNOWN_WINDOW,
+                    message: "no such window".to_string(),
                 }
             )
-            .is_empty()
+            .is_empty(),
+            "an error is a status, not an output message"
         );
 
-        let header = MediaHeader {
-            version: MEDIA_VERSION,
-            kind: MediaKind::Audio,
-            flags: 0,
-            reserved: 0,
-            stream_id: 11,
-            frame_seq: 1,
-            packet_index: 0,
-            packet_count: 1,
-            sent_us: 0,
-            ext_len: 0,
-        };
-        let mut bytes = Vec::new();
-        encode_media_header(&mut bytes, &header);
-        bytes.extend_from_slice(b"opus");
+        assert!(
+            session.subscription(7).is_none(),
+            "the refused subscription is retired"
+        );
+        let status = session.last_status().expect("the refusal is recorded");
+        assert_eq!(status.refusal, Refusal::UnknownWindow);
+        assert_eq!(status.refusal.code(), UNKNOWN_WINDOW);
+        assert_eq!(status.window, Some(7));
+        assert_eq!(status.message, "no such window");
+
+        // A code that does not retire a subscription leaves a working route
+        // alone. Reselect after the retirement above.
+        session.deselect(7);
+        assert_eq!(session.select(7).len(), 1);
+        assign(&mut session, 7, 9);
+        control(
+            &mut session,
+            ControlMessage::Error {
+                code: PROFILE_LOCKED,
+                message: "profile locked".to_string(),
+            },
+        );
+        assert!(
+            session.subscription(7).is_some(),
+            "profile-locked does not drop a working route"
+        );
+        assert_eq!(
+            session.last_status().and_then(|status| status.window),
+            None,
+            "a non-retiring refusal names no retired subscription"
+        );
+    }
+
+    #[test]
+    fn a_reassignment_retires_the_previous_stream_route() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+        assert_eq!(
+            media(&mut session, datagram(9, b"old")),
+            vec![video_frame(7, 9, b"old")]
+        );
+
+        assign(&mut session, 7, 12);
+        assert!(
+            session.stream(9).is_none(),
+            "the replaced stream id is retired"
+        );
+        assert_eq!(session.stream(12).and_then(|state| state.window), Some(7));
+        assert_eq!(
+            session.subscription(7).and_then(|sub| sub.stream),
+            Some(12),
+            "the subscription points at the new stream"
+        );
+        assert_eq!(session.retired_stream_routes(), 1);
+        assert!(
+            media(&mut session, datagram(9, b"stale")).is_empty(),
+            "the old stream no longer routes"
+        );
+        assert_eq!(
+            media(&mut session, datagram(12, b"new")),
+            vec![video_frame(7, 12, b"new")]
+        );
+    }
+
+    #[test]
+    fn an_audio_stream_is_routed_to_audio_not_to_a_window() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign_audio(&mut session, 7, 11);
 
         assert_eq!(
-            media(&mut session, bytes),
-            vec![ClientOutput::Audio {
-                stream: 11,
-                data: b"opus".to_vec(),
-            }],
+            media(&mut session, audio_datagram(11, b"opus")),
+            vec![audio_output(11, b"opus")],
             "audio has no window and is never routed as video"
         );
     }
 
     #[test]
+    fn an_audio_stream_survives_its_assigning_window_closing() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign_audio(&mut session, 7, 11);
+
+        assert!(control(&mut session, ControlMessage::WindowClosed(7)).is_empty());
+        assert!(!session.catalog().contains(7));
+        assert!(session.subscription(7).is_none());
+        assert!(
+            session.stream(11).is_some(),
+            "the session audio mix is not a window route"
+        );
+        assert_eq!(
+            media(&mut session, audio_datagram(11, b"still here")),
+            vec![audio_output(11, b"still here")]
+        );
+    }
+
+    #[test]
+    fn an_audio_header_on_a_video_stream_is_counted_as_ignored() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        let wrong_kind = datagram_from(audio_header(9), &[], b"not video");
+        assert!(media(&mut session, wrong_kind).is_empty());
+        assert_eq!(
+            session.ignored_media_datagrams(),
+            1,
+            "a header kind that disagrees with the descriptor is ignored"
+        );
+        assert_eq!(session.stream(9).map(|state| state.datagrams), Some(0));
+    }
+
+    #[test]
     fn a_catalog_change_updates_metadata_without_resubscribing() {
         let mut session = ClientSession::new(profile());
-        subscribe(&mut session, 7);
+        select(&mut session, 7);
 
         let mut renamed = window(7);
         renamed.title = "renamed".to_string();
@@ -948,10 +1583,38 @@ mod tests {
     }
 
     #[test]
+    fn a_window_changed_to_not_primary_clears_the_primary_hint() {
+        let mut session = ClientSession::new(profile());
+
+        assert!(
+            control(
+                &mut session,
+                ControlMessage::WindowOpened(primary_window(7))
+            )
+            .is_empty(),
+            "the primary flag is catalog metadata, not a subscribe"
+        );
+        assert_eq!(session.catalog().primary(), Some(7));
+
+        assert!(
+            control(&mut session, ControlMessage::WindowChanged(window(7))).is_empty(),
+            "the record now says this window is not primary"
+        );
+        assert_eq!(session.catalog().primary(), None);
+        assert!(
+            !session
+                .catalog()
+                .get(7)
+                .expect("the window is still open")
+                .primary
+        );
+    }
+
+    #[test]
     fn a_stream_cannot_be_assigned_to_a_second_window() {
         let mut session = ClientSession::new(profile());
-        subscribe(&mut session, 1);
-        subscribe(&mut session, 2);
+        select(&mut session, 1);
+        select(&mut session, 2);
         assign(&mut session, 1, 9);
 
         assert!(
@@ -977,11 +1640,61 @@ mod tests {
         );
         assert_eq!(
             media(&mut session, datagram(9, b"first route")),
-            vec![ClientOutput::Frame {
-                window: 1,
-                stream: 9,
-                data: b"first route".to_vec(),
-            }]
+            vec![video_frame(1, 9, b"first route")]
+        );
+    }
+
+    #[test]
+    fn a_report_and_a_probe_are_built_from_session_state() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+        media(&mut session, datagram_seq(9, 1, b"aa"));
+        media(&mut session, datagram_seq(9, 2, b"bbb"));
+
+        match session.report(42) {
+            ClientOutput::Feedback(report) => {
+                assert_eq!(report.sample_seq, 42);
+                assert_eq!(report.samples.len(), 1);
+                let sample = &report.samples[0];
+                assert_eq!(sample.stream_id, 9);
+                assert_eq!(sample.frames, 2, "two frame sequences were seen");
+                assert_eq!(sample.bytes, 5, "payload bytes only");
+                assert_eq!(sample.path, PathKind::Unknown);
+            }
+            other => panic!("expected a report, got {other:?}"),
+        }
+
+        match session.clock_probe(77, 1_000) {
+            ClientOutput::ClockProbe(probe) => {
+                assert_eq!(probe.nonce, 77);
+                assert_eq!(probe.client_send_us, 1_000);
+                assert_eq!(probe.client_recv_us, 0);
+            }
+            other => panic!("expected a probe, got {other:?}"),
+        }
+
+        let from_host = ClockProbe {
+            nonce: 88,
+            client_send_us: 100,
+            host_recv_us: 200,
+            host_send_us: 300,
+            client_recv_us: 0,
+        };
+        assert!(control(&mut session, ControlMessage::ClockProbe(from_host)).is_empty());
+        assert_eq!(session.last_probe(), Some(&from_host));
+
+        let completed = session.complete_clock_probe(400);
+        assert_eq!(
+            completed,
+            vec![ClientOutput::ClockProbe(ClockProbe {
+                client_recv_us: 400,
+                ..from_host
+            })]
+        );
+        assert!(
+            session.complete_clock_probe(500).is_empty(),
+            "a probe is answered once"
         );
     }
 }

@@ -381,6 +381,44 @@ pub fn decode_media_header(buf: &[u8]) -> Result<(MediaHeader, &[u8]), WireError
     Ok((header, &buf[ext_end..]))
 }
 
+/// One decoded media datagram: its header, the extension area and the payload.
+///
+/// Borrowed from the datagram rather than copied, and the extension area is
+/// left as bytes: a reader that wants the per-frame FEC parameters passes it to
+/// [`read_tlvs`] and [`decode_fec_extension`], while a reader that only needs
+/// to route the packet never allocates an extension list. `extensions` is
+/// exactly `header.ext_len` bytes and `payload` starts immediately after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaDatagram<'a> {
+    /// The fixed header every media datagram carries.
+    pub header: MediaHeader,
+    /// The TLV extension area, empty when `header.ext_len` is zero.
+    pub extensions: &'a [u8],
+    /// The payload after the extension area.
+    pub payload: &'a [u8],
+}
+
+/// Read one media datagram into its header, extension area and payload.
+///
+/// The header is decoded and validated by [`decode_media_header`]; this adds
+/// only the slice boundaries. The extension area is returned verbatim, so a
+/// caller can hand it to the FEC reader without rebuilding a list.
+///
+/// # Errors
+///
+/// Every refusal of [`decode_media_header`].
+pub fn decode_media_datagram(buf: &[u8]) -> Result<MediaDatagram<'_>, WireError> {
+    let (header, payload) = decode_media_header(buf)?;
+    let ext_end = MEDIA_HEADER_LEN + header.ext_len as usize;
+    Ok(MediaDatagram {
+        header,
+        // `decode_media_header` refused any `ext_len` that reaches past the
+        // datagram, so this range is inside `buf`.
+        extensions: &buf[MEDIA_HEADER_LEN..ext_end],
+        payload,
+    })
+}
+
 /// Append a [`FEC_EXT_TAG`] extension carrying `fec` to an extension area.
 ///
 /// Appends exactly [`FEC_EXT_LEN`] bytes: a four-byte TLV header plus the
@@ -873,6 +911,47 @@ mod tests {
         assert_eq!(&datagram[12..14], &5u16.to_le_bytes());
         assert_eq!(&datagram[14..22], &1_700_000_000_000_000u64.to_le_bytes());
         assert_eq!(&datagram[22..24], &0u16.to_le_bytes());
+    }
+
+    #[test]
+    fn a_media_datagram_separates_the_extension_area_from_the_payload() {
+        let fec = FecParams {
+            scheme_id: FEC_SCHEME_RS,
+            data_packets: 4,
+            repair_packets: 1,
+            group: 7,
+        };
+        let mut extensions = Vec::new();
+        encode_fec_extension(&mut extensions, &fec);
+        let header = MediaHeader {
+            ext_len: extensions.len() as u16,
+            ..sample_header()
+        };
+        let datagram = packet(&header, &extensions, b"payload");
+
+        let decoded = decode_media_datagram(&datagram).expect("datagram decodes");
+        let mut expected = header;
+        // The encoder derives the extension-presence flag from `ext_len`.
+        expected.flags |= FLAG_EXTENSION_PRESENT;
+        assert_eq!(decoded.header, expected, "the header survives whole");
+        assert_eq!(
+            decoded.extensions,
+            &extensions[..],
+            "the extension area is not payload"
+        );
+        assert_eq!(decoded.payload, b"payload");
+        let tlvs = read_tlvs(decoded.extensions).expect("the area is a TLV list");
+        let value = find_tlv(&tlvs, FEC_EXT_TAG).expect("the FEC extension is present");
+        assert_eq!(
+            decode_fec_extension(value).expect("the FEC value parses"),
+            fec
+        );
+
+        // A datagram without extensions still has a well-defined empty area.
+        let plain = packet(&sample_header(), &[], b"payload");
+        let decoded = decode_media_datagram(&plain).expect("datagram decodes");
+        assert!(decoded.extensions.is_empty());
+        assert_eq!(decoded.payload, b"payload");
     }
 
     #[test]
