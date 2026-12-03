@@ -1,0 +1,12 @@
+[package]
+name = "nessession"
+version = "0.1.0"
+description = "Host-side v4 session state: windows, client subscriptions and encode sessions"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+nesprotocol.workspace = true
+thiserror.workspace = true

@@ -3129,6 +3129,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nessession"
+version = "0.1.0"
+dependencies = [
+ "nesprotocol",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nesvideo"
 version = "0.1.0"
 dependencies = [
