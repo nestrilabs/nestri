@@ -23,8 +23,17 @@
 //! ```
 //!
 //! A repair packet is the codec's output over those padded shards and has the
-//! full shard size, including the length prefix. A receiver must budget those
-//! four bytes when it sizes packets against the path MTU.
+//! full shard size, including the prefix. The sender's packetiser must reserve
+//! both the media header and [`FEC_PREFIX_LEN`], or every repair datagram will
+//! be MTU-sized plus the prefix and dropped under the loss it exists for:
+//!
+//! ```text
+//! payload_max = MTU - MEDIA_HEADER_LEN - FEC_PREFIX_LEN
+//! ```
+//!
+//! `MEDIA_HEADER_LEN` is the media layer's fixed header (24 bytes); no symbol
+//! for it exists in this crate yet. The prefix itself is public precisely so
+//! the packetiser can subtract it.
 //!
 //! The data shards handed to [`encode_repair`] and returned by [`recover`] are
 //! bare payloads; the prefix is internal to this module. A receiver passes the
@@ -44,16 +53,21 @@ pub const FEC_SCHEME_RS: u16 = 1;
 /// The largest group GF(2^8) can address: 256 shards in total.
 const MAX_SHARDS: usize = 256;
 
-/// Every shard begins with its unpadded payload length as a little-endian
-/// `u32`. See the module docs for why the length travels in-band.
-const LENGTH_PREFIX_LEN: usize = 4;
-
-/// The FEC parameters carried by a stream descriptor, and by a frame's packet
-/// extension.
+/// Bytes every shard reserves ahead of its payload for the little-endian
+/// `u32` payload length.
 ///
-/// These describe one frame's group. `group` distinguishes FEC groups that
-/// share a stream and a frame sequence, so a repair packet that arrives after
-/// the next frame started still names the group it repairs.
+/// Public because the sender's packetiser must subtract it from the MTU. A
+/// repair packet is `max(payload) + FEC_PREFIX_LEN` bytes, and a data packet
+/// cut to `MTU - MEDIA_HEADER_LEN` would make every repair datagram overflow
+/// the path. See the module docs for the exact budget.
+pub const FEC_PREFIX_LEN: usize = 4;
+
+/// The FEC parameters carried by a stream descriptor.
+///
+/// The negotiated `scheme_id` and the maximum `data_packets`/`repair_packets`
+/// live there. Per-frame K/R and the group id travel in the media layer's
+/// Task 5 `FEC_EXT_TAG` extension; that layout belongs to the media layer, and
+/// this module does not assume one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FecParams {
     /// Which scheme produced the repair packets; [`FEC_SCHEME_RS`] today.
@@ -62,7 +76,8 @@ pub struct FecParams {
     pub data_packets: u16,
     /// `R`: how many repair packets were computed. Zero means none were sent.
     pub repair_packets: u16,
-    /// Which of this stream's FEC groups the packets belong to.
+    /// Which of this stream's FEC groups the packets belong to; repeated in
+    /// each packet's `FEC_EXT_TAG` extension.
     pub group: u32,
 }
 
@@ -105,7 +120,7 @@ pub enum FecError {
 
     /// A repair shard shorter than the length prefix cannot be one of ours.
     #[error(
-        "shard {index} is {len} bytes, too short to hold the {LENGTH_PREFIX_LEN}-byte payload length"
+        "shard {index} is {len} bytes, too short to hold the {FEC_PREFIX_LEN}-byte payload length"
     )]
     ShardTooShort { index: usize, len: usize },
 
@@ -138,6 +153,9 @@ pub enum FecError {
 /// The repair packets are returned; the data packets themselves are not
 /// modified, because the sender already has their exact bytes.
 pub fn encode_repair(data: &[Vec<u8>], repair: u16) -> Result<Vec<Vec<u8>>, FecError> {
+    if data.is_empty() {
+        return Err(FecError::NoDataShards);
+    }
     let repair = repair as usize;
     // Zero parity is the common case, not an error and not codec work.
     if repair == 0 {
@@ -145,7 +163,7 @@ pub fn encode_repair(data: &[Vec<u8>], repair: u16) -> Result<Vec<Vec<u8>>, FecE
     }
     validate_group(data.len(), repair)?;
 
-    let shard_len = data.iter().map(|payload| payload.len()).max().unwrap_or(0) + LENGTH_PREFIX_LEN;
+    let shard_len = data.iter().map(|payload| payload.len()).max().unwrap_or(0) + FEC_PREFIX_LEN;
 
     let mut shards = Vec::with_capacity(data.len() + repair);
     for (index, payload) in data.iter().enumerate() {
@@ -189,9 +207,20 @@ pub fn recover(shards: &mut [Option<Vec<u8>>], data: u16, repair: u16) -> Result
         });
     }
 
-    let present_before: Vec<bool> = shards.iter().map(Option::is_some).collect();
-    let missing = present_before.iter().filter(|present| !**present).count();
-    if missing == 0 {
+    let mut missing = 0usize;
+    let mut missing_data = 0usize;
+    for (index, slot) in shards.iter().enumerate() {
+        if slot.is_none() {
+            missing += 1;
+            if index < data {
+                missing_data += 1;
+            }
+        }
+    }
+    // Missing repair packets do not need reconstruction: every data packet is
+    // already here. Returning before group_shard_len skips a pointless copy
+    // and codec setup.
+    if missing_data == 0 {
         return Ok(0);
     }
     if missing > repair {
@@ -209,7 +238,7 @@ pub fn recover(shards: &mut [Option<Vec<u8>>], data: u16, repair: u16) -> Result
     for (index, slot) in shards.iter().enumerate() {
         match (slot, index < data) {
             (Some(payload), true) => {
-                let padded_len = payload.len() + LENGTH_PREFIX_LEN;
+                let padded_len = payload.len() + FEC_PREFIX_LEN;
                 if padded_len > shard_len {
                     return Err(FecError::BadShardLength {
                         index,
@@ -229,14 +258,14 @@ pub fn recover(shards: &mut [Option<Vec<u8>>], data: u16, repair: u16) -> Result
         .reconstruct_data(working.as_mut_slice())
         .map_err(codec_error)?;
 
-    let capacity = shard_len - LENGTH_PREFIX_LEN;
+    let capacity = shard_len - FEC_PREFIX_LEN;
     let mut rebuilt = Vec::with_capacity(data);
     for (index, slot) in working.iter_mut().take(data).enumerate() {
         let padded = slot.take().ok_or(FecError::TooManyLost {
             lost: missing,
             repair,
         })?;
-        let prefix: [u8; LENGTH_PREFIX_LEN] = padded[..LENGTH_PREFIX_LEN]
+        let prefix: [u8; FEC_PREFIX_LEN] = padded[..FEC_PREFIX_LEN]
             .try_into()
             .expect("a checked shard holds the length prefix");
         let len = u32::from_le_bytes(prefix) as usize;
@@ -247,18 +276,13 @@ pub fn recover(shards: &mut [Option<Vec<u8>>], data: u16, repair: u16) -> Result
                 capacity,
             });
         }
-        rebuilt.push(padded[LENGTH_PREFIX_LEN..LENGTH_PREFIX_LEN + len].to_vec());
+        rebuilt.push(padded[FEC_PREFIX_LEN..FEC_PREFIX_LEN + len].to_vec());
     }
 
-    let recovered = present_before
-        .iter()
-        .take(data)
-        .filter(|present| !**present)
-        .count();
     for (index, payload) in rebuilt.into_iter().enumerate() {
         shards[index] = Some(payload);
     }
-    Ok(recovered)
+    Ok(missing_data)
 }
 
 /// Refuses group sizes the field cannot address.
@@ -278,26 +302,26 @@ fn pad_shard(index: usize, payload: &[u8], shard_len: usize) -> Result<Vec<u8>, 
         index,
         len: payload.len(),
     })?;
-    debug_assert!(LENGTH_PREFIX_LEN + payload.len() <= shard_len);
+    debug_assert!(FEC_PREFIX_LEN + payload.len() <= shard_len);
 
     let mut shard = vec![0u8; shard_len];
-    shard[..LENGTH_PREFIX_LEN].copy_from_slice(&len.to_le_bytes());
-    shard[LENGTH_PREFIX_LEN..LENGTH_PREFIX_LEN + payload.len()].copy_from_slice(payload);
+    shard[..FEC_PREFIX_LEN].copy_from_slice(&len.to_le_bytes());
+    shard[FEC_PREFIX_LEN..FEC_PREFIX_LEN + payload.len()].copy_from_slice(payload);
     Ok(shard)
 }
 
 /// The padded length every shard in the group must have.
 ///
 /// A repair packet is authoritative: it was produced at the group's shard
-/// length. When no repair packet arrived, the largest received data packet is
-/// the best available bound; a recoverable group with a missing data packet
-/// always has a repair packet, so the fallback only serves a group the codec
-/// will refuse anyway.
+/// length. The fallback (the largest received data packet) only serves a group
+/// with no missing data packet, which `recover` returns from before
+/// reconstruction, so the fallback never affects reconstruction. It stays as a
+/// defensive bound rather than a panic path.
 fn group_shard_len(shards: &[Option<Vec<u8>>], data: usize) -> Result<usize, FecError> {
     let mut from_repair: Option<(usize, usize)> = None;
     for (index, slot) in shards.iter().enumerate().skip(data) {
         let Some(shard) = slot else { continue };
-        if shard.len() < LENGTH_PREFIX_LEN {
+        if shard.len() < FEC_PREFIX_LEN {
             return Err(FecError::ShardTooShort {
                 index,
                 len: shard.len(),
@@ -323,9 +347,9 @@ fn group_shard_len(shards: &[Option<Vec<u8>>], data: usize) -> Result<usize, Fec
         .iter()
         .take(data)
         .flatten()
-        .map(|payload| payload.len() + LENGTH_PREFIX_LEN)
+        .map(|payload| payload.len() + FEC_PREFIX_LEN)
         .max()
-        .unwrap_or(LENGTH_PREFIX_LEN))
+        .unwrap_or(FEC_PREFIX_LEN))
 }
 
 fn codec_error(error: reed_solomon_erasure::Error) -> FecError {
@@ -413,7 +437,7 @@ mod tests {
         let repairs = encode_repair(&data, 2).expect("encode_repair");
         assert_eq!(
             repairs[0].len(),
-            data[3].len() + 4,
+            data[3].len() + FEC_PREFIX_LEN,
             "repair packets carry the padded shard: longest payload plus the length prefix"
         );
 
@@ -454,7 +478,97 @@ mod tests {
     }
 
     #[test]
+    fn missing_repair_packets_alone_recover_nothing() {
+        let data = payloads(3, 8);
+        let mut shards = received(&data, 2);
+        shards[4] = None; // a repair packet, not a data packet
+
+        let before = shards.clone();
+        assert_eq!(recover(&mut shards, 3, 2), Ok(0));
+        assert_eq!(
+            shards, before,
+            "nothing to rebuild: every data packet was already present"
+        );
+    }
+
+    #[test]
+    fn malformed_repair_shards_fail_without_mutating_slots() {
+        let data = payloads(4, 16);
+
+        // Two repair packets of different lengths: the group's shard size is
+        // ambiguous, refused before the codec is built.
+        let mut shards = received(&data, 2);
+        shards[1] = None; // a missing data packet, so recovery has work to do
+        let expected = shards[5].as_ref().unwrap().len();
+        shards[5].as_mut().unwrap().push(0);
+        let before = shards.clone();
+
+        let error = recover(&mut shards, 4, 2).expect_err("repair lengths disagree");
+        assert_eq!(
+            error,
+            FecError::BadShardLength {
+                index: 5,
+                expected,
+                got: expected + 1,
+            }
+        );
+        assert_eq!(
+            shards, before,
+            "a failed recovery leaves every slot byte-identical"
+        );
+
+        // A repair packet shorter than the prefix cannot be one of ours.
+        let mut shards = received(&data, 2);
+        shards[1] = None;
+        shards[4] = Some(vec![0u8; FEC_PREFIX_LEN - 1]);
+        let before = shards.clone();
+
+        let error = recover(&mut shards, 4, 2).expect_err("repair packet under the prefix");
+        assert_eq!(
+            error,
+            FecError::ShardTooShort {
+                index: 4,
+                len: FEC_PREFIX_LEN - 1,
+            }
+        );
+        assert_eq!(
+            shards, before,
+            "a failed recovery leaves every slot byte-identical"
+        );
+    }
+
+    #[test]
+    fn a_corrupt_payload_length_fails_without_mutating_slots() {
+        let data = vec![vec![0x42u8; 8]];
+        let mut shards = received(&data, 1);
+        shards[0] = None;
+
+        // The only shard left is the repair packet. For K = 1 it is also the
+        // reconstructed data, so a corrupt length prefix reaches the
+        // truncation check.
+        let capacity = shards[1].as_ref().unwrap().len() - FEC_PREFIX_LEN;
+        let declared = (capacity + 1) as u32;
+        shards[1].as_mut().unwrap()[..FEC_PREFIX_LEN].copy_from_slice(&declared.to_le_bytes());
+        let before = shards.clone();
+
+        let error = recover(&mut shards, 1, 1).expect_err("length past the padding");
+        assert_eq!(
+            error,
+            FecError::BadPayloadLength {
+                index: 0,
+                len: capacity + 1,
+                capacity,
+            }
+        );
+        assert_eq!(
+            shards, before,
+            "a failed recovery leaves every slot byte-identical"
+        );
+    }
+
+    #[test]
     fn invalid_group_shapes_are_refused() {
+        assert_eq!(encode_repair(&[], 0), Err(FecError::NoDataShards));
         assert_eq!(encode_repair(&[], 1), Err(FecError::NoDataShards));
         assert_eq!(
             encode_repair(&payloads(255, 1), 2),
