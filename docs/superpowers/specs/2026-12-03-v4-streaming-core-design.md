@@ -85,6 +85,8 @@ those, with a new wire and a controller built only from measured data.
 ## Anti-goals
 
 - One global bitrate lowered by the worst client.
+- A shared encode session's target lowered by one member's samples.
+- A client automatically rejoining a shared session after being forked out.
 - A timer changing bitrate, FEC, encode-session profile or window selection.
 - A reliable stream used for video or audio media.
 - Duplicating an audio packet "just in case".
@@ -325,17 +327,34 @@ and current bitrate match the client's request:
   a client to a codec or profile it cannot decode, and never change an existing
   session's profile to make room.
 
-A shared session's bitrate is common to its clients. If one client needs a
-different bitrate, the host forks a session for that client at the new bitrate;
-the original stays for the others. This is how a bad client is isolated without
-lowering anyone else's picture or forcing a resolution/FPS change. Session
-profiles are immutable; bitrate retunes happen in place.
+A session with one subscriber is dedicated: its bitrate retunes from that
+client's samples. When a second compatible client joins at the same target, the
+session becomes shared and its current target is frozen. From then on it is not
+an input to any one member's controller: a client that cannot sustain it is
+moved out, not accommodated by lowering the shared target. Shared-session
+bitrate can only be renegotiated explicitly by all of its clients; it never
+moves automatically.
+
+When a member of a shared session cannot sustain the shared target, the host
+creates a dedicated session for that client at a lower bitrate and pins the
+client there. The shared session and every other member are untouched. A
+dedicated session retunes its own bitrate from its client's samples; if its path
+improves it may raise that bitrate in place, but it does not automatically
+rejoin a shared session. Rejoining requires a new explicit subscription or
+negotiation, so a flapping path cannot create a fork/rejoin loop.
+
+The same rule covers relayed clients. If iroh cannot punch through NAT and the
+client is on a bandwidth-limited public relay, that client gets its own session
+sized to the relay. Direct-P2P clients keep the shared session and its target.
+Relay status is an input to session assignment, never a reason to lower a
+shared session for clients that are not on the relay.
 
 When a client joins, the host starts it at the bitrate the client proposed
-during negotiation, provided an encoder session for it can be created. This is
-plain negotiation, not a probe, and there is no cold-start-at-the-lowest step.
-The first samples may move the bitrate, but they never change resolution, FPS
-or codec.
+during negotiation, provided a compatible session can be created or joined.
+This is plain negotiation, not a probe, and there is no cold-start-at-the-lowest
+step. The first samples may move a dedicated session's bitrate, but they never
+change resolution, FPS or codec, and they never change a shared session's
+target.
 
 The controller consumes per-client samples:
 
@@ -345,12 +364,15 @@ The controller consumes per-client samples:
 - RTT and path changes,
 - decode/present capacity reported by the client.
 
-A bitrate change requires evidence from the client's own samples. There is no
-timer that promotes or demotes a client. A promotion needs enough delivered
-payload to prove the higher target is sustainable; a reduction happens when the
-current target is not being delivered or queue delay is persistently above the
-path's measured baseline. The exact sample counts and margins are builder
-decisions; they are expressed in packets, frames and bytes, not seconds.
+For a dedicated session, a bitrate change requires evidence from that client's
+own samples. For a shared session, the same samples are used only to decide
+whether that client still belongs in the session; they do not alter the shared
+target. There is no timer that promotes or demotes a client. A promotion needs
+enough delivered payload to prove the higher target is sustainable; a reduction
+happens when the current target is not being delivered or queue delay is
+persistently above the path's measured baseline. The exact sample counts and
+margins are builder decisions; they are expressed in packets, frames and bytes,
+not seconds.
 
 Audio has no bitrate ladder: one encoder per `(codec, layout, bitrate)`, shared
 by all clients that use it. Its bitrate is small enough that per-client
@@ -431,6 +453,10 @@ Integration:
   capture includes both and layer capture is not selected.
 - Two to four clients, independent window sets, one client under induced loss;
   verify the others' sessions, bitrate and FEC do not change.
+- A client moved to a dedicated session does not rejoin the shared session when
+  its path improves; its dedicated bitrate rises instead.
+- A relayed client on a limited public relay gets a dedicated session while
+  direct-P2P clients keep the shared target.
 - H.264/H.265/AV1, 8/10-bit, 720p–4K, 60/120 fps as negotiated.
 - LAN with 0% loss and sub-10 ms RTT: FEC zero, no added buffering.
 - 200 ms RTT with bursty loss: stream remains decodable, FEC reacts from measured
@@ -456,6 +482,8 @@ follow in the same phase, not as a rewrite.
 
 - Bitrate ladder and target ranges, initial bitrate negotiation, and the maximum
   number of concurrent encode sessions. These are hardware- and product-dependent.
+- How a shared session's bitrate is explicitly renegotiated by all its clients,
+  and whether that ever replaces the session without a visible stall.
 - The sample counts and margins that promote/demote a client. They must be
   evidence-based and expressed without wall-clock timers.
 - How the compositor reports "the buffer covers the whole window", including
