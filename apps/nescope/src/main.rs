@@ -60,6 +60,10 @@ use clap::Parser;
 use smithay::reexports::wayland_server::Display;
 use smithay::wayland::socket::ListeningSocketSource;
 
+// The catalog is state only; the IPC that publishes it lands in the next 2B1
+// task, so nothing in the binary reads it yet.
+#[allow(dead_code)]
+mod catalog;
 mod focus;
 //mod gpu_readback;
 mod handlers;
