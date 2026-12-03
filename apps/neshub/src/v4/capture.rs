@@ -5,10 +5,12 @@
 //! seam where one IPC datagram becomes one [`EncodedCapture`] the v4 host can
 //! hand to its pre-encoded encoder adapter.
 //!
-//! The IPC has no window identity: the implicit layer captures one Vulkan
-//! surface and does not know the compositor's catalog. Plan 2A therefore
-//! reports every frame as the synthetic window [`SYNTHETIC_WINDOW`] (`1`) and
-//! says so in the catalog; it is not a real compositor window id.
+//! The IPC has no window identity: a layer captures one Vulkan surface and does
+//! not know the compositor's catalog. Plan 2A therefore reports every frame as
+//! the synthetic window [`SYNTHETIC_WINDOW`] (`1`) and says so in the catalog;
+//! it is not a real compositor window id. Plan 2B2's catalog host reads the
+//! sender's pid instead and reports window `0` here, meaning "the host's
+//! pid-to-window map decides", via [`parse_capture_for`].
 
 // The v4 host that consumes these lands in the next task; until it does, a
 // non-test build has no caller for them. The unit tests below do call every
@@ -21,10 +23,19 @@ use nesprotocol::{DecodedIpcFrame, FLAG_KEYFRAME, IPC_HEADER_LEN, STREAM_VIDEO, 
 
 /// The window id Plan 2A reports for the one layer-captured surface.
 ///
-/// Synthetic: the layer IPC carries no window identity, so the host advertises
-/// this id in its catalog and every frame from the layer is attributed to it.
-/// A real `WindowId` from the compositor is Plan 2B's job.
+/// Synthetic: the layer IPC carries no window identity, so the 2A host
+/// advertises this id in its catalog and every frame from the layer is
+/// attributed to it. A real `WindowId` from the compositor is Plan 2B's job;
+/// the catalog host never sees this id, because its layer frames are
+/// attributed by sender pid instead.
 pub const SYNTHETIC_WINDOW: WindowId = 1;
+
+/// The window a pid-attributed capture names before the host maps it.
+///
+/// `WindowId` 0 names no window. [`parse_capture_for`] uses it for a frame
+/// whose window is the host's pid-to-window map to decide, so a reader cannot
+/// mistake it for the 2A synthetic window or for a compositor id.
+pub const UNMAPPED_WINDOW: WindowId = 0;
 
 /// One encoded video frame from the layer, in v4 terms.
 ///
@@ -33,7 +44,11 @@ pub const SYNTHETIC_WINDOW: WindowId = 1;
 /// these bytes into media datagrams downstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedCapture {
-    /// Which window the frame belongs to. Always [`SYNTHETIC_WINDOW`] in 2A.
+    /// Which window the frame belongs to.
+    ///
+    /// [`SYNTHETIC_WINDOW`] on the 2A path, and [`UNMAPPED_WINDOW`] on the
+    /// pid-attributed path, where the host replaces it with the window its
+    /// `LayerStream` map names.
     pub window: WindowId,
     /// The frame's sequence number, taken from the IPC timestamp.
     ///
@@ -70,7 +85,19 @@ pub struct EncodedCapture {
 /// PyroWave-*message* stream, a payload length that is not exactly the
 /// datagram's remainder, an empty payload, zero width or height, or an unknown
 /// codec. A malformed frame is dropped, never guessed at.
+///
+/// The capture is the 2A synthetic window. [`parse_capture_for`] is the same
+/// parse with the window the caller will attribute it to.
 pub fn parse_capture(datagram: &[u8]) -> Option<EncodedCapture> {
+    parse_capture_for(datagram, SYNTHETIC_WINDOW)
+}
+
+/// [`parse_capture`], naming the window the caller attributes the frame to.
+///
+/// The pid-attributed path passes [`UNMAPPED_WINDOW`]: the pid comes from the
+/// socket's credentials and only the host's `LayerStream` map knows which
+/// window that pid supplies.
+pub fn parse_capture_for(datagram: &[u8], window: WindowId) -> Option<EncodedCapture> {
     let frame = decode_ipc_frame(datagram)?;
 
     // `decode_ipc_frame` accepts a datagram longer than the payload it
@@ -81,10 +108,10 @@ pub fn parse_capture(datagram: &[u8]) -> Option<EncodedCapture> {
         return None;
     }
 
-    capture_from_ipc(frame)
+    capture_from_ipc(frame, window)
 }
 
-fn capture_from_ipc(frame: DecodedIpcFrame<'_>) -> Option<EncodedCapture> {
+fn capture_from_ipc(frame: DecodedIpcFrame<'_>, window: WindowId) -> Option<EncodedCapture> {
     if frame.stream_type != STREAM_VIDEO {
         return None;
     }
@@ -96,7 +123,7 @@ fn capture_from_ipc(frame: DecodedIpcFrame<'_>) -> Option<EncodedCapture> {
     }
     let codec_id = codec_id_from_ipc(frame.codec)?;
     Some(EncodedCapture {
-        window: SYNTHETIC_WINDOW,
+        window,
         seq: frame.timestamp_ms,
         sent_us: u64::from(frame.timestamp_ms) * 1000,
         codec_id,
@@ -140,6 +167,24 @@ mod tests {
         assert_eq!(capture.height, 1080);
         assert!(capture.keyframe);
         assert_eq!(capture.data, PAYLOAD);
+    }
+
+    #[test]
+    fn a_pid_attributed_capture_names_no_window() {
+        let datagram = video(CODEC_H264, FLAG_KEYFRAME, 1, PAYLOAD);
+
+        assert_eq!(
+            parse_capture_for(&datagram, UNMAPPED_WINDOW)
+                .expect("a frame parses")
+                .window,
+            0,
+            "the pid path has no window id until the host maps the sender's pid"
+        );
+        assert_eq!(
+            parse_capture(&datagram).expect("a frame parses").window,
+            SYNTHETIC_WINDOW,
+            "the 2A path still reports its synthetic window"
+        );
     }
 
     #[test]

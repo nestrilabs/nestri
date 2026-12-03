@@ -51,6 +51,8 @@ use nesprotocol::v4::wire::{
 use nessession::{CapturedFrame, EncodedFrame, HostError, HostInput, HostOutput, HostSession};
 use tokio::sync::mpsc;
 
+use super::capture::UNMAPPED_WINDOW;
+use super::capture_loop::LayerCapture;
 use super::compositor_import::{ImportError, ImportedWindow};
 use super::encoded::{EncodedSlot, PreEncodedFactory};
 use super::frame_store::{CompositorFrameStore, StoredFrame};
@@ -224,6 +226,12 @@ pub enum V4Event {
         /// The capture record the sessions encode for this frame.
         captured: CapturedFrame,
     },
+    /// One layer-encoded frame and the process that sent it.
+    ///
+    /// The catalog host reads layer datagrams with `SO_PASSCRED`, so the pid is
+    /// the kernel's, not the payload's. The capture names no window: the host
+    /// replaces it with whatever `WindowIpc::LayerStream` bound the pid to.
+    LayerFrame(LayerCapture),
 }
 
 /// Imports one compositor plane list into the frame a store holds.
@@ -349,6 +357,23 @@ pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     /// same way. A compositor restart is the only thing that can change the
     /// importer's verdict here.
     unimportable: BTreeSet<WindowId>,
+    /// The pid-to-window bindings the compositor published.
+    ///
+    /// `WindowIpc::LayerStream` is a binding, not a source claim: it says whose
+    /// layer datagrams carry a window, and the catalog's `sources` still decide
+    /// whether the window has a layer at all. A frame whose sender is not here
+    /// names no window and is dropped.
+    ///
+    /// One entry per pid, because one process's layer captures one surface; a
+    /// repeated binding for the same pair is the same entry. Cleared with the
+    /// compositor session, whose window ids do not outlive it.
+    layer_windows: BTreeMap<u32, WindowId>,
+    /// Layer frames refused because their sender had no binding.
+    ///
+    /// Counted, not logged per frame: a layer that starts before its
+    /// `LayerStream` (or one whose binding was lost) would otherwise fill the
+    /// log at frame rate, and the count is what says it happened.
+    dropped_unknown_layer_pid: u64,
 }
 
 impl V4Host<ImportedWindow> {
@@ -419,6 +444,8 @@ impl V4Host<ImportedWindow> {
             buffer_sizes: BTreeMap::new(),
             pending_acks: BTreeMap::new(),
             unimportable: BTreeSet::new(),
+            layer_windows: BTreeMap::new(),
+            dropped_unknown_layer_pid: 0,
         }
     }
 }
@@ -476,6 +503,8 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             buffer_sizes: BTreeMap::new(),
             pending_acks: BTreeMap::new(),
             unimportable: BTreeSet::new(),
+            layer_windows: BTreeMap::new(),
+            dropped_unknown_layer_pid: 0,
         }
     }
 
@@ -527,6 +556,21 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         self.slot.is_some() && window == self.config.window
     }
 
+    /// The window whose layer is `pid`, if the compositor bound one.
+    ///
+    /// The binding is `WindowIpc::LayerStream`, and the pid is the kernel's
+    /// sender pid for that layer's datagrams. `None` means no frame from this
+    /// process names a window the catalog holds.
+    pub fn layer_window(&self, pid: u32) -> Option<WindowId> {
+        self.layer_windows.get(&pid).copied()
+    }
+
+    /// Layer frames dropped because their sender had no window binding.
+    #[allow(dead_code)] // Read by the attribution tests; the count is logged there.
+    pub fn dropped_unknown_layer_pid(&self) -> u64 {
+        self.dropped_unknown_layer_pid
+    }
+
     /// Apply one event and return the bytes it produced.
     pub fn handle(&mut self, event: V4Event) -> Vec<V4Output> {
         match event {
@@ -560,7 +604,43 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 fds,
                 captured,
             } => self.on_compositor_frame(frame, fds, captured),
+            V4Event::LayerFrame(capture) => self.on_layer_frame(capture),
         }
+    }
+
+    /// One layer-encoded frame, attributed by its sender.
+    ///
+    /// The pid is the only window handle a layer frame has, so a sender the
+    /// compositor never bound to a window names nothing and is dropped. A bound
+    /// pid resolves the frame's window here; delivering it into that window's
+    /// slot and sessions is the source map's route, which this host does not
+    /// have yet — inventing a publish here would packetise bytes under a
+    /// stream nobody negotiated.
+    fn on_layer_frame(&mut self, capture: LayerCapture) -> Vec<V4Output> {
+        let Some(window) = self.layer_window(capture.pid) else {
+            self.dropped_unknown_layer_pid += 1;
+            tracing::debug!(
+                pid = capture.pid,
+                dropped = self.dropped_unknown_layer_pid,
+                "dropping a layer frame from a pid the compositor did not bind to a window"
+            );
+            return Vec::new();
+        };
+        let mut captured = capture.captured;
+        debug_assert_eq!(
+            captured.window, UNMAPPED_WINDOW,
+            "a pid-attributed capture names no window until here"
+        );
+        captured.window = window;
+        tracing::trace!(
+            pid = capture.pid,
+            window,
+            seq = captured.seq,
+            width = captured.width,
+            height = captured.height,
+            "attributed a layer frame to its window"
+        );
+        Vec::new()
     }
 
     /// One committed compositor buffer.
@@ -951,6 +1031,9 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 // An ack for a closed window can no longer release anything;
                 // the compositor retired the id with the window.
                 self.pending_acks.remove(&window);
+                // The layer binding named a window that no longer exists; the
+                // pid will be bound again if that layer supplies another one.
+                self.layer_windows.retain(|_, mapped| *mapped != window);
                 // A frame left in the store belongs to an image nobody can
                 // subscribe to any more; releasing it with the catalog entry
                 // keeps a later window with the same id from reading it.
@@ -960,6 +1043,16 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 self.host.window_closed(window)
             }
             WindowIpc::Primary(window) => self.host.set_primary(window),
+            // A layer binding is not a catalog change: it names whose
+            // datagrams carry a window and produces no client output.
+            WindowIpc::LayerStream { window, pid } => {
+                self.bind_layer_stream(window, pid);
+                return Vec::new();
+            }
+            WindowIpc::LayerGone { window } => {
+                self.unbind_layer_window(window);
+                return Vec::new();
+            }
             other => {
                 tracing::warn!(
                     kind = other.kind(),
@@ -996,6 +1089,10 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         // where the dead session's were not.
         self.unimportable.clear();
         self.buffer_sizes.clear();
+        // Layer bindings die with the id space that carried them: the next
+        // compositor starts at id 1 and would otherwise inherit a pid that now
+        // names a different window.
+        self.layer_windows.clear();
         let windows: Vec<WindowId> = std::mem::take(&mut self.compositor_windows)
             .into_iter()
             .collect();
@@ -1018,6 +1115,78 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         self.requested.clear();
         self.pending_acks.clear();
         outputs
+    }
+
+    /// Record that `pid`'s layer supplies `window`.
+    ///
+    /// Idempotent for a repeated binding: `LayerStream` is re-sent on every
+    /// buffer request, so the same pair arrives repeatedly and must not count as
+    /// a change. A different pid for the same window replaces the old binding,
+    /// because one window has one layer stream and the previous pid's frames
+    /// must stop naming it.
+    fn bind_layer_stream(&mut self, window: WindowId, pid: u32) {
+        // 2A has one synthetic surface and no pid attribution: a binding names
+        // a window the layer host does not serve, and accepting it would let a
+        // compositor re-point the one window this host encodes.
+        if self.slot.is_some() {
+            tracing::debug!(window, pid, "ignoring a layer binding in the 2A layer host");
+            return;
+        }
+        if window == UNMAPPED_WINDOW || pid == 0 {
+            tracing::warn!(
+                window,
+                pid,
+                "ignoring a layer binding that names no window or no process"
+            );
+            return;
+        }
+        let stale = self
+            .layer_windows
+            .iter()
+            .find(|(_, mapped)| **mapped == window)
+            .map(|(bound, _)| *bound)
+            .filter(|bound| *bound != pid);
+        if let Some(stale) = stale {
+            self.layer_windows.remove(&stale);
+            tracing::info!(
+                window,
+                stale_pid = stale,
+                pid,
+                "the window's layer stream moved to another pid"
+            );
+        }
+        match self.layer_windows.insert(pid, window) {
+            Some(previous) if previous == window => {
+                tracing::debug!(window, pid, "repeated a layer pid binding");
+            }
+            Some(previous) => {
+                tracing::info!(
+                    window,
+                    previous,
+                    pid,
+                    "a layer pid now supplies a different window"
+                );
+            }
+            None => tracing::debug!(window, pid, "bound a layer pid to a window"),
+        }
+    }
+
+    /// Forget every pid that named `window`.
+    ///
+    /// A retraction for a window with no binding is ignored: nescope only
+    /// retracts a binding the hub was told about, so this is a duplicate rather
+    /// than a disagreement.
+    fn unbind_layer_window(&mut self, window: WindowId) {
+        let bound_before = self.layer_windows.len();
+        self.layer_windows.retain(|_, mapped| *mapped != window);
+        if self.layer_windows.len() == bound_before {
+            tracing::debug!(
+                window,
+                "ignoring a layer retraction for a window with no binding"
+            );
+        } else {
+            tracing::debug!(window, "retired a window's layer pid binding");
+        }
     }
 
     /// The clients that currently hold a session on `window`.

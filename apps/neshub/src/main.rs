@@ -22,7 +22,7 @@ use crate::session::SessionManager;
 use crate::ticket::NestriTicket;
 use crate::v4::ALPN_V4;
 use crate::v4::capture::SYNTHETIC_WINDOW;
-use crate::v4::capture_loop::{CaptureLoop, DatagramCommands};
+use crate::v4::capture_loop::{CaptureAttribution, CaptureLoop, DatagramCommands};
 use crate::v4::compositor_import::CompositorImporter;
 use crate::v4::encoded::{CaptureFormat, PreEncodedFactory};
 use crate::v4::frame_store::CompositorFrameStore;
@@ -425,6 +425,45 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
     );
 
     let (events, events_rx) = tokio::sync::mpsc::channel::<V4Event>(64);
+    // The layer's video IPC is the fallback producer for a window nescope
+    // catalogs as `LAYER`: one process's layer serves one window, so the
+    // sender's pid is the only attribution there is. The socket carries
+    // `SO_PASSCRED`, the host maps the pid with the compositor's `LayerStream`
+    // binding, and a frame from an unbound pid is dropped rather than guessed
+    // at. A layer that cannot bind or never starts is not fatal here — the
+    // compositor catalog is still served — so the loop is observed, not
+    // selected on.
+    let (video_ipc, video_ipc_source) = args.v4_video_ipc();
+    let layer_socket = video_ipc.clone();
+    let capture = CaptureLoop::with_attribution(
+        video_ipc,
+        codec_id,
+        events.clone(),
+        CaptureAttribution::SenderPid,
+    );
+    // A pin that cannot match the codec this host advertises costs the layer
+    // fallback, not the compositor session: say so and keep serving rather
+    // than refuse to start a host that would otherwise work.
+    if let Err(error) = capture.startup_check() {
+        tracing::warn!(
+            socket = %layer_socket.display(),
+            source = video_ipc_source,
+            "the layer capture cannot produce the codec this host advertises: {error}"
+        );
+    }
+    tracing::info!(
+        socket = %layer_socket.display(),
+        source = video_ipc_source,
+        "reading the layer's video IPC, attributing frames by sender pid"
+    );
+    let layer_capture = tokio::spawn(async move {
+        // A bind failure here is the layer fallback being unavailable, not the
+        // host: log it so an operator sees why no layer window ever streams.
+        match capture.run().await {
+            Ok(()) => tracing::info!("the layer capture loop ended"),
+            Err(error) => tracing::warn!("the layer capture loop ended: {error:#}"),
+        }
+    });
     // The compositor's catalog socket. A missing compositor is not a failure:
     // bind creates the path and the catalog stays empty until one dials. A
     // path that exists and cannot be removed is different — silently serving an
@@ -477,6 +516,10 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
     };
     let outcome = server.run().await;
 
+    // The capture loop bound the layer's video path; stop it and remove the
+    // path it actually bound, not the default it may have overridden.
+    layer_capture.abort();
+    let _ = std::fs::remove_file(&layer_socket);
     if let Some((_, reader)) = &window {
         reader.abort();
         let _ = std::fs::remove_file(&window_socket);

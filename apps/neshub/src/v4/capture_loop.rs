@@ -7,6 +7,15 @@
 //! publishing and packetising happen in one call in the host, so a newer frame
 //! can never be packetised under an older capture event's timestamp.
 //!
+//! Plan 2B2's catalog host has the same producer but several surfaces: each
+//! window's layer runs in its own process, and the compositor names the pid in
+//! `WindowIpc::LayerStream`. A catalog host therefore builds the loop with
+//! [`CaptureAttribution::SenderPid`]: the socket carries `SO_PASSCRED`, every
+//! datagram's sender pid comes from the kernel's `SCM_CREDENTIALS`, and the
+//! frame travels as [`V4Event::LayerFrame`] for the host to attribute. The pid
+//! is never read from the payload — a capture that could name its own process
+//! could claim another window's.
+//!
 //! Two things are deliberately done here rather than in the host:
 //!
 //! * The frame sequence. The layer's IPC carries a millisecond timestamp, and
@@ -24,21 +33,72 @@
 //! the socket, the bounded queue and the keyframe retry — because the caller is
 //! the host loop, and the loop must never wait for a peer.
 
+use std::io;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use nesprotocol::v4::WindowId;
 use nesprotocol::v4::codec::{CODEC_ID_AV1, CODEC_ID_H264, CODEC_ID_H265};
 use nesprotocol::v4::media::MAX_MEDIA_PAYLOAD;
 use nesprotocol::{MSG_ENCODE_SETTINGS, MSG_IDR_REQUEST, encode_bitrate_only};
 use nessession::{CapturedFrame, EncodeError, EncodedFrame};
+use tokio::io::unix::AsyncFd;
 use tokio::net::UnixDatagram;
 use tokio::sync::mpsc;
 
-use super::capture::parse_capture;
+use super::capture::{SYNTHETIC_WINDOW, UNMAPPED_WINDOW, parse_capture, parse_capture_for};
 use super::encoded::CaptureCommands;
 use super::host::V4Event;
+
+/// The largest layer datagram read from the video socket.
+///
+/// Sized for the largest keyframe the v2 IPC carries, not for a window IPC
+/// message: the layer's video datagrams are encoded pictures, and a keyframe is
+/// hundreds of kilobytes. A datagram longer than this is refused by
+/// `parse_capture` (its declared payload length would exceed the datagram we
+/// read), not silently cut down.
+const MAX_LAYER_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+/// The control-data room one credential read reserves.
+///
+/// `SCM_CREDENTIALS` is one `cmsghdr` and one `struct ucred`. Four 64-bit words
+/// round up past that with alignment to spare; a message whose control data did
+/// not fit is refused rather than read without its sender.
+const CREDENTIAL_CONTROL_WORDS: usize = 4;
+
+/// How a captured frame is attributed to a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureAttribution {
+    /// Plan 2A: the layer captures one surface, which the host advertises as
+    /// this synthetic window. A plain `recv`: no credentials are read, because
+    /// there is nothing to distinguish.
+    Synthetic(WindowId),
+    /// Plan 2B2: the frame belongs to whichever window the compositor's
+    /// `LayerStream` binds the sending pid to. Requires `SO_PASSCRED` and
+    /// `recvmsg`; the pid comes only from `SCM_CREDENTIALS`.
+    SenderPid,
+}
+
+/// One layer frame and the process it came from.
+///
+/// The pid selects the window: the host turns it into a `WindowId` with the
+/// map the compositor's `LayerStream` messages build. `captured.window` is
+/// [`UNMAPPED_WINDOW`] here on purpose — this side has no idea which catalog
+/// window a pid supplies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerCapture {
+    /// The sending process, from the socket's `SCM_CREDENTIALS`.
+    pub pid: u32,
+    /// What capture produced.
+    pub captured: CapturedFrame,
+    /// What the layer encoded for it.
+    pub encoded: EncodedFrame,
+    /// The v4 codec id the IPC frame named.
+    pub codec_id: u16,
+}
 
 /// The IPC's encoded frame, cut into one payload per media datagram.
 ///
@@ -60,20 +120,39 @@ fn split_payload(data: &[u8]) -> Vec<Vec<u8>> {
 /// is the whole of its output.
 pub struct CaptureIngest {
     expected_codec: u16,
+    /// The window every capture names before the host sees it.
+    ///
+    /// [`SYNTHETIC_WINDOW`] in 2A; [`UNMAPPED_WINDOW`] on the pid-attributed
+    /// path, where the host replaces it with the mapped window.
+    window: WindowId,
     next_seq: u32,
     dropped_malformed: u64,
     dropped_wrong_codec: u64,
 }
 
 impl CaptureIngest {
-    /// Ingest frames the layer encoded with `expected_codec`.
+    /// Ingest frames the layer encoded with `expected_codec`, as the 2A
+    /// synthetic window.
     ///
     /// The codec is pinned rather than learned: a host that advertised H.264
     /// must not publish the AV1 bytes `nescapture` produces when nobody pinned
     /// its codec, because the client negotiated a decoder for the former.
     pub fn new(expected_codec: u16) -> Self {
+        Self::naming(expected_codec, SYNTHETIC_WINDOW)
+    }
+
+    /// Ingest frames whose window the host's pid-to-window map decides.
+    ///
+    /// The capture names [`UNMAPPED_WINDOW`]: this side knows the sender's pid,
+    /// not the window.
+    pub fn unattributed(expected_codec: u16) -> Self {
+        Self::naming(expected_codec, UNMAPPED_WINDOW)
+    }
+
+    fn naming(expected_codec: u16, window: WindowId) -> Self {
         Self {
             expected_codec,
+            window,
             next_seq: 0,
             dropped_malformed: 0,
             dropped_wrong_codec: 0,
@@ -85,14 +164,48 @@ impl CaptureIngest {
         self.expected_codec
     }
 
-    /// One datagram in, one host event or nothing out.
+    /// One datagram in, one synthetic frame event or nothing out.
+    ///
+    /// Only the 2A path produces [`V4Event::Frame`]: a frame that is attributed
+    /// by pid must travel as [`V4Event::LayerFrame`], which needs the pid this
+    /// function does not have. Use [`Self::ingest_pid`] for that path.
+    pub fn ingest(&mut self, datagram: &[u8]) -> Option<V4Event> {
+        let (captured, encoded, codec_id) = self.capture(datagram)?;
+        Some(V4Event::Frame {
+            captured,
+            encoded,
+            codec_id,
+        })
+    }
+
+    /// One datagram in, one pid-attributed layer frame or nothing out.
+    ///
+    /// `pid` is the sender the socket's `SCM_CREDENTIALS` named. It is passed in
+    /// rather than read from the datagram: the wire has no field for it and a
+    /// payload that named its own process could claim another window's frames.
+    pub fn ingest_pid(&mut self, datagram: &[u8], pid: u32) -> Option<LayerCapture> {
+        let (captured, encoded, codec_id) = self.capture(datagram)?;
+        Some(LayerCapture {
+            pid,
+            captured,
+            encoded,
+            codec_id,
+        })
+    }
+
+    /// One datagram in, one capture and its payload, or nothing.
     ///
     /// A datagram that is not a well-formed video frame is counted as malformed
     /// and produces nothing. A well-formed frame of another codec is counted
     /// separately: it is not corruption, it is a capture configured against the
     /// host, and telling the two apart is what makes the log actionable.
-    pub fn ingest(&mut self, datagram: &[u8]) -> Option<V4Event> {
-        let Some(capture) = parse_capture(datagram) else {
+    fn capture(&mut self, datagram: &[u8]) -> Option<(CapturedFrame, EncodedFrame, u16)> {
+        let capture = if self.window == SYNTHETIC_WINDOW {
+            parse_capture(datagram)
+        } else {
+            parse_capture_for(datagram, self.window)
+        };
+        let Some(capture) = capture else {
             self.dropped_malformed += 1;
             tracing::debug!(
                 bytes = datagram.len(),
@@ -125,8 +238,8 @@ impl CaptureIngest {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
 
-        Some(V4Event::Frame {
-            captured: CapturedFrame {
+        Some((
+            CapturedFrame {
                 window: capture.window,
                 seq,
                 width: capture.width,
@@ -137,12 +250,12 @@ impl CaptureIngest {
                 // duplicate a multi-hundred-kilobyte buffer per frame.
                 bytes: Vec::new(),
             },
-            encoded: EncodedFrame {
+            EncodedFrame {
                 data: split_payload(&capture.data),
                 keyframe: capture.keyframe,
             },
-            codec_id: capture.codec_id,
-        })
+            capture.codec_id,
+        ))
     }
 
     /// Frames refused because they were not well-formed IPC video.
@@ -164,19 +277,47 @@ pub struct CaptureLoop {
     video_ipc: PathBuf,
     ingest: CaptureIngest,
     events: mpsc::Sender<V4Event>,
+    attribution: CaptureAttribution,
 }
 
 impl CaptureLoop {
-    /// A loop that will read `video_ipc` and send frames for `codec_id`.
+    /// A loop that will read `video_ipc` and send frames for `codec_id` as the
+    /// 2A synthetic window.
     ///
     /// Binding happens in [`CaptureLoop::run`], so construction has no side
     /// effects; [`CaptureLoop::startup_check`] is what refuses a configuration
     /// that cannot work before the endpoint starts serving.
     pub fn new(video_ipc: PathBuf, codec_id: u16, events: mpsc::Sender<V4Event>) -> Self {
+        Self::with_attribution(
+            video_ipc,
+            codec_id,
+            events,
+            CaptureAttribution::Synthetic(SYNTHETIC_WINDOW),
+        )
+    }
+
+    /// A loop that attributes each frame the way `attribution` says.
+    ///
+    /// [`CaptureAttribution::SenderPid`] is the catalog host's: the socket is
+    /// bound with `SO_PASSCRED`, every datagram's sender comes from
+    /// `SCM_CREDENTIALS`, and the frame is a [`V4Event::LayerFrame`]. The
+    /// synthetic mode is Plan 2A's `--layer-capture` host and reads with a plain
+    /// `recv`, because one surface needs no attribution.
+    pub fn with_attribution(
+        video_ipc: PathBuf,
+        codec_id: u16,
+        events: mpsc::Sender<V4Event>,
+        attribution: CaptureAttribution,
+    ) -> Self {
+        let ingest = match attribution {
+            CaptureAttribution::Synthetic(_) => CaptureIngest::new(codec_id),
+            CaptureAttribution::SenderPid => CaptureIngest::unattributed(codec_id),
+        };
         Self {
             video_ipc,
-            ingest: CaptureIngest::new(codec_id),
+            ingest,
             events,
+            attribution,
         }
     }
 
@@ -210,7 +351,15 @@ impl CaptureLoop {
     ///
     /// Ends `Ok` when the host stops receiving: there is no one left to send
     /// to, which is a normal shutdown, not a failure.
-    pub async fn run(mut self) -> anyhow::Result<()> {
+    pub async fn run(self) -> anyhow::Result<()> {
+        match self.attribution {
+            CaptureAttribution::Synthetic(_) => self.run_synthetic().await,
+            CaptureAttribution::SenderPid => self.run_by_pid().await,
+        }
+    }
+
+    /// Plan 2A's read: one `recv`, every frame the synthetic window's.
+    async fn run_synthetic(mut self) -> anyhow::Result<()> {
         let socket = bind_video_socket(&self.video_ipc).map_err(|error| {
             anyhow::anyhow!(
                 "bind the layer video socket {}: {error}",
@@ -226,7 +375,7 @@ impl CaptureLoop {
         // Sized for the largest keyframe the v2 IPC carries. A datagram longer
         // than this is refused by `parse_capture` (its declared payload length
         // would exceed the datagram we read), not silently cut down.
-        let mut buf = vec![0u8; 2 * 1024 * 1024];
+        let mut buf = vec![0u8; MAX_LAYER_FRAME_BYTES];
         loop {
             let n = match socket.recv(&mut buf).await {
                 Ok(n) => n,
@@ -240,6 +389,52 @@ impl CaptureLoop {
             };
             if self.events.send(event).await.is_err() {
                 self.log_drops();
+                tracing::info!("v4 host is gone; stopping the layer capture loop");
+                return Ok(());
+            }
+        }
+    }
+
+    /// Plan 2B2's read: `recvmsg` with `SO_PASSCRED`, one sender per datagram.
+    ///
+    /// A datagram the kernel did not attribute has no sender this loop may
+    /// name, so it is dropped and counted; there is no fallback to a pid in the
+    /// payload, because a capture that could name itself could claim another
+    /// window's frames.
+    async fn run_by_pid(mut self) -> anyhow::Result<()> {
+        let mut reader = LayerReader::bind(&self.video_ipc).map_err(|error| {
+            anyhow::anyhow!(
+                "bind the layer video socket {} with credentials: {error}",
+                self.video_ipc.display()
+            )
+        })?;
+        tracing::info!(
+            socket = %self.video_ipc.display(),
+            codec_id = self.ingest.expected_codec(),
+            "reading the layer's video IPC, attributing frames by sender pid"
+        );
+
+        let mut buf = vec![0u8; MAX_LAYER_FRAME_BYTES];
+        loop {
+            let received = match reader.next(&mut buf).await {
+                Ok(Some(received)) => received,
+                // Already counted and logged by the reader.
+                Ok(None) => continue,
+                Err(error) => {
+                    self.log_drops();
+                    self.log_unattributed(reader.dropped_uncredentialed());
+                    return Err(error.into());
+                }
+            };
+            let (n, pid) = received;
+            // A datagram the kernel says is ours but no process sent is not a
+            // frame; parse and the codec pin still decide the rest.
+            let Some(layer) = self.ingest.ingest_pid(&buf[..n], pid) else {
+                continue;
+            };
+            if self.events.send(V4Event::LayerFrame(layer)).await.is_err() {
+                self.log_drops();
+                self.log_unattributed(reader.dropped_uncredentialed());
                 tracing::info!("v4 host is gone; stopping the layer capture loop");
                 return Ok(());
             }
@@ -261,22 +456,273 @@ impl CaptureLoop {
             );
         }
     }
+
+    /// Say how many datagrams arrived with no sender, if any did.
+    fn log_unattributed(&self, dropped: u64) {
+        if dropped > 0 {
+            tracing::info!(
+                dropped,
+                "layer capture stopped after dropping datagrams with no credentials"
+            );
+        }
+    }
+}
+
+/// The layer's video socket, read with `SO_PASSCRED` and `recvmsg`.
+///
+/// The option must be set before the socket receives anything: the kernel
+/// decides per send whether to attach `SCM_CREDENTIALS`, so a receiver that
+/// enables it late has already lost the attribution for what is queued. Binding
+/// here sets it before the path exists for any sender to dial.
+struct LayerReader {
+    socket: AsyncFd<std::os::unix::net::UnixDatagram>,
+    /// Datagrams the kernel delivered without `SCM_CREDENTIALS`.
+    ///
+    /// A counter rather than a silent skip: a sender that cannot be attributed
+    /// is a configuration the operator needs to see, and the number is the only
+    /// evidence the frames existed.
+    dropped_uncredentialed: u64,
+}
+
+impl LayerReader {
+    /// A reader on `path` that asks the kernel for every sender's credentials.
+    fn bind(path: &Path) -> io::Result<Self> {
+        Self::bind_with(path, true)
+    }
+
+    /// The same reader with `SO_PASSCRED` left unset.
+    ///
+    /// Only a socket like this can produce a real datagram with no
+    /// `SCM_CREDENTIALS`: with the option set the kernel always attaches them,
+    /// so this is the one honest way to test the drop.
+    #[cfg(test)]
+    fn bind_without_credentials(path: &Path) -> io::Result<Self> {
+        Self::bind_with(path, false)
+    }
+
+    fn bind_with(path: &Path, passcred: bool) -> io::Result<Self> {
+        let socket = bind_layer_socket(path, passcred)?;
+        Ok(Self {
+            socket: AsyncFd::new(socket)?,
+            dropped_uncredentialed: 0,
+        })
+    }
+
+    /// One datagram and its sender's pid, or `None` when the kernel named no
+    /// sender.
+    ///
+    /// `None` is counted here: the caller has nothing to attribute, and the
+    /// count is what makes the drop visible.
+    async fn next(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, u32)>> {
+        loop {
+            let mut ready = self.socket.readable().await?;
+            match recv_with_credentials(self.socket.get_ref(), buf) {
+                Ok(Some(received)) => {
+                    // Readiness stays set: a successful read does not mean the
+                    // queue is empty, and only `WouldBlock` proves it is.
+                    return Ok(Some(received));
+                }
+                Ok(None) => {
+                    self.dropped_uncredentialed += 1;
+                    tracing::debug!(
+                        dropped = self.dropped_uncredentialed,
+                        "dropping a layer capture datagram with no credentials"
+                    );
+                    return Ok(None);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    ready.clear_ready();
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn dropped_uncredentialed(&self) -> u64 {
+        self.dropped_uncredentialed
+    }
+}
+
+/// Read one datagram and the pid the kernel says sent it.
+///
+/// `Ok(None)` means the datagram carried no `SCM_CREDENTIALS`, so it names no
+/// sender. The pid is never taken from the datagram's own bytes: a payload the
+/// sender wrote can claim anything.
+fn recv_with_credentials(
+    socket: &std::os::unix::net::UnixDatagram,
+    buf: &mut [u8],
+) -> io::Result<Option<(usize, u32)>> {
+    // `u64` words, so the kernel writes `cmsghdr`s into an aligned buffer.
+    let mut control = [0u64; CREDENTIAL_CONTROL_WORDS];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let mut mhdr = libc::msghdr {
+        msg_name: std::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: &mut iov,
+        msg_iovlen: 1,
+        msg_control: control.as_mut_ptr().cast(),
+        msg_controllen: CREDENTIAL_CONTROL_WORDS * std::mem::size_of::<u64>(),
+        msg_flags: 0,
+    };
+    // SAFETY: `mhdr` names `buf` and `control`, both live across the call, and
+    // every length is exactly its buffer's length.
+    let received = unsafe {
+        libc::recvmsg(
+            socket.as_raw_fd(),
+            &mut mhdr,
+            libc::MSG_CMSG_CLOEXEC | libc::MSG_DONTWAIT,
+        )
+    };
+    if received < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let received = received as usize;
+
+    // A message whose control data did not fit cannot be trusted to name its
+    // sender: the credentials may be the part that was cut.
+    if mhdr.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Ok(None);
+    }
+    let Some(pid) = credential_pid(&mhdr) else {
+        return Ok(None);
+    };
+    // A datagram longer than `buf` is cut by this read. The returned length is
+    // already what was copied, and `parse_capture` refuses a frame whose
+    // declared payload is longer than the bytes it received, so half a picture
+    // is never attributed.
+    Ok(Some((received.min(buf.len()), pid)))
+}
+
+/// The `pid` from a datagram's `SCM_CREDENTIALS`, if the kernel delivered one.
+fn credential_pid(mhdr: &libc::msghdr) -> Option<u32> {
+    // SAFETY: `mhdr.msg_control` is the aligned buffer `recvmsg` just wrote and
+    // `msg_controllen` is what it wrote there; `CMSG_FIRSTHDR`/`CMSG_NXTHDR`
+    // walk only within those bounds.
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(mhdr) };
+    while !cmsg.is_null() {
+        // SAFETY: `cmsg` is one header inside the control buffer.
+        let header = unsafe { &*cmsg };
+        if header.cmsg_level == libc::SOL_SOCKET
+            && header.cmsg_type == libc::SCM_CREDENTIALS
+            && (header.cmsg_len as usize)
+                >= unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::ucred>() as u32) as usize }
+        {
+            // SAFETY: a kernel-written `SCM_CREDENTIALS` holds one `struct
+            // ucred` at `CMSG_DATA`; the length was checked above. The read is
+            // unaligned because the payload's alignment is the header's, not
+            // `ucred`'s.
+            let credentials =
+                unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::ucred>()) };
+            return u32::try_from(credentials.pid).ok().filter(|pid| *pid != 0);
+        }
+        // SAFETY: `mhdr` and `cmsg` are the same pair the walk started from.
+        cmsg = unsafe { libc::CMSG_NXTHDR(mhdr, cmsg) };
+    }
+    None
 }
 
 /// Bind the socket `nescapture` sends encoded frames to.
 ///
 /// A stale socket file from an earlier run is removed first: the layer dials
 /// this path, so leaving a dead one behind means frames go to a socket nobody
-/// reads. Permissions match the v2 listener (`0o666`), because the layer runs in
-/// the game's process, not the hub's user.
+/// reads.
 fn bind_video_socket(path: &Path) -> std::io::Result<UnixDatagram> {
+    UnixDatagram::from_std(bind_layer_socket(path, false)?)
+}
+
+/// Bind the layer's video socket, non-blocking and ready for either reader.
+///
+/// Permissions match the v2 listener (`0o666`), because the layer runs in the
+/// game's process, not the hub's user. The receive buffer is sized for a burst
+/// of keyframes: a full socket drops datagrams, and a dropped keyframe is a
+/// client that waits for the next one.
+///
+/// With `passcred`, `SO_PASSCRED` is set on the unbound socket, before the path
+/// exists for any layer to dial: the kernel decides per send whether to attach
+/// `SCM_CREDENTIALS`, so enabling the option after a binding could already have
+/// queued a datagram the hub can never attribute.
+fn bind_layer_socket(path: &Path, passcred: bool) -> io::Result<std::os::unix::net::UnixDatagram> {
     if path.exists() {
         let _ = std::fs::remove_file(path);
     }
-    let socket = UnixDatagram::bind(path)?;
+    let socket = std::os::unix::net::UnixDatagram::unbound()?;
+    if passcred {
+        // SAFETY: `socket` is a live unix datagram socket and the value is a
+        // `c_int` of the size `setsockopt` expects for `SO_PASSCRED`.
+        let enabled: libc::c_int = 1;
+        let set = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PASSCRED,
+                &enabled as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if set != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    bind_unix(&socket, path)?;
     let _ = std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o666));
-    crate::ipc_listener::set_recv_buffer(&socket, 4 * 1024 * 1024);
+    // SAFETY: `socket` is a live unix datagram socket and the value is a
+    // `c_int` of the size `setsockopt` expects for `SO_RCVBUF`.
+    let receive_buffer: libc::c_int = 4 * 1024 * 1024;
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            &receive_buffer as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    // Both readers drive the socket through a reactor that requires it, and
+    // both want a read that cannot block the task it runs on.
+    socket.set_nonblocking(true)?;
     Ok(socket)
+}
+
+/// Bind `socket` at `path`, the way `UnixDatagram::bind` would but on a socket
+/// this side chose: it has already been given `SO_PASSCRED`, which is what the
+/// bind must not postpone.
+fn bind_unix(socket: &std::os::unix::net::UnixDatagram, path: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: `sockaddr_un` is a plain C struct of integers and a byte array.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if bytes.is_empty() || bytes.len() >= address.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "layer video socket path {path:?} is not a unix socket path (1..{} bytes)",
+                address.sun_path.len() - 1
+            ),
+        ));
+    }
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    let offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let length = (offset + bytes.len() + 1) as libc::socklen_t;
+    // SAFETY: `socket` is a live unix datagram socket and `address` is a
+    // well-formed path of `length` bytes that lives across the call.
+    let bound = unsafe {
+        libc::bind(
+            socket.as_raw_fd(),
+            &address as *const libc::sockaddr_un as *const libc::sockaddr,
+            length,
+        )
+    };
+    if bound != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// How many times the worker tries one keyframe request.
@@ -526,6 +972,7 @@ mod tests {
     use super::super::capture::SYNTHETIC_WINDOW;
     use super::super::encoded::{CaptureFormat, PreEncodedFactory};
     use super::super::host::{V4Host, V4HostConfig};
+    use nesprotocol::v4::window_ipc::WindowIpc;
 
     fn ipc_frame(codec: u8, flags: u8, timestamp_ms: u32, data: &[u8]) -> Vec<u8> {
         nesprotocol::encode_ipc_frame(
@@ -1025,6 +1472,264 @@ mod tests {
             err.contains("av1") && err.contains("NESCAPTURE_CODEC"),
             "the failure names the setting that is wrong: {err}"
         );
+    }
+
+    // ── Attribution by sender pid ────────────────────────────────────────────
+
+    /// A catalog host, which is the only host that attributes by pid: its
+    /// catalog comes from the compositor, so no id is a synthetic layer window.
+    fn catalog_host() -> V4Host {
+        struct NoImport;
+
+        impl super::super::host::FrameImporter<super::super::compositor_import::ImportedWindow>
+            for NoImport
+        {
+            fn import(
+                &self,
+                _frame: &nesprotocol::v4::window_ipc::BufferFrame,
+                _fds: &[std::os::fd::OwnedFd],
+            ) -> Result<
+                Arc<super::super::compositor_import::ImportedWindow>,
+                super::super::compositor_import::ImportError,
+            > {
+                // These tests never import: they check pid attribution, not
+                // the buffer path.
+                Err(super::super::compositor_import::ImportError::NoPlanes)
+            }
+        }
+
+        let store = Arc::new(super::super::frame_store::CompositorFrameStore::new());
+        let factory = PreEncodedFactory::new(
+            SYNTHETIC_WINDOW,
+            CODEC_ID_H264,
+            CaptureFormat {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bit_depth: 8,
+                chroma: 0,
+            },
+            NoCommands,
+        );
+        V4Host::new_with_catalog(
+            factory,
+            store,
+            Box::new(NoImport),
+            V4HostConfig {
+                window: 0,
+                width: 0,
+                height: 0,
+                fps: 0,
+                codec_id: CODEC_ID_H264,
+            },
+        )
+    }
+
+    fn layer_capture(pid: u32, seq: u32) -> LayerCapture {
+        LayerCapture {
+            pid,
+            captured: CapturedFrame {
+                // The pid path names no window: the host's map is the authority.
+                window: 0,
+                seq,
+                width: 1920,
+                height: 1080,
+                sent_us: 0,
+                bytes: Vec::new(),
+            },
+            encoded: EncodedFrame {
+                data: vec![vec![0xA5; 4]],
+                keyframe: true,
+            },
+            codec_id: CODEC_ID_H264,
+        }
+    }
+
+    /// The layer's socket reports who sent a datagram, from the kernel. A
+    /// payload cannot name a process, so a frame with no credentials has no
+    /// sender and is dropped rather than guessed at.
+    #[tokio::test]
+    async fn a_datagram_is_attributed_to_its_sender_pid() {
+        let path =
+            std::env::temp_dir().join(format!("neshub-v4-layer-pid-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let (events, mut events_rx) = mpsc::channel(8);
+        let capture = CaptureLoop::with_attribution(
+            path.clone(),
+            CODEC_ID_H264,
+            events,
+            CaptureAttribution::SenderPid,
+        );
+        let task = tokio::spawn(capture.run());
+
+        // The layer, as the kernel sees it: this process, which is the pid the
+        // credentials must carry.
+        let sender = std::os::unix::net::UnixDatagram::unbound().expect("a sending socket");
+        let datagram = ipc_frame(CODEC_H264, FLAG_KEYFRAME, 9, b"fourteen bytes");
+        let mut sent = false;
+        for _ in 0..100 {
+            if sender.send_to(&datagram, &path).is_ok() {
+                sent = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(sent, "the loop bound its socket at {}", path.display());
+
+        let event = tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+            .await
+            .expect("a frame arrives")
+            .expect("the loop is still running");
+        let V4Event::LayerFrame(layer) = event else {
+            panic!("a sender-attributed frame is a layer frame, not a synthetic one");
+        };
+        assert_eq!(
+            layer.pid,
+            std::process::id(),
+            "the pid is the kernel's credentials pid, not anything the payload said"
+        );
+        assert_eq!(
+            layer.captured.window, 0,
+            "the capture names no window until the host maps the pid"
+        );
+        assert_eq!(layer.captured.seq, 0, "the 2A sequence is unchanged");
+        assert!(layer.encoded.keyframe);
+        assert_eq!(layer.codec_id, CODEC_ID_H264);
+
+        drop(events_rx);
+        let _ = sender.send_to(&datagram, &path);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the loop ends when its host channel does")
+            .expect("the loop task ends cleanly")
+            .expect("a closed host channel is a normal shutdown");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// No `SCM_CREDENTIALS` is not a frame from pid 0 or from a made-up pid: it
+    /// is a datagram with no sender, and it is dropped and counted.
+    ///
+    /// The receiver here is the loop's own `recvmsg` path bound without
+    /// `SO_PASSCRED`, which is the only way a real datagram can arrive without
+    /// credentials: with the option set the kernel always stamps them.
+    #[tokio::test]
+    async fn a_datagram_without_credentials_is_dropped() {
+        let path = std::env::temp_dir().join(format!(
+            "neshub-v4-layer-nocred-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut reader = LayerReader::bind_without_credentials(&path).expect("bind the reader");
+
+        let sender = std::os::unix::net::UnixDatagram::unbound().expect("a sending socket");
+        sender
+            .send_to(
+                &ipc_frame(CODEC_H264, FLAG_KEYFRAME, 3, b"unattributed"),
+                &path,
+            )
+            .expect("the reader's socket takes the datagram");
+
+        let mut buf = vec![0u8; MAX_LAYER_FRAME_BYTES];
+        let received = tokio::time::timeout(Duration::from_secs(5), reader.next(&mut buf))
+            .await
+            .expect("the reader answers")
+            .expect("a readable socket does not fail");
+        assert!(
+            received.is_none(),
+            "a datagram the kernel did not attribute names no sender"
+        );
+        assert_eq!(
+            reader.dropped_uncredentialed(),
+            1,
+            "the drop is counted, not silently forgotten"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A pid the compositor has not bound to a window names no window, so the
+    /// frame has nowhere to go. It is dropped and counted; a pid the compositor
+    /// later binds stops being a drop.
+    #[test]
+    fn a_layer_frame_for_an_unknown_pid_is_dropped() {
+        let mut host = catalog_host();
+
+        assert_eq!(host.layer_window(4242), None, "nothing is bound yet");
+        let outputs = host.handle(V4Event::LayerFrame(layer_capture(4242, 0)));
+        assert!(
+            outputs.is_empty(),
+            "an unattributable frame produces no media"
+        );
+        assert_eq!(
+            host.dropped_unknown_layer_pid(),
+            1,
+            "the unknown pid is counted"
+        );
+
+        host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 7,
+            pid: 4242,
+        }));
+        let outputs = host.handle(V4Event::LayerFrame(layer_capture(4242, 1)));
+        assert!(
+            outputs.is_empty(),
+            "no session is watching, so there is no media to send"
+        );
+        assert_eq!(
+            host.dropped_unknown_layer_pid(),
+            1,
+            "a mapped pid is not a drop"
+        );
+    }
+
+    /// `LayerStream` is the pid binding: one pid names one window, a repeat is
+    /// the same binding, and every way the compositor can retire the window
+    /// removes it. A `LayerGone` for a window that was never mapped names
+    /// nothing and is ignored.
+    #[test]
+    fn a_layer_stream_maps_pid_to_window() {
+        let mut host = catalog_host();
+
+        host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 7,
+            pid: 4242,
+        }));
+        assert_eq!(host.layer_window(4242), Some(7));
+
+        // A re-sent binding is the same binding: `LayerStream` is re-sent on
+        // every buffer request, so a repeat is expected, not a change.
+        host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 7,
+            pid: 4242,
+        }));
+        assert_eq!(host.layer_window(4242), Some(7));
+
+        // A retraction of some other window's binding is not this one.
+        host.handle(V4Event::Window(WindowIpc::LayerGone { window: 99 }));
+        assert_eq!(host.layer_window(4242), Some(7));
+
+        host.handle(V4Event::Window(WindowIpc::LayerGone { window: 7 }));
+        assert_eq!(
+            host.layer_window(4242),
+            None,
+            "LayerGone retires the window's pid binding"
+        );
+
+        // A closed window takes its binding with it.
+        host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 8,
+            pid: 500,
+        }));
+        host.handle(V4Event::Window(WindowIpc::Closed(8)));
+        assert_eq!(host.layer_window(500), None);
+
+        // A compositor restart is a new id space: no binding survives it.
+        host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: 9,
+            pid: 600,
+        }));
+        host.handle(V4Event::CompositorGone);
+        assert_eq!(host.layer_window(600), None);
     }
 
     /// The loop's socket is real, so the test drives one datagram through the
