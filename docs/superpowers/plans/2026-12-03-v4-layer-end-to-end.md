@@ -127,9 +127,17 @@ impl EncodedSlot {
     pub fn clear(&self);
 }
 
-pub struct PreEncodedFactory { /* slots, command sink, capture codec */ }
+pub struct CaptureFormat {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u16,
+    pub bit_depth: u8,
+    pub chroma: u8,
+}
+
+pub struct PreEncodedFactory { /* slots, command sink, capture codec, format */ }
 impl PreEncodedFactory {
-    pub fn new(window: WindowId, codec_id: u16, commands: impl CaptureCommands + 'static) -> Self;
+    pub fn new(window: WindowId, codec_id: u16, format: CaptureFormat, commands: impl CaptureCommands + 'static) -> Self;
     pub fn slot(&self, window: WindowId) -> Option<EncodedSlot>;
 }
 impl EncoderFactory for PreEncodedFactory { /* create */ }
@@ -140,7 +148,7 @@ pub trait CaptureCommands: Send {
 }
 ```
 
-`PreEncodedFactory::create` refuses a profile whose `codec_id` does not match the capture codec, and always refuses PyroWave in 2A. The factory stores the capture codec and command sink at construction. `EncodedSlotEncoder` holds an `awaiting_keyframe` flag: it returns no packets until the first keyframe after creation or a keyframe request.
+`PreEncodedFactory::create` refuses a profile whose `codec_id`, width, height, fps, bit_depth or chroma does not match the capture format, and always refuses PyroWave in 2A. The factory stores the capture format, codec and command sink at construction. `EncodedSlotEncoder` holds an `awaiting_keyframe` flag: it returns no packets until the first keyframe after creation or a keyframe request.
 
 - [x] **Step 1: Write failing tests**
 
@@ -254,9 +262,9 @@ Expected: FAIL.
 
 - [x] **Step 3: Implement**
 
-`V4Host::new` stores `config.codec_id`, opens the synthetic `WindowInfo` in `HostSession`, obtains the window's `EncodedSlot`, and stores the catalog. `Control` decodes an `Envelope`, calls `decode_control_message`, ignores `DecodedControl::Unknown`, and feeds `HostInput::Control`. Encode every `HostOutput::Control` with `encode_control_message` then `encode_envelope`; encode `HostOutput::Video` as the already-built datagram. `Frame { captured, encoded, codec_id }` ignores the frame when `codec_id != config.codec_id` (the layer default is AV1, so a mismatched capture must never reach a client asking for H.264); otherwise it publishes `encoded` into the slot with `captured.seq` and immediately calls `HostInput::Frame(captured)` in the same task, so the slot cannot be overwritten between event and encode. `ClientGone` calls `HostInput::ClientGone`. Never put media bytes in a control output.
+`V4Host::new` stores `config.codec_id`, opens the synthetic `WindowInfo` in `HostSession`, obtains the window's `EncodedSlot`, and stores the catalog. `Control` decodes an `Envelope`, calls `decode_control_message`, ignores `DecodedControl::Unknown`, and feeds `HostInput::Control`. Encode every `HostOutput::Control` with `encode_control_message` then `encode_envelope`; encode `HostOutput::Video` as the already-built datagram. `Frame { captured, encoded, codec_id }` ignores the frame when `codec_id != config.codec_id` or when `captured.width/height` disagree with the advertised window (a 720p layer must not be advertised as 1080p); otherwise it publishes `encoded` into the slot with `captured.seq` and immediately calls `HostInput::Frame(captured)` in the same task, so the slot cannot be overwritten between event and encode. `ClientGone` calls `HostInput::ClientGone`. Never put media bytes in a control output.
 
-The control stream is **client-opened**: the client opens one bidi stream and sends Hello immediately. The host accepts that stream; a host-opened idle stream is not visible to the peer. The frame format is `[u32 LE length][envelope]`, with `length <= MAX_CONTROL_BODY + ENVELOPE_HEADER_LEN`; implement `encode_control_frame`/`decode_control_frame` once in `crates/nesprotocol/src/v4/wire.rs` and use them from both host and client. A control-read EOF or framing error ends the session (do not silently drop the control branch). Bound each control write with a short timeout so a client that stops reading cannot freeze media; timeout ends the session. Bound `accept_bi` with a short timeout and close the connection on expiry. `V4Server::run` accepts one `ALPN_V4` connection, forwards incoming envelopes to the event loop as `V4Event::Control`, and writes `V4Output::Control`/`Video` back on the same connection.
+The control stream is **client-opened**: the client opens one bidi stream and sends Hello immediately. The host accepts that stream; a host-opened idle stream is not visible to the peer. The frame format is `[u32 LE length][envelope]`, with `length <= MAX_CONTROL_BODY + ENVELOPE_HEADER_LEN`; implement `encode_control_frame`/`decode_control_frame` once in `crates/nesprotocol/src/v4/wire.rs` and use them from both host and client. A control-read EOF or framing error ends the session (do not silently drop the control branch). Bound each control write with a short timeout so a client that stops reading cannot freeze media; timeout ends the session. Bound `accept_bi` with a short timeout and close the connection on expiry. `V4Server::run` loops on `endpoint.accept()`, not one shot. A failed QUIC handshake, a non-`ALPN_V4` connection, or a peer that drops before the control stream is accepted must close that connection and `warn!`, then return to `accept()`; none may terminate the host or the capture task. It serves one active client at a time: while a session is active, close a second connection instead of starting a second session. When the active client ends, close that connection and return to `accept()` so a reconnect does not require a hub restart. A malformed control frame that cannot be decoded must not be silently dropped: if it has a decodable envelope and `FLAG_REQUEST`, answer with `ControlMessage::Error` (and `warn!` with the kind); if even the envelope is unreadable, close that connection with a non-zero application code and `warn!`. Forward incoming envelopes to the event loop as `V4Event::Control`, and write `V4Output::Control`/`Video` back on the same connection.
 
 - [x] **Step 4: Run the tests**
 
@@ -472,6 +480,10 @@ git commit -m "feat(nesvideo): v4 one-window client mode"
 ```rust
 #[tokio::test]
 async fn one_client_receives_one_window_over_v4_iroh()
+#[tokio::test]
+async fn a_multi_datagram_frame_arrives_with_indices_and_reassembles()
+#[tokio::test]
+async fn a_client_request_keyframe_reaches_the_command_sink_once()
 ```
 
 Start a host endpoint and a client endpoint in-process. Send Hello, receive the synthetic window, select 1, receive StreamAssigned, send `V4Event::Frame` with one H.264 keyframe (the host, not the test, publishes the slot), assert the client receives exactly one frame with the same bytes and header fields and the catalog has exactly one window. Then request a bitrate update and assert only the host's command sink receives it. Assert no control envelope contains the media payload and the media datagram does not decode as a control envelope. A one-window slice cannot observe wrong-window routing at the client; assert an injected unknown-stream datagram is ignored instead of claiming frame.window proves routing.
@@ -483,7 +495,7 @@ Expected: FAIL until the host and client tasks are wired.
 
 - [x] **Step 3: Implement the in-process host/client tasks**
 
-Use real iroh endpoints bound to local addresses, the v4 control stream and datagrams. The test host uses a `TestCaptureSink` instead of a Unix socket so it can publish bytes directly; the test must send the event, not publish the slot itself. The test must fail if the client receives a payload different from the published one, if the host stops publishing the slot, if the catalog advertises more than one window, or if an unknown-stream datagram is not ignored. One synthetic window means wrong-window routing is not observable at the client; state that limitation rather than asserting frame.window as proof.
+Use real iroh endpoints bound to local addresses, the v4 control stream and datagrams. The test host uses a `TestCaptureSink` instead of a Unix socket so it can publish bytes directly; the test must send the event, not publish the slot itself. The test must fail if the client receives a payload different from the published one, if the host stops publishing the slot, if the catalog advertises more than one window, or if an unknown-stream datagram is not ignored. One synthetic window means wrong-window routing is not observable at the client; state that limitation rather than asserting frame.window as proof. The multi-datagram test publishes more than `MAX_MEDIA_PAYLOAD` bytes, asserts the client sees the expected `packet_index`/`packet_count` sequence, and feeds the datagrams through `nesvideo`'s `FrameAssembler` to prove the split/reassembly seam. The client-keyframe test sends `ClientOutput::RequestKeyframe` after subscribing and asserts the `TestCaptureSink` receives exactly one `Keyframe` beyond the subscribe-time request.
 
 - [x] **Step 4: Run the test and the workspace**
 
@@ -525,7 +537,7 @@ git commit -m "test(v4): one-window layer-capture end-to-end"
 
 - [x] **Step 1: Document the slice**
 
-State exactly what `--v4` does: layer capture only, synthetic window 1, H.264/H.265/AV1 only if the GPU encodes it, one client, no FEC, no audio, no compositor. State the v2 path is unchanged and the two modes do not interoperate.
+State exactly what `--v4` does: layer capture only, synthetic window 1, H.264 in the 2A host (H.265/AV1 are registered in the codec list but the 2A `--v4` path pins H.264 and refuses a different `NESCAPTURE_CODEC`), one client, no FEC, no audio, no compositor. State the v2 path is unchanged and the two modes do not interoperate.
 
 - [x] **Step 2: Document the known boundary**
 

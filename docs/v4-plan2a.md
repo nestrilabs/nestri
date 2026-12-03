@@ -14,9 +14,10 @@ This is the first executable slice of Nestri v4: one Vulkan-layer-captured
   one reliable bidi stream.
 - Runs `nesvideo --v4` as a single-window client, decoding through the existing
   `nesrecon` Vulkan path.
-- Carries H.264, H.265 or AV1 when the host's capture actually produces that
-  codec. The 2A manual baseline uses H.264. PyroWave is a registered v4 codec
-  id (`4`) but is refused until its v4 framing and client decode exist.
+- Carries H.264 in the 2A host. H.265 and AV1 are registered in the v4 codec
+  list, but `--v4` pins H.264 and refuses a different `NESCAPTURE_CODEC`; the
+  manual baseline uses H.264. PyroWave is a registered v4 codec id (`4`) but is
+  refused until its v4 framing and client decode exist.
 - Uses no FEC, no audio, no input, no overlay and no multi-window logic.
 
 The v2 path is unchanged. v2 and v4 do not interoperate: different ALPN, wire
