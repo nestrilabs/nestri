@@ -15,9 +15,11 @@
 //! back on the same stream before `next` returns. Media bytes never enter a
 //! control frame.
 
+use std::collections::VecDeque;
+
 use anyhow::Context;
 use iroh::Endpoint;
-use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use iroh::endpoint::{Connection, ConnectionError, ReadError, RecvStream, SendStream, presets};
 use nesprotocol::v4::control::{ClientProfile, ControlMessage};
 use nesprotocol::v4::ids::{StreamId, WindowId};
 use nesprotocol::v4::media::MediaHeader;
@@ -30,31 +32,72 @@ use tokio::sync::mpsc;
 use super::session::{ClientError, ClientInput, ClientOutput, ClientSession};
 use crate::ticket::NestriTicket;
 
+/// How many whole control frames may wait for the writer before a caller's
+/// `send`/`next` waits for room.
+const CONTROL_QUEUE: usize = 64;
+
 /// A client for one v4 session over an iroh connection.
 ///
 /// `session` is public because the presentation owns selection, reports and
 /// probes; this type owns only the wire. The endpoint is held because dropping
-/// it closes the connection, and the reader task is held so its lifetime is
-/// tied to the client rather than to a detached spawn.
+/// it closes the connection, and the reader and writer tasks are held so their
+/// lifetimes are tied to the client rather than to detached spawns.
 pub struct V4Client {
     /// The v4 state machine, exactly as `nesclient::v4` builds it.
     pub session: ClientSession,
     /// The connection the control stream and datagrams travel on.
     connection: Connection,
-    /// The write half of the one control stream.
-    control_send: SendStream,
-    /// Complete control frames, prefix included, read off the stream by the
-    /// reader task.
+    /// Whole encoded control frames waiting for the writer task.
     ///
-    /// A raw `read_exact` on the control stream is not cancel-safe: dropping it
-    /// halfway through a frame loses the stream's framing for every later
-    /// message. The reader task owns the stream, so `next` can race datagrams
-    /// against a channel receive without ever cancelling a partial frame read.
-    control_rx: mpsc::Receiver<Vec<u8>>,
+    /// `mpsc::Sender::send` is cancel-safe: a cancelled enqueue either delivers
+    /// this whole frame or nothing at all, never a prefix. No caller ever awaits
+    /// `SendStream::write_all` (which is *not* cancel-safe), so a timeout in a
+    /// presentation loop cannot tear a frame and desynchronise the host's
+    /// `[u32 LE length]` reader.
+    control_tx: mpsc::Sender<Vec<u8>>,
+    /// A write failure reported by the writer task, so `next` can return it
+    /// instead of waiting forever on a stream that is no longer being written.
+    writer_failed: mpsc::Receiver<anyhow::Error>,
+    /// What the control reader saw: a whole frame, EOF, or a failure.
+    ///
+    /// A raw `read_exact`/`read_chunk` on the control stream is driven only by
+    /// the reader task; cancelling `next` cancels a channel receive, never a
+    /// partial frame read.
+    control_rx: mpsc::Receiver<ControlItem>,
+    /// Media already produced but not yet returned, in production order.
+    ///
+    /// More than one output can come out of one input (and `send` can be given
+    /// media by mistake); queueing keeps the order instead of dropping the
+    /// extras. `next` returns these before waiting for new wire traffic.
+    pending: VecDeque<V4Event>,
+    /// Whether a clean close was already observed. Further `next` calls drain
+    /// `pending` and then report `Closed`; they do not turn the finished
+    /// session into a reader-failure error.
+    closed: bool,
     /// Kept alive for the connection's lifetime.
     _endpoint: Endpoint,
-    /// The control reader. Ends on EOF or a framing refusal.
+    /// Writes whole frames to the control stream. Ends when the queue closes or
+    /// a write fails.
+    _writer: tokio::task::JoinHandle<()>,
+    /// Reads control frames. Ends with [`ControlItem::Eof`] or
+    /// [`ControlItem::Failed`], never silently.
     _reader: tokio::task::JoinHandle<()>,
+}
+
+/// One item from the control reader.
+///
+/// The terminal items are distinct on purpose: a clean EOF is a session that
+/// ended, a failure is a session that broke, and [`V4Client::next`] must not
+/// report the second as the first.
+#[derive(Debug)]
+enum ControlItem {
+    /// One complete control frame, `[u32 LE length]` prefix included.
+    Frame(Vec<u8>),
+    /// The host finished its side of the control stream (or closed the
+    /// connection cleanly).
+    Eof,
+    /// The stream was reset, the framing was lost, or the read failed.
+    Failed(anyhow::Error),
 }
 
 /// One thing the presentation receives from [`V4Client::next`].
@@ -115,85 +158,134 @@ impl V4Client {
 
         // The handshake is the first frame on the stream: the host accepts the
         // stream only once its first byte arrives, and refuses any subscription
-        // that precedes an accepted hello.
+        // that precedes an accepted hello. It is written here, before the
+        // writer task exists, so `connect` returning is proof the host can see
+        // the stream. If `connect` is cancelled during this one write the
+        // client is never constructed and the stream is discarded with it.
         let mut session = ClientSession::new(profile);
-        let hello = session.hello();
-        debug_assert_eq!(hello.len(), 1, "a new session greets exactly once");
-        write_control_outputs(&mut control_send, hello)
+        let hello = session
+            .hello()
+            .into_iter()
+            .next()
+            .context("a new session must greet the host")?;
+        let hello = control_message(&hello).context("the hello is a control message")?;
+        let hello = frame_for(&hello)?;
+        control_send
+            .write_all(&hello)
             .await
             .context("could not send the v4 hello")?;
 
-        let (frame_tx, control_rx) = mpsc::channel(64);
-        let reader = tokio::spawn(read_control_stream(control_recv, frame_tx));
+        let (frame_tx, frame_rx) = mpsc::channel(CONTROL_QUEUE);
+        let (writer_failed_tx, writer_failed) = mpsc::channel(1);
+        let writer = tokio::spawn(write_control_stream(
+            control_send,
+            frame_rx,
+            writer_failed_tx,
+        ));
+        let (item_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
+        let reader = tokio::spawn(read_control_stream(control_recv, item_tx));
 
         Ok(Self {
             session,
             connection,
-            control_send,
+            control_tx: frame_tx,
+            writer_failed,
             control_rx,
+            pending: VecDeque::new(),
+            closed: false,
             _endpoint: endpoint,
+            _writer: writer,
             _reader: reader,
         })
     }
 
     /// Send control messages produced by the session.
     ///
-    /// Each output becomes one envelope and one length-prefixed frame. A media
-    /// output is refused: media leaves the client through datagrams, never on
-    /// the reliable stream.
+    /// Each control output becomes one envelope and one length-prefixed frame,
+    /// which is enqueued whole for the writer task. This never awaits a socket
+    /// write, so cancelling it cannot tear a frame; it either enqueues a whole
+    /// frame or none. A media output is kept, in order, for [`Self::next`] to
+    /// return rather than being written to the control stream or dropped.
     pub async fn send(&mut self, outputs: Vec<ClientOutput>) -> anyhow::Result<()> {
-        write_control_outputs(&mut self.control_send, outputs).await
+        let (control, media) = partition_outputs(outputs);
+        self.pending.extend(media);
+        enqueue_control(&self.control_tx, control).await
     }
 
     /// Wait for the next thing the presentation should show.
     ///
-    /// Reads one control frame or one datagram, whichever arrives first. A
-    /// control message is handed to the session and any control it answers with
-    /// is written before the wait resumes. A datagram is handed to the session
-    /// as [`ClientInput::MediaDatagram`], and only its `Frame`/`Audio` output is
-    /// returned. EOF on the control stream is [`V4Event::Closed`].
+    /// Reads one control item or one datagram, whichever arrives first. A
+    /// control frame is handed to the session; any control it answers with is
+    /// enqueued for the writer and any media it produces is queued. A datagram
+    /// is handed over as [`ClientInput::MediaDatagram`] and its media queued.
+    /// Queued media is returned in order, one event per call.
+    ///
+    /// Cancelling `next` is safe: it cancels a channel receive or a datagram
+    /// read, never a socket write or a partial frame read. The only bytes that
+    /// cross into the stream are whole frames already owned by the writer task.
+    ///
+    /// # Errors
+    ///
+    /// A reset connection, a lost control framing, a control read failure, or a
+    /// stopped control writer. A clean EOF or application close is
+    /// [`V4Event::Closed`], never an error.
     pub async fn next(&mut self) -> anyhow::Result<V4Event> {
         let Self {
             session,
             connection,
-            control_send,
+            control_tx,
+            writer_failed,
             control_rx,
+            pending,
+            closed,
             ..
         } = self;
         loop {
+            if let Some(event) = ready_event(pending, *closed) {
+                return Ok(event);
+            }
             tokio::select! {
-                frame = control_rx.recv() => {
-                    let Some(frame) = frame else {
-                        // The reader ends on EOF or a framing refusal. Either
-                        // way no further control can arrive, and a media
-                        // session without its control half is stuck rather
-                        // than degraded.
-                        return Ok(V4Event::Closed);
+                failure = writer_failed.recv() => {
+                    return Err(failure.unwrap_or_else(|| {
+                        anyhow::anyhow!("the v4 control writer stopped")
+                    }));
+                }
+                item = control_rx.recv() => {
+                    let Some(item) = item else {
+                        return Err(anyhow::anyhow!(
+                            "the v4 control reader stopped without reporting EOF or a failure"
+                        ));
                     };
-                    // One envelope, prefix stripped by the shared decoder: the
-                    // session decodes the envelope itself, exactly as the
-                    // host's control reader does on its side.
-                    let outputs = accept_control_frame(session, &frame)?;
-                    // The session answers some catalog events (a selected
-                    // window opening) with control of its own. Those bytes have
-                    // to reach the host before the next wait, or the window
-                    // never gets a stream.
-                    write_control_outputs(control_send, outputs).await?;
+                    if let Some(event) =
+                        step_control(session, control_tx, pending, item).await?
+                    {
+                        if event == V4Event::Closed {
+                            *closed = true;
+                        }
+                        return Ok(event);
+                    }
                 }
                 datagram = connection.read_datagram() => {
-                    let datagram = match datagram {
-                        Ok(datagram) => datagram,
-                        // A closed connection is the end of the session, not a
-                        // transport error: buffered control has already been
-                        // drained by the channel before this branch sees the
-                        // close, and the reader reports EOF on its own.
-                        Err(error) => {
-                            tracing::debug!(%error, "v4 datagram read ended");
-                            return Ok(V4Event::Closed);
+                    match datagram {
+                        Ok(datagram) => {
+                            let outputs =
+                                session.handle(ClientInput::MediaDatagram(datagram.to_vec()))?;
+                            let (_, media) = partition_outputs(outputs);
+                            debug_assert!(
+                                media.len() <= 1,
+                                "one datagram carries at most one media output"
+                            );
+                            pending.extend(media);
                         }
-                    };
-                    if let Some(event) = media_event(session, datagram.to_vec())? {
-                        return Ok(event);
+                        Err(error) if is_clean_close(&error) => {
+                            // Drain frames the reader already had, so a frame
+                            // that beat the close is not lost to the race, and
+                            // queue any media they produce before Closed.
+                            let event = finish_clean_close(session, control_rx, pending).await?;
+                            *closed = true;
+                            return Ok(event);
+                        }
+                        Err(error) => return Err(anyhow::Error::new(error)),
                     }
                 }
             }
@@ -291,67 +383,185 @@ fn drain_control_frames(buffer: &mut Vec<u8>) -> Result<Vec<Vec<u8>>, WireError>
     Ok(frames)
 }
 
-/// Hand one media datagram to the session and return its media event.
+/// The next already-known event: queued media first, then `Closed` once a
+/// clean close was observed. `None` means the caller must wait for the wire.
 ///
-/// The datagram travels as [`ClientInput::MediaDatagram`], so the session does
-/// the reassembly routing, the FEC-extension consistency check and the
-/// per-stream counters. Only `Frame`/`Audio` can come back from a datagram.
-fn media_event(
-    session: &mut ClientSession,
-    datagram: Vec<u8>,
-) -> Result<Option<V4Event>, ClientError> {
-    let outputs = session.handle(ClientInput::MediaDatagram(datagram))?;
-    Ok(outputs.into_iter().find_map(event_from))
+/// Sticky on purpose: once `closed` is set, every later call keeps reporting
+/// `Closed` after draining `pending`. Without it, a close that returned one
+/// queued event would make the next call see a closed reader channel and turn a
+/// finished session into a spurious error.
+fn ready_event(pending: &mut VecDeque<V4Event>, closed: bool) -> Option<V4Event> {
+    if let Some(event) = pending.pop_front() {
+        return Some(event);
+    }
+    closed.then_some(V4Event::Closed)
 }
 
-/// The presentation event for one session output, if it is media.
-fn event_from(output: ClientOutput) -> Option<V4Event> {
-    match output {
-        ClientOutput::Frame {
-            window,
-            stream,
-            header,
-            extensions,
-            data,
-        } => Some(V4Event::Frame {
-            window,
-            stream,
-            header,
-            extensions,
-            data,
-        }),
-        ClientOutput::Audio {
-            stream,
-            header,
-            extensions,
-            data,
-        } => Some(V4Event::Audio {
-            stream,
-            header,
-            extensions,
-            data,
-        }),
-        _ => None,
+/// Split session outputs into the control to write and the media to show,
+/// preserving order within each kind.
+///
+/// Nothing is dropped: a second media output stays in the list, and a media
+/// output never becomes a control message. The two paths are disjoint by
+/// construction.
+fn partition_outputs(outputs: Vec<ClientOutput>) -> (Vec<ControlMessage>, Vec<V4Event>) {
+    let mut control = Vec::new();
+    let mut media = Vec::new();
+    for output in outputs {
+        match output {
+            ClientOutput::Frame {
+                window,
+                stream,
+                header,
+                extensions,
+                data,
+            } => media.push(V4Event::Frame {
+                window,
+                stream,
+                header,
+                extensions,
+                data,
+            }),
+            ClientOutput::Audio {
+                stream,
+                header,
+                extensions,
+                data,
+            } => media.push(V4Event::Audio {
+                stream,
+                header,
+                extensions,
+                data,
+            }),
+            other => control.push(
+                control_message(&other).expect("every non-media output maps to a control message"),
+            ),
+        }
+    }
+    (control, media)
+}
+
+/// Encode and enqueue whole control frames for the writer task.
+///
+/// The queue carries complete `[u32 LE length][envelope]` frames only. An
+/// `mpsc::Sender::send` that is cancelled delivers no frame at all, so a caller
+/// timeout can lose a message but can never leave half a frame on the stream.
+async fn enqueue_control(
+    control_tx: &mpsc::Sender<Vec<u8>>,
+    messages: Vec<ControlMessage>,
+) -> anyhow::Result<()> {
+    for message in messages {
+        let frame = frame_for(&message)?;
+        control_tx
+            .send(frame)
+            .await
+            .map_err(|_| anyhow::anyhow!("the v4 control writer has stopped"))?;
+    }
+    Ok(())
+}
+
+/// Apply one control item. `Some(event)` ends the wait, `None` means keep
+/// waiting; a failure is an error, and EOF is `Closed` (never an error).
+async fn step_control(
+    session: &mut ClientSession,
+    control_tx: &mpsc::Sender<Vec<u8>>,
+    pending: &mut VecDeque<V4Event>,
+    item: ControlItem,
+) -> anyhow::Result<Option<V4Event>> {
+    match item {
+        ControlItem::Frame(frame) => {
+            let outputs = accept_control_frame(session, &frame)?;
+            let (control, media) = partition_outputs(outputs);
+            pending.extend(media);
+            enqueue_control(control_tx, control).await?;
+            Ok(None)
+        }
+        ControlItem::Eof => Ok(Some(V4Event::Closed)),
+        ControlItem::Failed(error) => Err(error),
     }
 }
 
-/// Read control frames off the stream into `frames` until EOF or a refusal.
+/// Whether a datagram-read failure is a clean end of the connection.
+///
+/// The host closing the connection on purpose (`ApplicationClosed`) or this
+/// side having closed it (`LocallyClosed`) is the session ending. A reset, a
+/// timeout, a transport/protocol error or an automatic connection close is not:
+/// those are reported as errors instead of being disguised as a clean close.
+fn is_clean_close(error: &ConnectionError) -> bool {
+    matches!(
+        error,
+        ConnectionError::ApplicationClosed(_) | ConnectionError::LocallyClosed
+    )
+}
+
+/// Classify a control-stream read failure into the reader's terminal item.
+///
+/// EOF travels as [`ControlItem::Eof`]. A connection lost to a clean
+/// application close is EOF too. A stream reset, a closed stream, a timeout, a
+/// transport error or a rejected 0-RTT stream is [`ControlItem::Failed`].
+fn control_stream_end(error: ReadError) -> ControlItem {
+    match error {
+        ReadError::ConnectionLost(ConnectionError::ApplicationClosed(_))
+        | ReadError::ConnectionLost(ConnectionError::LocallyClosed) => ControlItem::Eof,
+        other => ControlItem::Failed(anyhow::Error::new(other)),
+    }
+}
+
+/// Drain the control items already queued when the datagram path closed
+/// cleanly, then end.
+///
+/// The close and the control frames that preceded it race, so returning
+/// `Closed` without looking would drop a frame nondeterministically depending
+/// on which future `select!` polled first. Here every frame the reader already
+/// handed over is applied, its media queued, and only then `Closed` is
+/// returned. Control those frames ask for is not enqueued: the host has closed
+/// the connection and cannot act on it.
+async fn finish_clean_close(
+    session: &mut ClientSession,
+    control_rx: &mut mpsc::Receiver<ControlItem>,
+    pending: &mut VecDeque<V4Event>,
+) -> anyhow::Result<V4Event> {
+    loop {
+        match control_rx.recv().await {
+            Some(ControlItem::Frame(frame)) => {
+                let outputs = accept_control_frame(session, &frame)?;
+                let (control, media) = partition_outputs(outputs);
+                if !control.is_empty() {
+                    tracing::debug!(
+                        messages = control.len(),
+                        "dropping control produced after the host closed the connection"
+                    );
+                }
+                pending.extend(media);
+            }
+            Some(ControlItem::Eof) => {
+                return Ok(pending.pop_front().unwrap_or(V4Event::Closed));
+            }
+            Some(ControlItem::Failed(error)) => return Err(error),
+            None => {
+                return Err(anyhow::anyhow!(
+                    "the v4 control reader stopped without reporting EOF or a failure"
+                ));
+            }
+        }
+    }
+}
+
+/// Read control frames off the stream into `items` until EOF or a failure.
 ///
 /// The buffer is the whole point: a read may stop anywhere inside a frame, and
 /// the frame's prefix is only trusted once its four bytes are all here. A frame
 /// is sent whole, prefix included, so `next` never has to deal with a partial
-/// one.
-async fn read_control_stream(mut recv: RecvStream, frames: mpsc::Sender<Vec<u8>>) {
+/// one. Every exit sends exactly one terminal item: [`ControlItem::Eof`] for a
+/// clean end, [`ControlItem::Failed`] for a reset, a closed stream, a read
+/// error or a lost framing.
+async fn read_control_stream(mut recv: RecvStream, items: mpsc::Sender<ControlItem>) {
     let mut buffer = Vec::new();
-    loop {
+    let end = loop {
         let chunk = match recv.read_chunk(MAX_CONTROL_FRAME_LEN).await {
             Ok(Some(chunk)) => chunk,
             // EOF: the host finished its side of the control stream.
-            Ok(None) => return,
-            Err(error) => {
-                tracing::debug!(%error, "v4 control stream read ended");
-                return;
-            }
+            Ok(None) => break ControlItem::Eof,
+            Err(error) => break control_stream_end(error),
         };
         buffer.extend_from_slice(&chunk);
 
@@ -362,37 +572,51 @@ async fn read_control_stream(mut recv: RecvStream, frames: mpsc::Sender<Vec<u8>>
                 // boundaries: the next prefix would be read at the wrong byte,
                 // so the session cannot continue on this stream.
                 tracing::warn!(%error, "v4 control framing lost; ending the session");
-                return;
+                break ControlItem::Failed(anyhow::Error::new(error));
             }
         };
         for frame in drained {
-            if frames.send(frame).await.is_err() {
+            if items.send(ControlItem::Frame(frame)).await.is_err() {
                 return;
             }
         }
-    }
+    };
+    // The receiver is gone only if the client was dropped; sending the terminal
+    // item then fails, which is fine.
+    let _ = items.send(end).await;
 }
 
-/// Write every control output as one frame.
-async fn write_control_outputs(
-    send: &mut SendStream,
-    outputs: Vec<ClientOutput>,
-) -> anyhow::Result<()> {
-    for output in outputs {
-        let message = control_message(&output).ok_or_else(|| {
-            anyhow::anyhow!("a media output belongs on a datagram, not the control stream")
-        })?;
-        let frame = frame_for(&message)?;
-        send.write_all(&frame)
-            .await
-            .context("the v4 control stream write failed")?;
+/// Write whole frames to the control stream until the queue closes.
+///
+/// This is the only code that touches `SendStream::write_all`. A caller's
+/// cancelled `send`/`next` never reaches it, so a frame is written from its
+/// first prefix byte to its last envelope byte with no cancellation point in
+/// between. A write failure is reported once, then the task ends so senders
+/// fail instead of queueing into a dead stream.
+async fn write_control_stream(
+    mut send: SendStream,
+    mut frames: mpsc::Receiver<Vec<u8>>,
+    failed: mpsc::Sender<anyhow::Error>,
+) {
+    while let Some(frame) = frames.recv().await {
+        if let Err(error) = send.write_all(&frame).await {
+            tracing::warn!(%error, "v4 control stream write failed");
+            let _ = failed
+                .send(anyhow::Error::new(error).context("the v4 control stream write failed"))
+                .await;
+            return;
+        }
     }
-    Ok(())
+    let _ = send.finish();
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use bytes::Bytes;
+    use iroh::endpoint::{ApplicationClose, VarInt};
     use nesprotocol::v4::clock::ClockProbe;
     use nesprotocol::v4::control::{
         AUDIO_LAYOUT_STEREO, CaptureSources, DecodedControl, WindowInfo, WindowRole,
@@ -542,6 +766,15 @@ mod tests {
             feed(session, message).is_empty(),
             "metadata control emits no output"
         );
+    }
+
+    /// Apply one datagram exactly as `next` does and return the media it
+    /// produced, in order.
+    fn media_events(session: &mut ClientSession, datagram: Vec<u8>) -> Vec<V4Event> {
+        let outputs = session
+            .handle(ClientInput::MediaDatagram(datagram))
+            .expect("a well-formed datagram never ends the session");
+        partition_outputs(outputs).1
     }
 
     #[test]
@@ -773,9 +1006,9 @@ mod tests {
         datagram.extend_from_slice(&extensions);
         datagram.extend_from_slice(b"encoded frame bytes");
 
-        let event = media_event(&mut session, datagram)
-            .expect("a well-formed datagram never ends the session")
-            .expect("an assigned video stream produces a frame");
+        let events = media_events(&mut session, datagram);
+        assert_eq!(events.len(), 1, "one datagram, one media event");
+        let event = events.into_iter().next().expect("an assigned stream");
         match event {
             V4Event::Frame {
                 window,
@@ -814,10 +1047,260 @@ mod tests {
                 ..header
             },
         );
-        assert_eq!(
-            media_event(&mut session, stray).expect("a stray datagram is not an error"),
-            None
+        assert!(
+            media_events(&mut session, stray).is_empty(),
+            "a stray datagram produces no event"
         );
         assert_eq!(session.ignored_media_datagrams(), 1);
+    }
+
+    /// A clean close and a broken stream are different outcomes, not two
+    /// spellings of `Closed`.
+    #[test]
+    fn a_clean_close_is_closed_and_a_reset_is_an_error() {
+        let clean = ConnectionError::ApplicationClosed(ApplicationClose {
+            error_code: VarInt::from_u32(0),
+            reason: Bytes::from_static(b"done"),
+        });
+        assert!(is_clean_close(&clean), "the host closed on purpose");
+        assert!(
+            is_clean_close(&ConnectionError::LocallyClosed),
+            "this side closed on purpose"
+        );
+        assert!(
+            !is_clean_close(&ConnectionError::Reset),
+            "a reset is a break"
+        );
+        assert!(
+            !is_clean_close(&ConnectionError::TimedOut),
+            "a timeout is a break"
+        );
+
+        assert!(
+            matches!(
+                control_stream_end(ReadError::ConnectionLost(clean)),
+                ControlItem::Eof
+            ),
+            "a clean application close ends the control stream"
+        );
+        match control_stream_end(ReadError::Reset(VarInt::from_u32(7))) {
+            ControlItem::Failed(error) => assert!(error.to_string().contains("reset")),
+            other => panic!("a stream reset must be a failure, got {other:?}"),
+        }
+        assert!(
+            matches!(
+                control_stream_end(ReadError::ClosedStream),
+                ControlItem::Failed(_)
+            ),
+            "a closed stream is not an EOF"
+        );
+    }
+
+    /// The decision step `next` uses: EOF is `Closed`, a failure is `Err`.
+    #[tokio::test]
+    async fn eof_is_closed_and_a_reader_failure_is_an_error() {
+        let mut session = ClientSession::new(profile());
+        let (tx, _rx) = mpsc::channel(4);
+        let mut pending = VecDeque::new();
+
+        assert_eq!(
+            step_control(&mut session, &tx, &mut pending, ControlItem::Eof)
+                .await
+                .expect("EOF is not an error"),
+            Some(V4Event::Closed)
+        );
+        assert!(pending.is_empty());
+
+        let error = step_control(
+            &mut session,
+            &tx,
+            &mut pending,
+            ControlItem::Failed(anyhow::anyhow!("control framing lost")),
+        )
+        .await
+        .expect_err("a reader failure is an error, not a close");
+        assert!(error.to_string().contains("control framing lost"));
+    }
+
+    /// A frame's control response is enqueued whole for the writer; nothing in
+    /// `next` touches the stream.
+    #[tokio::test]
+    async fn a_control_frame_is_written_through_the_queue_not_the_stream() {
+        let mut session = ClientSession::new(profile());
+        assert!(session.select(7).is_empty(), "the window is not open yet");
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut pending = VecDeque::new();
+        let frame = frame_for(&ControlMessage::WindowOpened(window(7))).expect("one frame");
+
+        assert_eq!(
+            step_control(&mut session, &tx, &mut pending, ControlItem::Frame(frame))
+                .await
+                .expect("a whole frame is accepted"),
+            None
+        );
+        assert!(pending.is_empty(), "catalog metadata produces no media");
+
+        let queued = rx.try_recv().expect("the subscribe was enqueued");
+        let (envelope_bytes, consumed) =
+            decode_control_frame(&queued).expect("a whole frame, never a prefix");
+        assert_eq!(consumed, queued.len());
+        match decode_control_message(&decode_envelope(envelope_bytes).expect("an envelope"))
+            .expect("a known message")
+        {
+            DecodedControl::Message(ControlMessage::Subscribe { window: 7, .. }) => {}
+            other => panic!("expected the subscribe, got {other:?}"),
+        }
+    }
+
+    /// One input can produce several outputs; the partition keeps every media
+    /// event in order and never turns one into a control message.
+    #[test]
+    fn outputs_are_partitioned_without_dropping_media_or_mixing_kinds() {
+        let outputs = vec![
+            frame_output(),
+            ClientOutput::Unsubscribe { window: 7 },
+            audio_output(),
+            ClientOutput::BitrateUpdate {
+                window: 7,
+                kbps: 1_000,
+            },
+        ];
+
+        let (control, media) = partition_outputs(outputs);
+        assert_eq!(control.len(), 2, "both control outputs are kept");
+        assert!(matches!(
+            control[0],
+            ControlMessage::Unsubscribe { window: 7 }
+        ));
+        assert!(matches!(
+            control[1],
+            ControlMessage::BitrateUpdate {
+                window: 7,
+                bitrate_kbps: 1_000
+            }
+        ));
+        assert_eq!(media.len(), 2, "both media outputs are kept, in order");
+        assert!(matches!(
+            media[0],
+            V4Event::Frame {
+                window: 7,
+                stream: 9,
+                ..
+            }
+        ));
+        assert!(matches!(media[1], V4Event::Audio { stream: 11, .. }));
+    }
+
+    /// A clean datagram close drains the control frames the reader already
+    /// queued, so the outcome does not depend on which select branch won.
+    #[tokio::test]
+    async fn queued_control_frames_are_drained_before_closed() {
+        let mut session = ClientSession::new(profile());
+        let (tx, mut rx) = mpsc::channel(4);
+        let frame = frame_for(&ControlMessage::WindowOpened(window(7))).expect("one frame");
+        tx.send(ControlItem::Frame(frame)).await.expect("queued");
+        tx.send(ControlItem::Eof).await.expect("queued");
+        drop(tx);
+
+        let mut pending: VecDeque<V4Event> = partition_outputs(vec![audio_output()]).1.into();
+
+        assert_eq!(
+            finish_clean_close(&mut session, &mut rx, &mut pending)
+                .await
+                .expect("a clean close is not an error"),
+            partition_outputs(vec![audio_output()])
+                .1
+                .into_iter()
+                .next()
+                .expect("one audio event"),
+            "media queued before the close is returned before Closed"
+        );
+        assert!(
+            session.catalog().contains(7),
+            "the frame that beat the close was applied"
+        );
+    }
+
+    /// A failure while draining is still a failure.
+    #[tokio::test]
+    async fn a_failure_while_draining_is_an_error() {
+        let mut session = ClientSession::new(profile());
+        let (tx, mut rx) = mpsc::channel(2);
+        tx.send(ControlItem::Failed(anyhow::anyhow!("stream reset")))
+            .await
+            .expect("queued");
+        drop(tx);
+        let mut pending = VecDeque::new();
+
+        let error = finish_clean_close(&mut session, &mut rx, &mut pending)
+            .await
+            .expect_err("a reset during the drain is not a clean close");
+        assert!(error.to_string().contains("stream reset"));
+    }
+
+    /// A dead writer is reported as an error rather than queueing into it.
+    #[tokio::test]
+    async fn a_stopped_writer_is_an_error() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let error = enqueue_control(&tx, vec![ControlMessage::Unsubscribe { window: 7 }])
+            .await
+            .expect_err("no writer, no send");
+        assert!(error.to_string().contains("writer"));
+    }
+
+    /// Cancelling an enqueue leaves the queue with whole frames only: the frame
+    /// that was already there decodes start to finish, and the cancelled one is
+    /// absent rather than half-written.
+    #[tokio::test]
+    async fn a_cancelled_enqueue_cannot_tear_a_frame() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let first = frame_for(&ControlMessage::Unsubscribe { window: 7 }).expect("one frame");
+        let first_len = first.len();
+        tx.send(first).await.expect("the queue is empty");
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            enqueue_control(
+                &tx,
+                vec![ControlMessage::Subscribe {
+                    window: 7,
+                    profile: profile(),
+                }],
+            ),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the second enqueue waits for room");
+
+        let queued = rx.try_recv().expect("the first frame is still queued");
+        assert_eq!(queued.len(), first_len);
+        let (_, consumed) = decode_control_frame(&queued).expect("a whole frame");
+        assert_eq!(consumed, queued.len(), "no torn prefix");
+    }
+
+    /// Once a clean close is observed, queued media is returned first and every
+    /// later call is `Closed` — not a spurious reader-channel error.
+    #[test]
+    fn pending_media_precedes_closed_and_closed_is_sticky() {
+        let mut pending = VecDeque::new();
+        assert_eq!(ready_event(&mut pending, false), None);
+
+        let frame = partition_outputs(vec![frame_output()])
+            .1
+            .pop()
+            .expect("one frame event");
+        pending.push_back(frame.clone());
+        assert_eq!(ready_event(&mut pending, true), Some(frame));
+        assert_eq!(ready_event(&mut pending, true), Some(V4Event::Closed));
+        assert_eq!(
+            ready_event(&mut pending, true),
+            Some(V4Event::Closed),
+            "a finished session stays finished"
+        );
+        assert_eq!(
+            ready_event(&mut pending, false),
+            None,
+            "without a close the caller waits for the wire"
+        );
     }
 }
