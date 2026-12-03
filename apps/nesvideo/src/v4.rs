@@ -650,23 +650,19 @@ fn refusal_close_message(
     refusal_closes_window(Some(status), selected).then(|| status.message.clone())
 }
 
-/// Notice a refusal the session has not reported before.
+/// Notice the next refusal the session has not yet consumed.
 ///
 /// Returns the message when the refusal ends the window, so the caller can log
 /// it as the reason; a refusal that leaves the route alone is logged here and
-/// `None` is returned. `seen` is the previous value, so an unchanged status is
-/// not reported again on every poll.
+/// `None` is returned. The status is taken, not read: a poll with no new
+/// refusal does nothing, so a sticky `CAPTURE_UNAVAILABLE` cannot suspend the
+/// subscription again after the source has returned.
 ///
 /// `CAPTURE_UNAVAILABLE` is special: the host has already retired its session,
 /// so the local subscription is dropped while selection intent survives. The
 /// next `WindowChanged` or `WindowOpened` for that id asks for it again.
-fn notice_refusal(
-    session: &mut ClientSession,
-    seen: &mut Option<HostRefusal>,
-    selected: Option<WindowId>,
-) -> Option<String> {
-    let status = session.last_status().cloned()?;
-    let unchanged = seen.as_ref().is_some_and(|previous| previous == &status);
+fn notice_refusal(session: &mut ClientSession, selected: Option<WindowId>) -> Option<String> {
+    let status = session.take_status()?;
     if status.refusal.code() == CAPTURE_UNAVAILABLE {
         if let Some(window) = selected
             && session.suspend_subscription(window)
@@ -678,21 +674,15 @@ fn notice_refusal(
                  until the next catalog change"
             );
         }
-        if !unchanged {
-            *seen = Some(status);
-        }
         return None;
     }
     let message = refusal_close_message(Some(&status), selected);
-    if !unchanged {
-        *seen = Some(status.clone());
-        if message.is_none() {
-            tracing::warn!(
-                code = status.refusal.code(),
-                message = %status.message,
-                "the v4 host refused a request; the stream is unaffected"
-            );
-        }
+    if message.is_none() {
+        tracing::warn!(
+            code = status.refusal.code(),
+            message = %status.message,
+            "the v4 host refused a request; the stream is unaffected"
+        );
     }
     message
 }
@@ -1085,7 +1075,6 @@ async fn run_session(
         Ok(selected) => selected,
         Err(error) => exit_selection_error(error),
     };
-    let mut last_status: Option<HostRefusal> = None;
 
     // Selection is intent, not a round trip: the streaming catalog has already
     // been read, so the core emits the subscribe immediately. Log success only
@@ -1114,7 +1103,7 @@ async fn run_session(
             "the host's catalog has no primary window; leaving the window open without a subscription"
         ),
     }
-    if let Some(message) = notice_refusal(&mut client.session, &mut last_status, selected) {
+    if let Some(message) = notice_refusal(&mut client.session, selected) {
         tracing::error!(
             message = %message,
             "the v4 host refused the subscription; closing the window"
@@ -1124,11 +1113,9 @@ async fn run_session(
         return;
     }
 
-    // A refusal is a status, not an event: the transport applies it while
-    // `next` is waiting for media, and the host keeps the connection open. A
-    // poll is the only way to notice it without waiting for frames that will
-    // never come. This tick changes no rate, FEC or profile decision; it only
-    // observes the session's own last status.
+    // A refusal is consumed once by `notice_refusal`; a later poll with no new
+    // refusal does nothing. The tick changes no rate, FEC or profile decision;
+    // it only observes the session's own next status.
     let mut status_tick = tokio::time::interval(Duration::from_millis(100));
     status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first tick completes immediately; consume it before waiting.
@@ -1155,7 +1142,7 @@ async fn run_session(
         }
         tokio::select! {
             _ = status_tick.tick() => {
-                if let Some(message) = notice_refusal(&mut client.session, &mut last_status, selected) {
+                if let Some(message) = notice_refusal(&mut client.session, selected) {
                     tracing::error!(
                         message = %message,
                         "the v4 host refused the window; closing"
@@ -1181,7 +1168,7 @@ async fn run_session(
                     tracing::warn!("v4 keyframe request: {error:#}");
                     break 'session;
                 }
-                if let Some(message) = notice_refusal(&mut client.session, &mut last_status, selected) {
+                if let Some(message) = notice_refusal(&mut client.session, selected) {
                     tracing::error!(
                         message = %message,
                         "the v4 host refused the window; closing"
@@ -1190,7 +1177,7 @@ async fn run_session(
                 }
             }
             event = client.next() => {
-                if let Some(message) = notice_refusal(&mut client.session, &mut last_status, selected) {
+                if let Some(message) = notice_refusal(&mut client.session, selected) {
                     tracing::error!(
                         message = %message,
                         "the v4 host refused the window; closing"
@@ -1270,6 +1257,10 @@ async fn run_session(
                                 client.session.catalog().iter().cloned().collect();
                             let current = client.session.profile().clone();
                             if current.width != info.width || current.height != info.height {
+                                // Drop the old local subscription before the
+                                // rebuild: no Subscribe may be sent at the old
+                                // profile after this event.
+                                client.session.suspend_subscription(info.id);
                                 match activate_window(
                                     &mut client.session,
                                     &catalog,
@@ -1293,7 +1284,6 @@ async fn run_session(
                                             &mut fec_shaped_streams,
                                             &mut skipped_streams,
                                         );
-                                        last_status = None;
                                     }
                                     Err(error) => {
                                         tracing::error!("v4 resize: {error:#}");
@@ -1344,6 +1334,38 @@ async fn run_session(
                                 "no primary window remains; staying open for a later primary"
                             );
                         }
+                        // A selected window reopened at a new size. Drop the
+                        // old local subscription before rebuilding, so no
+                        // Subscribe can be sent at the previous profile.
+                        ControlMessage::WindowOpened(info) if selected == Some(info.id) => {
+                            client.session.suspend_subscription(info.id);
+                            let catalog: Vec<WindowInfo> =
+                                client.session.catalog().iter().cloned().collect();
+                            match activate_window(&mut client.session, &catalog, &config, info.id) {
+                                Ok(outputs) => {
+                                    if let Err(error) = client.send(outputs).await {
+                                        tracing::error!("v4 reopen subscribe: {error:#}");
+                                        break 'session;
+                                    }
+                                    tracing::info!(
+                                        window = info.id,
+                                        width = info.width,
+                                        height = info.height,
+                                        "the selected window reopened; subscribed at its new buffer size"
+                                    );
+                                    reset_stream_state(
+                                        &mut assembler,
+                                        &mut announced_stream,
+                                        &mut fec_shaped_streams,
+                                        &mut skipped_streams,
+                                    );
+                                }
+                                Err(error) => {
+                                    tracing::error!("v4 reopen: {error:#}");
+                                    break 'session;
+                                }
+                            }
+                        }
                         // A followed primary can move after the selected window
                         // closed. Only a client without `--window` follows it.
                         ControlMessage::PrimaryChanged(Some(primary))
@@ -1376,7 +1398,6 @@ async fn run_session(
                                         &mut fec_shaped_streams,
                                         &mut skipped_streams,
                                     );
-                                    last_status = None;
                                 }
                                 Err(error) => {
                                     tracing::error!("v4 primary selection: {error:#}");
@@ -1415,7 +1436,6 @@ async fn run_session(
                                         &mut fec_shaped_streams,
                                         &mut skipped_streams,
                                     );
-                                    last_status = None;
                                 }
                                 Err(error) => {
                                     tracing::error!("v4 primary selection: {error:#}");
@@ -1497,14 +1517,14 @@ mod tests {
             .all(|state| state.in_flight.is_none())
     }
 
-    fn catalog_window(id: WindowId, primary: bool) -> WindowInfo {
+    fn catalog_window_at(id: WindowId, primary: bool, width: u32, height: u32) -> WindowInfo {
         WindowInfo {
             id,
             title: format!("window {id}"),
             app_id: None,
             role: nesprotocol::v4::control::WindowRole::Regular,
-            width: 1280,
-            height: 720,
+            width,
+            height,
             focused: false,
             fullscreen: false,
             primary,
@@ -1513,17 +1533,25 @@ mod tests {
         }
     }
 
-    fn test_profile() -> ClientProfile {
+    fn catalog_window(id: WindowId, primary: bool) -> WindowInfo {
+        catalog_window_at(id, primary, 1280, 720)
+    }
+
+    fn test_profile_at(width: u32, height: u32) -> ClientProfile {
         ClientProfile {
             codec_id: CODEC_ID_H264,
             bit_depth: 8,
             chroma: 0,
-            width: 1280,
-            height: 720,
+            width,
+            height,
             fps: 60,
             initial_bitrate_kbps: 10_000,
             audio_layouts: AUDIO_LAYOUT_STEREO,
         }
+    }
+
+    fn test_profile() -> ClientProfile {
+        test_profile_at(1280, 720)
     }
 
     fn session_control(session: &mut ClientSession, message: ControlMessage) -> Vec<ClientOutput> {
@@ -1572,9 +1600,8 @@ mod tests {
         assert_eq!(status.window, None, "an Error body names no window");
         assert_eq!(status.refusal.code(), CAPTURE_UNAVAILABLE);
 
-        let mut seen = None;
         assert!(
-            notice_refusal(&mut session, &mut seen, Some(7)).is_none(),
+            notice_refusal(&mut session, Some(7)).is_none(),
             "CAPTURE_UNAVAILABLE is not fatal"
         );
         assert!(
@@ -1583,13 +1610,18 @@ mod tests {
         );
         assert!(session.is_selected(7), "selection intent survives");
 
-        // Same size, same id: the catalog change is the source-return signal.
-        let resubscribed = session_control(
+        // Catalog apply no longer subscribes: the run loop owns the one
+        // Subscribe after applying the source-return event.
+        let changed = session_control(
             &mut session,
             ControlMessage::WindowChanged(catalog_window(7, true)),
         );
+        assert!(
+            changed.is_empty(),
+            "WindowChanged metadata must not emit a Subscribe by itself"
+        );
         assert_eq!(
-            resubscribed,
+            session.resubscribe(7),
             vec![ClientOutput::Subscribe {
                 window: 7,
                 profile: test_profile(),
@@ -1597,12 +1629,199 @@ mod tests {
             "the next WindowChanged subscribes exactly once at the same size"
         );
         assert!(
+            session.resubscribe(7).is_empty(),
+            "a second source-return path does not duplicate the subscribe"
+        );
+    }
+
+    /// A refusal is consumed once. A later status poll with no new refusal must
+    /// not suspend the subscription that the source-return path just sent.
+    #[tokio::test]
+    async fn a_consumed_capture_status_does_not_suspend_twice() {
+        let mut session = ClientSession::new(test_profile());
+        session_control(
+            &mut session,
+            ControlMessage::WindowOpened(catalog_window(7, true)),
+        );
+        assert_eq!(session.select(7).len(), 1, "the initial subscribe");
+
+        session_control(
+            &mut session,
+            ControlMessage::Error {
+                code: CAPTURE_UNAVAILABLE,
+                message: "the window has no committed buffer".to_owned(),
+            },
+        );
+        assert!(notice_refusal(&mut session, Some(7)).is_none());
+        assert!(session.subscription(7).is_none());
+
+        // Same-size source return: the catalog event, then the loop's one
+        // Subscribe.
+        assert!(
             session_control(
                 &mut session,
                 ControlMessage::WindowChanged(catalog_window(7, true))
             )
             .is_empty(),
-            "a second change does not duplicate the subscribe"
+            "catalog apply does not subscribe"
+        );
+        assert_eq!(session.resubscribe(7).len(), 1);
+        assert!(session.subscription(7).is_some());
+
+        // The 100 ms status poll runs after the Subscribe. The consumed status
+        // must not suspend it again.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            notice_refusal(&mut session, Some(7)).is_none(),
+            "a poll with no new refusal does nothing"
+        );
+        assert!(
+            session.subscription(7).is_some(),
+            "the subscription survives the later poll"
+        );
+
+        // Media resumes on the one subscription that survived the poll.
+        let descriptor = StreamDescriptor::Video(VideoStreamDescriptor {
+            stream_id: 9,
+            window: 7,
+            session_id: 1,
+            codec_id: CODEC_ID_H264,
+            bit_depth: 8,
+            chroma: 0,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            bitrate_kbps: 10_000,
+            fec: FecParams {
+                scheme_id: FEC_SCHEME_RS,
+                data_packets: 1,
+                repair_packets: 0,
+                group: 0,
+            },
+        });
+        session_control(
+            &mut session,
+            ControlMessage::StreamAssigned {
+                window: 7,
+                stream: 9,
+                descriptor,
+            },
+        );
+        let header = MediaHeader {
+            version: nesprotocol::v4::media::MEDIA_VERSION,
+            kind: nesprotocol::v4::media::MediaKind::Video,
+            flags: 0,
+            reserved: 0,
+            stream_id: 9,
+            frame_seq: 1,
+            packet_index: 0,
+            packet_count: 1,
+            sent_us: 0,
+            ext_len: 0,
+        };
+        let mut datagram = Vec::new();
+        nesprotocol::v4::media::encode_media_header(&mut datagram, &header);
+        datagram.extend_from_slice(b"resumed frame");
+        let outputs = session
+            .handle(ClientInput::MediaDatagram(datagram))
+            .expect("a media datagram never ends the session")
+            .outputs;
+        assert!(
+            matches!(
+                outputs.as_slice(),
+                [ClientOutput::Frame {
+                    window: 7,
+                    stream: 9,
+                    ..
+                }]
+            ),
+            "media resumes on the surviving subscription"
+        );
+    }
+
+    /// A same-size source return emits exactly one Subscribe in the run-loop
+    /// order: apply the catalog event, then resubscribe.
+    #[test]
+    fn a_source_return_emits_exactly_one_subscribe() {
+        let mut session = ClientSession::new(test_profile());
+        session_control(
+            &mut session,
+            ControlMessage::WindowOpened(catalog_window(7, true)),
+        );
+        assert_eq!(session.select(7).len(), 1);
+
+        session_control(
+            &mut session,
+            ControlMessage::Error {
+                code: CAPTURE_UNAVAILABLE,
+                message: "the window has no committed buffer".to_owned(),
+            },
+        );
+        assert!(notice_refusal(&mut session, Some(7)).is_none());
+
+        assert!(
+            session_control(
+                &mut session,
+                ControlMessage::WindowChanged(catalog_window(7, true))
+            )
+            .is_empty(),
+            "the catalog change itself emits no Subscribe"
+        );
+        assert_eq!(
+            session.resubscribe(7).len(),
+            1,
+            "the run loop emits the one Subscribe"
+        );
+        assert!(
+            session.resubscribe(7).is_empty(),
+            "a second return signal emits no second Subscribe"
+        );
+    }
+
+    /// A resize applies its catalog event without a Subscribe at the old
+    /// profile, then the run loop rebuilds and subscribes at the new size.
+    #[test]
+    fn a_resize_never_subscribes_at_the_stale_profile() {
+        let mut session = ClientSession::new(test_profile());
+        session_control(
+            &mut session,
+            ControlMessage::WindowOpened(catalog_window(7, true)),
+        );
+        assert_eq!(
+            session.select(7),
+            vec![ClientOutput::Subscribe {
+                window: 7,
+                profile: test_profile(),
+            }]
+        );
+
+        let resized = catalog_window_at(7, true, 1920, 1080);
+        let applied = session_control(&mut session, ControlMessage::WindowChanged(resized.clone()));
+        assert!(
+            applied.is_empty(),
+            "the catalog change must not emit a stale-profile Subscribe"
+        );
+
+        // The run loop drops the old subscription before rebuilding.
+        assert!(session.suspend_subscription(7));
+        let catalog: Vec<WindowInfo> = session.catalog().iter().cloned().collect();
+        let new_profile = test_profile_at(1920, 1080);
+        let outputs = reselect_at(&mut session, &catalog, new_profile.clone(), 7)
+            .expect("the resized window subscribes");
+        assert_eq!(
+            outputs,
+            vec![ClientOutput::Subscribe {
+                window: 7,
+                profile: new_profile,
+            }],
+            "one Subscribe at the new buffer size"
+        );
+        assert!(
+            !outputs.iter().any(|output| matches!(
+                output,
+                ClientOutput::Subscribe { profile, .. } if profile.width == 1280 && profile.height == 720
+            )),
+            "nothing is sent at the old size"
         );
     }
 

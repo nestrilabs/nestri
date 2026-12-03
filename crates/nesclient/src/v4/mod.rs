@@ -21,8 +21,11 @@
 //! The catalog is metadata only: a `WindowOpened` never subscribes by itself.
 //! The caller selects a window with [`ClientSession::select`], and the core
 //! emits exactly one [`Subscribe`](ClientOutput::Subscribe) carrying the
-//! negotiated profile when that window is open (or when it opens next). The
-//! host answers with a `StreamAssigned`; only an assignment for a selected
+//! negotiated profile when that window is already open. A window that is not
+//! open yet is only remembered as intent; the caller calls
+//! [`ClientSession::resubscribe`] (or rebuilds the session) after the catalog
+//! event, because the subscribe must carry the picture size in that event.
+//! The host answers with a `StreamAssigned`; only an assignment for a selected
 //! window is accepted, and it is the only way a stream becomes routable. A
 //! media datagram is then routed by the stream id in its own header to the
 //! window that assignment named. Audio is one mix for the session, so an audio

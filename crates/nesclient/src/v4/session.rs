@@ -415,10 +415,11 @@ impl ClientSession {
     ///
     /// Catalog messages are metadata only; they never subscribe by themselves.
     /// The first `select` for a window marks the caller's intent. If the window
-    /// is open it emits exactly one [`ClientOutput::Subscribe`]; if it is not
-    /// open yet, the subscribe is emitted when its `WindowOpened` arrives. A
-    /// window that is already selected emits nothing, so a retry cannot
-    /// subscribe twice.
+    /// is already open it emits exactly one [`ClientOutput::Subscribe`]; if it
+    /// is not open yet, nothing is sent and the caller must [`Self::resubscribe`]
+    /// after the window's `WindowOpened` (or rebuild the session) — catalog
+    /// handling never emits a Subscribe on its own. A window that is already
+    /// selected emits nothing, so a retry cannot subscribe twice.
     pub fn select(&mut self, window: WindowId) -> Vec<ClientOutput> {
         if !self.selected.insert(window) {
             return Vec::new();
@@ -446,6 +447,16 @@ impl ClientSession {
     /// Whether the caller has selected this window.
     pub fn is_selected(&self, window: WindowId) -> bool {
         self.selected.contains(&window)
+    }
+
+    /// Take the last host refusal, if one has not been consumed yet.
+    ///
+    /// A refusal is an event, not a sticky mode: the run loop consumes it once
+    /// and acts on that transition. Leaving `CAPTURE_UNAVAILABLE` readable made
+    /// every later status poll suspend the subscription again, which raced the
+    /// one Subscribe that catalog handling had just sent.
+    pub fn take_status(&mut self) -> Option<HostRefusal> {
+        self.feedback.last_status.take()
     }
 
     /// Drop a window's subscription but keep the caller's selection intent.
@@ -510,42 +521,33 @@ impl ClientSession {
         Ok(self.apply(message))
     }
 
-    /// Apply one decoded control message and return what it asks the caller to
-    /// send.
+    /// Apply one decoded control message and return what the session observed.
     ///
     /// Every branch is a state change with no failure path: the message has
     /// already decoded, and the session's invariants (a stream belongs to at
     /// most one window, an assignment only for a selected window) are enforced
-    /// by ignoring the contradictory message and counting it.
+    /// by ignoring the contradictory message and counting it. Catalog messages
+    /// return themselves in [`SessionOutcome::catalog`] and never originate a
+    /// Subscribe; only [`Self::select`] and [`Self::resubscribe`] do that.
     fn apply(&mut self, message: ControlMessage) -> SessionOutcome {
-        let mut outputs = Vec::new();
         let mut catalog = None;
 
         match message {
             ControlMessage::WindowOpened(info) => {
-                let window = info.id;
                 self.catalog.open(info.clone());
                 catalog = Some(ControlMessage::WindowOpened(info));
-                // The catalog is metadata only. A subscribe is emitted here
-                // only because the caller already selected this window, and
-                // only if the close that preceded the reopen retired its
-                // subscription.
-                if self.selected.contains(&window) && !self.subscriptions.contains_key(&window) {
-                    outputs.extend(self.subscribe_if_open(window));
-                }
+                // Catalog metadata never subscribes. The run loop owns the one
+                // Subscribe for a selected window, at the size in the event, so
+                // a resize cannot emit a stale-profile Subscribe before it has
+                // rebuilt the session. `select` on an already-open window still
+                // emits the Subscribe for the initial connection.
             }
             ControlMessage::WindowChanged(info) => {
-                let window = info.id;
                 self.catalog.changed(info.clone());
                 catalog = Some(ControlMessage::WindowChanged(info));
-                // A selected window with no subscription is waiting for its
-                // source to return: a CAPTURE_UNAVAILABLE refusal, or a host
-                // retirement, leaves the selection in place but drops the
-                // subscription. The next catalog change for that id is the
-                // signal to ask for it again, even at the same picture size.
-                if self.selected.contains(&window) && !self.subscriptions.contains_key(&window) {
-                    outputs.extend(self.subscribe_if_open(window));
-                }
+                // As with WindowOpened, the run loop owns the Subscribe. It
+                // calls `resubscribe` (same size) or rebuilds (new size) after
+                // applying this event.
             }
             ControlMessage::WindowClosed(window) => {
                 self.catalog.close(window);
@@ -609,7 +611,10 @@ impl ClientSession {
             | ControlMessage::RequestKeyframe { .. } => {}
         }
 
-        SessionOutcome { outputs, catalog }
+        SessionOutcome {
+            outputs: Vec::new(),
+            catalog,
+        }
     }
 
     /// Bind a host assignment to its subscription, retiring an older route.
@@ -1279,13 +1284,17 @@ mod tests {
         assert!(session.is_selected(7));
         assert!(session.subscription(7).is_none());
 
+        assert!(
+            control(&mut session, ControlMessage::WindowOpened(window(7))).is_empty(),
+            "catalog metadata never subscribes by itself"
+        );
         assert_eq!(
-            control(&mut session, ControlMessage::WindowOpened(window(7))),
+            session.resubscribe(7),
             vec![ClientOutput::Subscribe {
                 window: 7,
                 profile: profile(),
             }],
-            "the open arrives after the selection and completes it"
+            "the run loop subscribes after the open"
         );
     }
 

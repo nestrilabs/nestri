@@ -448,16 +448,23 @@ async fn one_client_receives_one_window_over_v4_iroh() {
         .expect("the client dials the host within the limit")
         .expect("a v4 connection and an accepted hello");
 
-        // Selecting before the catalog arrives is the normal single-window
-        // flow: the session remembers the choice and emits the subscribe when
-        // the window opens. Nothing is sent twice if the catalog is already
-        // there, so either output list is written as-is.
-        let early = client.session.select(WINDOW);
-        client.send(early).await.expect("control writes");
+        // The run loop reads the catalog first, then selects. Catalog handling
+        // never subscribes by itself, so the subscription is sent only after
+        // the window is known.
+        let mut delivered = Vec::new();
+        pump_until(
+            &mut client,
+            &mut delivered,
+            ARRIVE_LIMIT,
+            "the catalog replay",
+            |client| client.session.catalog().contains(WINDOW),
+        )
+        .await;
+        let selected = client.session.select(WINDOW);
+        client.send(selected).await.expect("control writes");
 
         // Catalog → Subscribe → StreamAssigned, all driven by polling the
         // transport as a presentation loop would.
-        let mut delivered = Vec::new();
         pump_until(
             &mut client,
             &mut delivered,
@@ -740,9 +747,17 @@ async fn a_multi_datagram_frame_arrives_with_indices_and_reassembles() {
         .expect("the client dials the host within the limit")
         .expect("a v4 connection and an accepted hello");
 
-        let early = client.session.select(WINDOW);
-        client.send(early).await.expect("control writes");
         let mut delivered = Vec::new();
+        pump_until(
+            &mut client,
+            &mut delivered,
+            ARRIVE_LIMIT,
+            "the catalog replay",
+            |client| client.session.catalog().contains(WINDOW),
+        )
+        .await;
+        let selected = client.session.select(WINDOW);
+        client.send(selected).await.expect("control writes");
         pump_until(
             &mut client,
             &mut delivered,
@@ -905,9 +920,17 @@ async fn a_client_request_keyframe_reaches_the_command_sink_once() {
         .expect("the client dials the host within the limit")
         .expect("a v4 connection and an accepted hello");
 
-        let early = client.session.select(WINDOW);
-        client.send(early).await.expect("control writes");
         let mut delivered = Vec::new();
+        pump_until(
+            &mut client,
+            &mut delivered,
+            ARRIVE_LIMIT,
+            "the catalog replay",
+            |client| client.session.catalog().contains(WINDOW),
+        )
+        .await;
+        let selected = client.session.select(WINDOW);
+        client.send(selected).await.expect("control writes");
         pump_until(
             &mut client,
             &mut delivered,
@@ -1271,8 +1294,6 @@ async fn connect_with_uses_the_callers_endpoint() {
         .expect("a v4 connection and an accepted hello");
 
         let mut delivered = Vec::new();
-        let early = client.session.select(WINDOW);
-        client.send(early).await.expect("control writes");
         pump_until(
             &mut client,
             &mut delivered,

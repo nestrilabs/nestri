@@ -1111,15 +1111,20 @@ mod tests {
             selected.select(7).is_empty(),
             "the window is not open yet, so selection emits nothing"
         );
-        assert_eq!(
+        assert!(
             accept_control_frame(&mut selected, &frame)
                 .expect("a whole frame is accepted")
-                .outputs,
+                .outputs
+                .is_empty(),
+            "catalog metadata never subscribes by itself"
+        );
+        assert_eq!(
+            selected.resubscribe(7),
             vec![ClientOutput::Subscribe {
                 window: 7,
                 profile: profile(),
             }],
-            "the open completes the selection and returns the subscribe to write"
+            "the run loop subscribes after the open"
         );
 
         // The prefix-stripped bytes are not a frame: the first four envelope
@@ -1308,6 +1313,19 @@ mod tests {
             pending.is_empty(),
             "catalog metadata produces no media after its event"
         );
+        assert!(
+            rx.try_recv().is_err(),
+            "catalog metadata never enqueues a Subscribe"
+        );
+
+        // The run loop owns the Subscribe: after applying the open it asks the
+        // session for it and writes that one frame through the queue.
+        let outputs = session.resubscribe(7);
+        let control: Vec<ControlMessage> = outputs.iter().filter_map(control_message).collect();
+        assert_eq!(control.len(), 1, "one Subscribe for the selected window");
+        enqueue_control(&tx, control)
+            .await
+            .expect("the writer queue takes the whole frame");
 
         let queued = rx.try_recv().expect("the subscribe was enqueued");
         let (envelope_bytes, consumed) =
