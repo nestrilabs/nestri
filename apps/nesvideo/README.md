@@ -7,7 +7,7 @@ cargo run -p nesvideo -- --ticket <ticket>
 cargo run -p nesvideo
 ```
 
-## v4 mode (Plan 2A)
+## v4 mode (Plan 2A / 2B1)
 
 `--v4` bypasses the v2 receiver and displays one v4 stream:
 
@@ -19,8 +19,34 @@ It needs a ticket from `neshub --v4`. It has no audio, input, overlay, lobby or
 multi-window UI, and it refuses v2-only flags (`--depth`, `--chroma`,
 `--dump-frames`). The client must not run its own capture layer on a machine
 that also hosts the stream; `DISABLE_NESCAPTURE=1` prevents the self-capture and
-the layer's global command-socket collision. See
-[docs/v4-plan2a.md](../../docs/v4-plan2a.md).
+the layer's global command-socket collision.
+
+### Choosing a window
+
+In Plan 2B1 the host advertises a catalog, and the client selects one entry:
+
+```bash
+nesvideo --v4 --ticket "$TICKET" --list-windows
+nesvideo --v4 --ticket "$TICKET" --window 3 --codec h264 --bitrate-kbps 4000
+```
+
+- `--list-windows` connects, prints one line per catalog entry and exits without
+  subscribing or starting a decoder. An empty catalog is only reported after the
+  replay settles; a closed or refused connection is an error, not an empty list.
+- `--window <id>` selects exactly that window. An id the host does not
+  catalogue is an error; it is never replaced by the primary hint.
+- With no `--window`, the primary entry is selected. No primary leaves the
+  window open with a log and no subscription.
+- A `WindowChanged` for the selected window re-subscribes at the new buffer
+  size; `CAPTURE_UNAVAILABLE` drops the subscription but keeps the selection, so
+  a later `WindowChanged`/`WindowOpened` resubscribes. A `WindowClosed` for an
+  explicit `--window` ends that stream.
+
+Plan 2B1 streams one window per connection. A `wl_shm` window (e.g. `foot`) is
+listed but refused with `CAPTURE_UNAVAILABLE`; only a window with a committed
+DMA-BUF has a source. See
+[docs/v4-plan2b1.md](../../docs/v4-plan2b1.md) and
+[docs/v4-plan2b1-acceptance.md](../../docs/v4-plan2b1-acceptance.md).
 
 Without a ticket it opens a list of hosts on this network -- agents started
 with `neslet agent --lan` -- to pick a user, a game and stream it. A session

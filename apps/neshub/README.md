@@ -49,17 +49,50 @@ cargo run --bin neshub -- --relay none    # direct connections only
 RUST_LOG=neshub=debug cargo run --bin neshub
 ```
 
-### v4 mode (Plan 2A)
+### v4 mode (Plan 2A / 2B1)
 
-`--v4` is a separate, opt-in slice: one client, one synthetic window, video on
-v4 datagrams and control on `ALPN_V4`. It reads the same `nescapture` IPC and
-does not speak the v2 wire. It serves one client at a time and keeps accepting:
-a failed handshake, a second client, or a disconnect closes that connection and
-returns to `accept()`, so a reconnect does not restart the hub.
+`--v4` is a separate, opt-in slice: one client, video on v4 datagrams and
+control on `ALPN_V4`. It does not speak the v2 wire. It serves one client at a
+time and keeps accepting: a failed handshake, a second client, or a disconnect
+closes that connection and returns to `accept()`, so a reconnect does not
+restart the hub.
+
+The default `--v4` host is Plan 2B1: it mirrors `nescope`'s window catalog and
+captures each subscribed window's committed DMA-BUF.
 
 ```bash
-cargo run --bin neshub -- --v4 --relay none
+cargo run --bin neshub -- --v4 --relay none --window-ipc /tmp/nestri-window.sock
 ```
 
-See [docs/v4-plan2a.md](../../docs/v4-plan2a.md) for the boundary and the
-acceptance run.
+| flag | default | meaning |
+| --- | --- | --- |
+| `--window-ipc` | `/tmp/nestri-window.sock` | where nescope dials in to publish its catalog and export buffers |
+| `--max-encoders` | 8 | pixelforge encoders the process may hold at once; `0` is refused |
+| `--max-bitrate` (`--max-bitrate-kbps`) | 4000 | the stream peak; a profile above it is refused at create, `0` is refused |
+| `--layer-capture` | off | serve the Plan 2A synthetic layer window instead of the compositor catalog |
+
+What the 2B1 host does, per event:
+
+- `WindowOpened/Changed/Closed/PrimaryChanged` from nescope update `HostSession`
+  and are broadcast to every client; the catalog's width/height become the
+  committed buffer's pixel size when one arrives.
+- A client `Subscribe` requests that window's buffers (`BufferRequest`) only;
+  the last `Unsubscribe` cancels it. There is no auto-request of the catalog.
+- A `BufferFrame` is imported on the process's one `VideoContext` (DMA-BUF →
+  `VkImage`), handed to the sessions, and only then acknowledged with
+  `BufferAck`. A failed import emits no media, is counted and logged, and is
+  still acknowledged so nescope's held `wl_buffer` is released.
+- A subscribe to a window with `sources = 0x00` is refused with
+  `CAPTURE_UNAVAILABLE` before any session is created. `wl_shm` windows (e.g.
+  `foot`) are catalogued this way.
+- One pixelforge encoder per `(client, window, codec, profile)`. A profile that
+  disagrees with the imported picture, exceeds the bitrate ceiling or exceeds
+  the encoder budget is refused; bitrate changes touch one encoder.
+
+A hub with no compositor is not broken: it binds the socket and serves an empty
+catalog until nescope connects. A compositor restart clears the mirror and the
+frame store before the new catalog is accepted.
+
+See [docs/v4-plan2b1.md](../../docs/v4-plan2b1.md) and the runbook and recorded
+numbers in
+[docs/v4-plan2b1-acceptance.md](../../docs/v4-plan2b1-acceptance.md).

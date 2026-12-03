@@ -14,6 +14,8 @@ pub mod encoded;
 pub mod frame_store;
 pub mod host;
 pub mod pixelforge_encoder;
+#[cfg(test)]
+mod two_window_tests;
 pub mod window_ipc;
 
 /// The one ALPN a v4 connection speaks, re-exported for the host binary.

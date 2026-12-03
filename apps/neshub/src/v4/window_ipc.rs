@@ -40,8 +40,14 @@ use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use nesprotocol::v4::window_ipc::{WindowIpc, WindowIpcError, recv_window_ipc, send_window_ipc};
+use nesprotocol::v4::window_ipc::{
+    MAX_WINDOW_IPC, WindowIpc, WindowIpcError, recv_window_ipc, send_window_ipc,
+};
+use nessession::CapturedFrame;
 use tokio::io::unix::AsyncFd;
+use tokio::sync::mpsc;
+
+use super::host::V4Event;
 
 /// How many compositors may sit in the listen backlog. One is served, and the
 /// rest are refused by credentials or wait for their turn; the number only
@@ -391,6 +397,107 @@ pub(crate) fn peer_lost(error: &io::Error) -> bool {
         error.kind(),
         ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected | UnexpectedEof
     )
+}
+
+/// Read the compositor's window IPC and hand the events to the host.
+///
+/// One reader for the process, independent of any client: the catalog exists
+/// whether or not anyone is watching. A malformed datagram is a bug on one
+/// message and is logged, not a reason to stop reading; only a lost connection
+/// produces [`V4Event::CompositorGone`], after which the server accepts a fresh
+/// compositor and its catalog from scratch.
+///
+/// A `BufferFrame` travels as [`V4Event::CompositorFrame`] with its descriptors
+/// and a capture record; every other message carries no descriptors. The frame
+/// is not imported here: the host owns the import, the store and the ack
+/// ordering, and this task must not learn how a DMA-BUF becomes an image.
+pub async fn window_ipc_loop(server: Arc<WindowIpcServer>, events: mpsc::Sender<V4Event>) {
+    window_ipc_loop_tapped(server, events, None).await
+}
+
+/// [`window_ipc_loop`] with an optional copy of every received message.
+///
+/// The tap is how the acceptance test observes the compositor's frames without
+/// replacing the production reader. Nothing in production passes one, so the
+/// message path is byte-for-byte the same code.
+pub async fn window_ipc_loop_tapped(
+    server: Arc<WindowIpcServer>,
+    events: mpsc::Sender<V4Event>,
+    tap: Option<mpsc::UnboundedSender<WindowIpc>>,
+) {
+    let mut buf = vec![0u8; MAX_WINDOW_IPC];
+    loop {
+        match server.recv(&mut buf).await {
+            Ok((message, fds)) => {
+                if let Some(tap) = &tap {
+                    // A tester that stopped reading is not a reason to stop the
+                    // host; the tap is diagnostic.
+                    let _ = tap.send(message.clone());
+                }
+                match message {
+                    WindowIpc::BufferFrame(frame) => {
+                        // The v4 wire has one clock: `sent_us` is when the host
+                        // observed the frame, and the client compares it with the
+                        // other timestamps this host sent.
+                        let captured = CapturedFrame {
+                            window: frame.window,
+                            seq: frame.seq,
+                            width: frame.width,
+                            height: frame.height,
+                            sent_us: now_us(),
+                            // The pixels are the imported image, not a byte array.
+                            bytes: Vec::new(),
+                        };
+                        let event = V4Event::CompositorFrame {
+                            frame,
+                            fds,
+                            captured,
+                        };
+                        if events.send(event).await.is_err() {
+                            return;
+                        }
+                    }
+                    message => {
+                        if !fds.is_empty() {
+                            // Only a frame owns descriptors. A stale request or a
+                            // compositor bug leaves them to be closed by dropping
+                            // them here.
+                            tracing::warn!(
+                                kind = message.kind(),
+                                fds = fds.len(),
+                                "dropping descriptors on a window IPC message that carries none"
+                            );
+                        }
+                        if events.send(V4Event::Window(message)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(error) if peer_lost(&error) => {
+                tracing::warn!("compositor window IPC disconnected: {error}; clearing the catalog");
+                if events.send(V4Event::CompositorGone).await.is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                // A refused datagram: the peer is still there and the next
+                // message may be well formed. The catalog is unchanged.
+                tracing::warn!("refusing a window IPC datagram: {error}");
+            }
+        }
+    }
+}
+
+/// The host's clock for a compositor frame, in microseconds.
+///
+/// The wire's `sent_us` is only compared with other values from this host, so
+/// a wall-clock epoch is enough; the client does not compare it across hosts.
+fn now_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_micros().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

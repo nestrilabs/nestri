@@ -321,7 +321,11 @@ fn check_descriptors(frame: &BufferFrame, descriptors: usize) -> Result<(), Impo
 /// is bounded so a fence that is never signalled costs one dropped frame and an
 /// ack, not the host loop. `POLLERR`/`POLLNVAL`/`POLLHUP` are refusals too: a
 /// fence that cannot be polled says nothing about the buffer being complete.
-fn wait_for_fence(fd: &OwnedFd, timeout: std::time::Duration) -> Result<(), ImportError> {
+///
+/// Public because the acceptance test proves the ordering with a real pipe
+/// fence: the same function the production importer calls, with a bound the
+/// test can hold unsignalled long enough to observe.
+pub fn wait_for_fence(fd: &OwnedFd, timeout: std::time::Duration) -> Result<(), ImportError> {
     let mut poll = libc::pollfd {
         fd: fd.as_raw_fd(),
         events: libc::POLLIN,

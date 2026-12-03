@@ -17,7 +17,6 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::Parser;
 use iroh::endpoint::presets;
-use nessession::CapturedFrame;
 
 use crate::session::SessionManager;
 use crate::ticket::NestriTicket;
@@ -29,9 +28,8 @@ use crate::v4::encoded::{CaptureFormat, PreEncodedFactory};
 use crate::v4::frame_store::CompositorFrameStore;
 use crate::v4::host::{V4Event, V4Host, V4HostConfig, V4Server};
 use crate::v4::pixelforge_encoder::PixelforgeFactory;
-use crate::v4::window_ipc::{WindowIpcServer, peer_lost};
+use crate::v4::window_ipc::{WindowIpcServer, window_ipc_loop};
 use nesprotocol::v4::codec::CODEC_ID_H264;
-use nesprotocol::v4::window_ipc::{MAX_WINDOW_IPC, WindowIpc};
 use nesprotocol::{ALPNS, Carrier};
 
 #[derive(Parser, Debug)]
@@ -344,87 +342,6 @@ fn apply_relay(
         }
     }
     Ok(builder)
-}
-
-/// Read the compositor's window IPC and hand the events to the host.
-///
-/// One reader for the process, independent of any client: the catalog exists
-/// whether or not anyone is watching. A malformed datagram is a bug on one
-/// message and is logged, not a reason to stop reading; only a lost connection
-/// produces [`V4Event::CompositorGone`], after which the server accepts a fresh
-/// compositor and its catalog from scratch.
-///
-/// A `BufferFrame` travels as [`V4Event::CompositorFrame`] with its descriptors
-/// and a capture record; every other message carries no descriptors. The frame
-/// is not imported here: the host owns the import, the store and the ack
-/// ordering, and this task must not learn how a DMA-BUF becomes an image.
-async fn window_ipc_loop(server: Arc<WindowIpcServer>, events: tokio::sync::mpsc::Sender<V4Event>) {
-    let mut buf = vec![0u8; MAX_WINDOW_IPC];
-    loop {
-        match server.recv(&mut buf).await {
-            Ok((message, fds)) => match message {
-                WindowIpc::BufferFrame(frame) => {
-                    // The v4 wire has one clock: `sent_us` is when the host
-                    // observed the frame, and the client compares it with the
-                    // other timestamps this host sent.
-                    let captured = CapturedFrame {
-                        window: frame.window,
-                        seq: frame.seq,
-                        width: frame.width,
-                        height: frame.height,
-                        sent_us: now_us(),
-                        // The pixels are the imported image, not a byte array.
-                        bytes: Vec::new(),
-                    };
-                    let event = V4Event::CompositorFrame {
-                        frame,
-                        fds,
-                        captured,
-                    };
-                    if events.send(event).await.is_err() {
-                        return;
-                    }
-                }
-                message => {
-                    if !fds.is_empty() {
-                        // Only a frame owns descriptors. A stale request or a
-                        // compositor bug leaves them to be closed by dropping
-                        // them here.
-                        tracing::warn!(
-                            kind = message.kind(),
-                            fds = fds.len(),
-                            "dropping descriptors on a window IPC message that carries none"
-                        );
-                    }
-                    if events.send(V4Event::Window(message)).await.is_err() {
-                        return;
-                    }
-                }
-            },
-            Err(error) if peer_lost(&error) => {
-                tracing::warn!("compositor window IPC disconnected: {error}; clearing the catalog");
-                if events.send(V4Event::CompositorGone).await.is_err() {
-                    return;
-                }
-            }
-            Err(error) => {
-                // A refused datagram: the peer is still there and the next
-                // message may be well formed. The catalog is unchanged.
-                tracing::warn!("refusing a window IPC datagram: {error}");
-            }
-        }
-    }
-}
-
-/// The host's clock for a compositor frame, in microseconds.
-///
-/// The wire's `sent_us` is only compared with other values from this host, so
-/// a wall-clock epoch is enough; the client does not compare it across hosts.
-fn now_us() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_micros().min(u128::from(u64::MAX)) as u64)
-        .unwrap_or(0)
 }
 
 /// Serve the v4 host on one ALPN.

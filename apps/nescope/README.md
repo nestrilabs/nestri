@@ -79,6 +79,7 @@ Options:
   --hdr                    Enable HDR protocols
   --socket <NAME>          Wayland socket name [default: nescope-0]
   --input-ipc <PATH>       neshub's input socket [default: /tmp/nestri-input.sock]
+  --window-ipc <PATH>      neshub's window catalog socket [default: /tmp/nestri-window.sock]
   --screenshot-ipc <PATH>  Serve screenshots here [default: off]
   --render-device <PATH>   GPU to pin the workload to, e.g. /dev/dri/renderD128
   --x-display <N>          XWayland display number [default: 1]
@@ -97,6 +98,7 @@ The command is optional; see design decision 5 above.
 | `NESCOPE_HDR`    | Enable HDR                             |
 | `NESCOPE_SOCKET` | Override socket name                   |
 | `NESCOPE_INPUT_IPC` | Override `--input-ipc`              |
+| `NESCOPE_WINDOW_IPC` | Override `--window-ipc`             |
 | `NESCOPE_SCREENSHOT_IPC` | Override `--screenshot-ipc`  |
 | `NESCOPE_RENDER_DEVICE` | Override `--render-device`    |
 | `NESCOPE_X_DISPLAY` | Override `--x-display`              |
@@ -126,6 +128,39 @@ side of the screenshot socket:
 nescope-shot --socket /tmp/nestri-screenshot.sock --watch --out shot.ppm
 nescope --screenshot-ipc /tmp/nestri-screenshot.sock -- <program>
 ```
+
+## Window catalog and compositor buffers (v4 Plan 2B1)
+
+nescope can publish what it is showing to `neshub` over a Unix
+`SOCK_SEQPACKET` socket (`--window-ipc`, default `/tmp/nestri-window.sock`).
+nescope dials the hub; a hub that is not listening logs one warning and turns
+catalog publishing off without affecting the compositor.
+
+What goes over the socket:
+
+- one stable, never-reused `WindowId` per mapped toplevel, plus title, app id,
+  role, logical size, focus, fullscreen, primary hint and `sources`;
+- `sources = 0x01` (`COMPOSITOR`) only when the window's committed buffer is a
+  DMA-BUF with an exportable read fence; a `wl_shm` window, a window with no
+  buffer, or a buffer whose fence cannot be exported stays catalogued with
+  `sources = 0x00` and is refused by the hub;
+- a `BufferFrame` — plane geometry plus one fd per plane and a mandatory
+  sync-file fd — only for a window the hub has requested with
+  `BufferRequest`.
+
+nescope holds the renderer `Buffer` that produced an exported frame until the
+hub's matching `BufferAck`, so the client can never be told to reuse pixels an
+encoder is still reading. `BufferCancel` (the last subscriber left) drops the
+request and any hold. A hub disconnect cancels every outstanding request, so a
+dead hub cannot leave the compositor holding buffers.
+
+`wl_shm` clients are catalogued and visible in `nesvideo --list-windows` but
+cannot be streamed by Plan 2B1: the plan's only source is the compositor's
+committed DMA-BUF, and converting an shm buffer would be the CPU copy it
+forbids.
+
+See [`docs/v4-plan2b1.md`](../../docs/v4-plan2b1.md) and
+[`docs/v4-plan2b1-acceptance.md`](../../docs/v4-plan2b1-acceptance.md).
 
 ## HDR Support
 
@@ -161,9 +196,11 @@ nescope waits 5 seconds after the last mapped window disappears before exiting, 
 
 Frames reach the client through [`nescapture`](../nescapture), which captures
 inside the workload's process, and [`neshub`](../neshub), which muxes and
-sends. Input arrives the same way in reverse. nescope provides the display
-those components need and injects what they hand it; it never touches the
-network.
+sends. In v4 Plan 2B1 the other path is nescope's own window IPC: the hub asks
+for a catalogued window and nescope exports that window's committed DMA-BUF
+without rendering or copying it. Input arrives the same way in reverse.
+nescope provides the display those components need and injects what they hand
+it; it never touches the network.
 
 ## Licence
 
