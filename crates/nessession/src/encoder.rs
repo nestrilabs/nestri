@@ -19,6 +19,12 @@ pub struct CapturedFrame {
     pub width: u32,
     /// The frame's height in pixels.
     pub height: u32,
+    /// When capture took this frame, in microseconds.
+    ///
+    /// The host has no clock: this is the caller's timestamp and travels
+    /// unchanged into every media header the frame produces. `packetise` never
+    /// invents one.
+    pub sent_us: u64,
     /// The frame's bytes in whatever layout capture produced.
     pub bytes: Vec<u8>,
 }
@@ -99,4 +105,20 @@ pub trait FrameEncoder {
     ///
     /// Any refusal from the implementation.
     fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), EncodeError>;
+
+    /// Ask this encoder for a keyframe at its next opportunity.
+    ///
+    /// The session calls this when a client requests one and once right after
+    /// creating the session, so the first frame a client receives is
+    /// independently decodable. The default does nothing, so an encoder that
+    /// cannot force a keyframe still satisfies the trait; a real encoder
+    /// overrides it.
+    ///
+    /// # Errors
+    ///
+    /// Any refusal from the implementation. The session maps a failure to one
+    /// typed control error and never touches another session.
+    fn request_keyframe(&mut self) -> Result<(), EncodeError> {
+        Ok(())
+    }
 }

@@ -41,6 +41,12 @@ pub enum HostError {
         /// The version this host speaks.
         expected: u16,
     },
+    /// A subscription arrived before the client's `Hello` was accepted.
+    #[error("no handshake has been accepted from this client")]
+    HandshakeRequired,
+    /// A bitrate target of zero names no picture budget.
+    #[error("a bitrate target of zero says nothing about the picture")]
+    InvalidBitrate,
     /// The encoder factory has no room for another session.
     #[error(
         "no encoder is available for this subscription: {active} of {limit} encoder slots are in use"
@@ -67,6 +73,8 @@ impl HostError {
             Self::ProfileLocked => errors::PROFILE_LOCKED,
             Self::InvalidProfile => errors::INVALID_PROFILE,
             Self::UnsupportedWireVersion { .. } => errors::UNSUPPORTED_WIRE_VERSION,
+            Self::HandshakeRequired => errors::HANDSHAKE_REQUIRED,
+            Self::InvalidBitrate => errors::INVALID_BITRATE,
             Self::EncoderBudgetExhausted { .. } => errors::ENCODER_BUDGET_EXHAUSTED,
             Self::EncoderRefused => errors::ENCODER_REFUSED,
             Self::EncodeFailed => errors::ENCODE_FAILED,
@@ -200,6 +208,9 @@ impl WindowCatalog {
 /// What the host remembers about one connected client.
 #[derive(Debug, Clone, Default)]
 struct ClientState {
+    /// Whether a `Hello` was accepted for this client. A subscription is
+    /// refused until it is.
+    hello: bool,
     /// The profile negotiated at the handshake or at the first subscription.
     profile: Option<ClientProfile>,
     /// The windows this client currently holds a session for.
@@ -338,12 +349,13 @@ pub enum HostOutput {
 /// This layer emits no repair packets and writes no FEC extension: every
 /// datagram leaves with `ext_len = 0`. The descriptor announces Reed-Solomon so
 /// a client knows what the sender will speak; the sender that owns per-frame
-/// parity adds the K/R extension to its datagrams. `data_packets` is the RS
-/// field's own ceiling, so the announcement is an honest maximum.
+/// parity adds the K/R extension to its datagrams. The announcement is the
+/// field's real ceiling: 224 data plus 32 repair packets is the 256-shard
+/// maximum, so a later sender can fill it without renegotiating.
 const DESCRIPTOR_FEC: FecParams = FecParams {
     scheme_id: FEC_SCHEME_RS,
-    data_packets: 256,
-    repair_packets: 0,
+    data_packets: 224,
+    repair_packets: 32,
     group: 0,
 };
 
@@ -537,6 +549,9 @@ impl HostSession {
                 self.on_report(client, &report);
                 Vec::new()
             }
+            ControlMessage::RequestKeyframe { window, stream } => {
+                self.on_request_keyframe(client, window, stream)
+            }
             // A client sending a host-originated catalog message, a clock
             // probe or an error is not a host decision. Ignore it rather than
             // changing state on a message this side never asked for.
@@ -569,10 +584,12 @@ impl HostSession {
         {
             return vec![Self::error_output(client, HostError::ProfileLocked)];
         }
-        self.clients
+        let state = self
+            .clients
             .get_mut(&client)
-            .expect("inserted before dispatch")
-            .profile = Some(profile);
+            .expect("inserted before dispatch");
+        state.profile = Some(profile);
+        state.hello = true;
 
         // The handshake is the client's first chance to learn what exists.
         self.catalog
@@ -590,6 +607,11 @@ impl HostSession {
         window: WindowId,
         mut profile: ClientProfile,
     ) -> Vec<HostOutput> {
+        // The handshake is the gate: a subscription before an accepted Hello
+        // has no negotiated version or profile to check against.
+        if !self.clients.get(&client).is_some_and(|state| state.hello) {
+            return vec![Self::error_output(client, HostError::HandshakeRequired)];
+        }
         profile.audio_layouts &= !AUDIO_LAYOUT_RESERVED;
         if !self.catalog.contains(window) {
             return vec![Self::error_output(client, HostError::UnknownWindow)];
@@ -647,6 +669,19 @@ impl HostSession {
         self.keyed.insert(key, id);
         self.sessions.insert(id, session);
 
+        // The first frame a client receives must be independently decodable,
+        // so the session is born asking its encoder for a keyframe.
+        let requested = self
+            .sessions
+            .get_mut(&id)
+            .expect("indexed session exists")
+            .encoder
+            .request_keyframe();
+        if requested.is_err() {
+            self.remove_session(id);
+            return vec![Self::error_output(client, HostError::EncodeFailed)];
+        }
+
         let state = self
             .clients
             .get_mut(&client)
@@ -669,6 +704,9 @@ impl HostSession {
         window: WindowId,
         bitrate_kbps: u32,
     ) -> Vec<HostOutput> {
+        if bitrate_kbps == 0 {
+            return vec![Self::error_output(client, HostError::InvalidBitrate)];
+        }
         let Some(id) = self.session_id_for(client, window) else {
             // A stale update for a window this client no longer holds is not
             // an error: the subscription it referred to is already gone.
@@ -706,6 +744,30 @@ impl HostSession {
                 self.remove_session(id);
                 vec![Self::error_output(client, HostError::EncodeFailed)]
             }
+        }
+    }
+
+    /// Route one keyframe request to exactly the session it names.
+    ///
+    /// A request carries `(client, window, stream)`, so a client with two
+    /// sessions on one window can ask one of them to key without touching the
+    /// other. A request for a session this client does not hold is ignored: a
+    /// stale request is not an error and changes nothing. A failure from the
+    /// encoder is one typed error for the requester only.
+    fn on_request_keyframe(
+        &mut self,
+        client: ClientId,
+        window: WindowId,
+        stream: StreamId,
+    ) -> Vec<HostOutput> {
+        let Some(session) = self.sessions.values_mut().find(|session| {
+            session.client == client && session.window == window && session.stream_id == stream
+        }) else {
+            return Vec::new();
+        };
+        match session.encoder.request_keyframe() {
+            Ok(()) => Vec::new(),
+            Err(_) => vec![Self::error_output(client, HostError::EncodeFailed)],
         }
     }
 
@@ -764,7 +826,7 @@ impl HostSession {
             session.encoder.encode(frame)
         };
         match first {
-            Ok(encoded) => self.emit_encoded(id, client, stream_id, encoded),
+            Ok(encoded) => self.emit_encoded(id, client, stream_id, encoded, frame.sent_us),
             Err(_) => {
                 if !self.replace_encoder(id) {
                     return vec![Self::error_output(client, HostError::EncodeFailed)];
@@ -774,7 +836,7 @@ impl HostSession {
                     session.encoder.encode(frame)
                 };
                 match retry {
-                    Ok(encoded) => self.emit_encoded(id, client, stream_id, encoded),
+                    Ok(encoded) => self.emit_encoded(id, client, stream_id, encoded, frame.sent_us),
                     Err(_) => {
                         self.remove_session(id);
                         vec![Self::error_output(client, HostError::EncodeFailed)]
@@ -795,6 +857,7 @@ impl HostSession {
         client: ClientId,
         stream_id: StreamId,
         encoded: Vec<EncodedFrame>,
+        sent_us: u64,
     ) -> Vec<HostOutput> {
         let mut outputs = Vec::new();
         let session = self
@@ -804,7 +867,7 @@ impl HostSession {
         for encoded_frame in encoded {
             let frame_seq = session.next_frame_seq;
             session.next_frame_seq = session.next_frame_seq.wrapping_add(1);
-            match packetise(stream_id, frame_seq, &encoded_frame) {
+            match packetise(stream_id, frame_seq, sent_us, &encoded_frame) {
                 Some(datagrams) => outputs.extend(
                     datagrams
                         .into_iter()
@@ -976,11 +1039,19 @@ fn validate_profile(profile: &ClientProfile) -> Result<(), HostError> {
 /// `None` when the encoder produced no packets or more packets than one media
 /// header can count. Both are encoder bugs, not frames to send.
 ///
-/// `sent_us` is zero and no FEC extension is written: this state machine has no
-/// clock and no parity. The transport stamps `sent_us` in the header when it
-/// sends, and the sender that owns per-frame FEC adds its extension and K/R
-/// there.
-fn packetise(stream_id: StreamId, frame_seq: u32, frame: &EncodedFrame) -> Option<Vec<Vec<u8>>> {
+/// `sent_us` is the caller's timestamp from [`CapturedFrame`]. This state
+/// machine has no clock: it copies the value into every header and never
+/// invents one. The transport that sends the datagram may restamp it at the
+/// socket; the session's job is to carry what capture supplied.
+///
+/// No FEC extension is written: this layer has no parity. The sender that owns
+/// per-frame FEC adds its extension and K/R there.
+fn packetise(
+    stream_id: StreamId,
+    frame_seq: u32,
+    sent_us: u64,
+    frame: &EncodedFrame,
+) -> Option<Vec<Vec<u8>>> {
     let packet_count = u16::try_from(frame.data.len()).ok()?;
     if packet_count == 0 {
         return None;
@@ -1002,7 +1073,7 @@ fn packetise(stream_id: StreamId, frame_seq: u32, frame: &EncodedFrame) -> Optio
                     frame_seq,
                     packet_index: index as u16,
                     packet_count,
-                    sent_us: 0,
+                    sent_us,
                     ext_len: 0,
                 };
                 let mut datagram = Vec::with_capacity(MEDIA_HEADER_LEN + payload.len());
@@ -1090,6 +1161,7 @@ mod tests {
             seq,
             width: 1920,
             height: 1080,
+            sent_us: 1_000_000 + u64::from(seq),
             bytes: vec![0x5A; 16],
         }
     }
@@ -1111,6 +1183,7 @@ mod tests {
         created_windows: Vec<WindowId>,
         bitrates: Vec<u32>,
         encoded_frames: usize,
+        keyframe_requests: Vec<u16>,
     }
 
     struct MockFactory {
@@ -1120,15 +1193,18 @@ mod tests {
         frames_per_encode: usize,
         encode_failures: Rc<Cell<usize>>,
         bitrate_failures: Rc<Cell<usize>>,
+        keyframe_failures: Rc<Cell<usize>>,
         create_failures: Rc<Cell<usize>>,
     }
 
     struct MockEncoder {
         active: Rc<Cell<usize>>,
         log: Rc<RefCell<FactoryLog>>,
+        codec_id: u16,
         frames_per_encode: usize,
         encode_failures: Rc<Cell<usize>>,
         bitrate_failures: Rc<Cell<usize>>,
+        keyframe_failures: Rc<Cell<usize>>,
     }
 
     impl Drop for MockEncoder {
@@ -1165,9 +1241,11 @@ mod tests {
             Ok(Box::new(MockEncoder {
                 active: self.active.clone(),
                 log: self.log.clone(),
+                codec_id: profile.codec_id,
                 frames_per_encode: self.frames_per_encode,
                 encode_failures: self.encode_failures.clone(),
                 bitrate_failures: self.bitrate_failures.clone(),
+                keyframe_failures: self.keyframe_failures.clone(),
             }))
         }
     }
@@ -1200,6 +1278,17 @@ mod tests {
             self.log.borrow_mut().bitrates.push(kbps);
             Ok(())
         }
+
+        fn request_keyframe(&mut self) -> Result<(), EncodeError> {
+            if self.keyframe_failures.get() > 0 {
+                self.keyframe_failures.set(self.keyframe_failures.get() - 1);
+                return Err(EncodeError::Failed {
+                    reason: "mock keyframe failure".to_owned(),
+                });
+            }
+            self.log.borrow_mut().keyframe_requests.push(self.codec_id);
+            Ok(())
+        }
     }
 
     fn mock(budget: usize) -> (MockFactory, Rc<RefCell<FactoryLog>>, Rc<Cell<usize>>) {
@@ -1213,6 +1302,7 @@ mod tests {
                 frames_per_encode: 1,
                 encode_failures: Rc::new(Cell::new(0)),
                 bitrate_failures: Rc::new(Cell::new(0)),
+                keyframe_failures: Rc::new(Cell::new(0)),
                 create_failures: Rc::new(Cell::new(0)),
             },
             log,
@@ -1501,6 +1591,7 @@ mod tests {
         let shared = profile(1, 4_000);
 
         for client in [1u64, 2] {
+            host.handle(control(client, hello(&shared)));
             host.handle(control(client, subscribe(7, &shared)));
         }
         host.handle(control(2, subscribe(8, &shared)));
@@ -1531,6 +1622,7 @@ mod tests {
         let (factory, log, _active) = mock(4);
         let mut host = HostSession::new(factory);
         let profile = profile(1, 4_000);
+        host.handle(control(1, hello(&profile)));
         let outputs = host.handle(control(1, subscribe(7, &profile)));
         let code = outputs.iter().find_map(|output| match output {
             HostOutput::Control {
@@ -1559,6 +1651,7 @@ mod tests {
         host.window_opened(window(7));
         host.window_opened(window(8));
         let original = profile(1, 4_000);
+        host.handle(control(1, hello(&original)));
         host.handle(control(1, subscribe(7, &original)));
 
         let mut changed = original.clone();
@@ -1582,6 +1675,7 @@ mod tests {
         let mut host = HostSession::new(factory);
         host.window_opened(window(7));
         let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
         host.handle(control(1, subscribe(7, &shared)));
         let stream = host.session(1, 7).expect("a session").stream_id;
 
@@ -1619,6 +1713,7 @@ mod tests {
         let mut host = HostSession::new(factory);
         host.window_opened(window(7));
         let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
         host.handle(control(1, subscribe(7, &shared)));
         let stream = host.session(1, 7).expect("a session").stream_id;
 
@@ -1656,6 +1751,7 @@ mod tests {
         let mut host = HostSession::new(factory);
         host.window_opened(window(7));
         let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
         host.handle(control(1, subscribe(7, &shared)));
 
         let mut sequences = Vec::new();
@@ -1687,6 +1783,7 @@ mod tests {
         let mut host = HostSession::new(factory);
         host.window_opened(window(7));
         let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
         host.handle(control(1, subscribe(7, &shared)));
         let before = host.session(1, 7).expect("a session");
 
@@ -1720,6 +1817,7 @@ mod tests {
         let mut host = HostSession::new(factory);
         host.window_opened(window(7));
         let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
         host.handle(control(1, subscribe(7, &shared)));
         create_failures.set(1);
 
@@ -1743,6 +1841,7 @@ mod tests {
         let mut host = HostSession::new(factory);
         host.window_opened(window(7));
         let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
         host.handle(control(1, subscribe(7, &shared)));
 
         let outputs = host.handle(HostInput::Frame(frame(7, 1)));
@@ -1772,6 +1871,7 @@ mod tests {
         let mut host = HostSession::new(factory);
         host.window_opened(window(7));
         let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
         host.handle(control(1, subscribe(7, &shared)));
         let before = host.session(1, 7).expect("a session");
 
@@ -1806,9 +1906,238 @@ mod tests {
         assert_eq!(host.session_count(), 0);
         assert!(log.borrow().create_codecs.is_empty());
 
-        // The refused handshake did not lock the client to a profile.
+        // The refused handshake did not accept the client, so a subscription
+        // is still gated on the handshake.
+        let outputs = host.handle(control(1, subscribe(7, &shared)));
+        assert_eq!(error_codes(&outputs, 1), vec![errors::HANDSHAKE_REQUIRED]);
+        assert_eq!(host.session_count(), 0);
+
+        // An accepted hello unlocks the subscription and tells the client the
+        // catalog, which the refused handshake did not.
+        let outputs = host.handle(control(1, hello(&shared)));
+        assert_eq!(host.session_count(), 0);
+        assert!(
+            outputs.iter().any(|output| matches!(
+                output,
+                HostOutput::Control {
+                    client: 1,
+                    message: ControlMessage::WindowOpened(info),
+                } if info.id == 7
+            )),
+            "the accepted handshake replays the catalog"
+        );
         let outputs = host.handle(control(1, subscribe(7, &shared)));
         assert!(assigned_stream(&outputs, 1).is_some());
+    }
+
+    #[test]
+    fn a_subscription_before_the_handshake_is_refused() {
+        let (factory, log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+
+        let outputs = host.handle(control(1, subscribe(7, &shared)));
+        assert_eq!(
+            error_codes(&outputs, 1),
+            vec![errors::HANDSHAKE_REQUIRED],
+            "the host gates a subscription on an accepted Hello"
+        );
+        assert_eq!(host.session_count(), 0);
+        assert!(log.borrow().create_codecs.is_empty());
+        assert!(log.borrow().keyframe_requests.is_empty());
+
+        host.handle(control(1, hello(&shared)));
+        let outputs = host.handle(control(1, subscribe(7, &shared)));
+        assert!(assigned_stream(&outputs, 1).is_some());
+        assert_eq!(host.session_count(), 1);
+        assert_eq!(
+            log.borrow().keyframe_requests,
+            vec![1],
+            "the new session asked for a keyframe"
+        );
+    }
+
+    #[test]
+    fn a_zero_bitrate_target_is_refused_and_leaves_the_target() {
+        let (factory, log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
+        host.handle(control(1, subscribe(7, &shared)));
+
+        let outputs = host.handle(control(1, bitrate(7, 0)));
+        assert_eq!(error_codes(&outputs, 1), vec![errors::INVALID_BITRATE]);
+        assert_eq!(
+            host.session(1, 7).expect("a session").bitrate_kbps,
+            4_000,
+            "a refused target does not move the session's target"
+        );
+        assert!(log.borrow().bitrates.is_empty());
+        assert_eq!(log.borrow().create_codecs, vec![1]);
+    }
+
+    #[test]
+    fn a_keyframe_request_routes_only_to_the_session_it_names() {
+        let (factory, log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let a_profile = profile(1, 4_000);
+        let b_profile = profile(2, 5_000);
+        host.handle(control(1, hello(&a_profile)));
+        host.handle(control(1, subscribe(7, &a_profile)));
+        host.handle(control(2, hello(&b_profile)));
+        host.handle(control(2, subscribe(7, &b_profile)));
+
+        let a = host.session(1, 7).expect("A's session");
+        let b = host.session(2, 7).expect("B's session");
+        assert_eq!(
+            log.borrow().keyframe_requests,
+            vec![1, 2],
+            "both new sessions asked for a keyframe once"
+        );
+        log.borrow_mut().keyframe_requests.clear();
+
+        let outputs = host.handle(control(
+            1,
+            ControlMessage::RequestKeyframe {
+                window: 7,
+                stream: a.stream_id,
+            },
+        ));
+        assert!(outputs.is_empty(), "a successful request needs no reply");
+        assert_eq!(
+            log.borrow().keyframe_requests,
+            vec![1],
+            "only A's encoder was asked"
+        );
+        assert_eq!(host.session(1, 7), Some(a.clone()));
+        assert_eq!(host.session(2, 7), Some(b.clone()));
+
+        log.borrow_mut().keyframe_requests.clear();
+        host.handle(control(
+            2,
+            ControlMessage::RequestKeyframe {
+                window: 7,
+                stream: b.stream_id,
+            },
+        ));
+        assert_eq!(
+            log.borrow().keyframe_requests,
+            vec![2],
+            "B's request reached B's encoder, not A's"
+        );
+
+        // A request naming a stream this client does not hold is stale, not an
+        // error, and must not touch either session.
+        log.borrow_mut().keyframe_requests.clear();
+        let outputs = host.handle(control(
+            1,
+            ControlMessage::RequestKeyframe {
+                window: 7,
+                stream: b.stream_id,
+            },
+        ));
+        assert!(outputs.is_empty());
+        assert!(log.borrow().keyframe_requests.is_empty());
+        assert_eq!(host.session_count(), 2);
+    }
+
+    #[test]
+    fn a_keyframe_request_failure_is_one_typed_error_for_the_requester() {
+        let log = Rc::new(RefCell::new(FactoryLog::default()));
+        let active = Rc::new(Cell::new(0));
+        let keyframe_failures = Rc::new(Cell::new(0));
+        let factory = MockFactory {
+            budget: 4,
+            active: active.clone(),
+            log: log.clone(),
+            frames_per_encode: 1,
+            encode_failures: Rc::new(Cell::new(0)),
+            bitrate_failures: Rc::new(Cell::new(0)),
+            keyframe_failures: keyframe_failures.clone(),
+            create_failures: Rc::new(Cell::new(0)),
+        };
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let a_profile = profile(1, 4_000);
+        let b_profile = profile(2, 5_000);
+        host.handle(control(1, hello(&a_profile)));
+        host.handle(control(1, subscribe(7, &a_profile)));
+        host.handle(control(2, hello(&b_profile)));
+        host.handle(control(2, subscribe(7, &b_profile)));
+
+        let a = host.session(1, 7).expect("A's session");
+        let b = host.session(2, 7).expect("B's session");
+        assert_eq!(log.borrow().keyframe_requests, vec![1, 2]);
+        keyframe_failures.set(1);
+
+        let outputs = host.handle(control(
+            1,
+            ControlMessage::RequestKeyframe {
+                window: 7,
+                stream: a.stream_id,
+            },
+        ));
+        assert_eq!(
+            error_codes(&outputs, 1),
+            vec![errors::ENCODE_FAILED],
+            "one typed error for the requester"
+        );
+        assert_eq!(
+            host.session(1, 7),
+            Some(a),
+            "a failed keyframe request does not retire the session"
+        );
+        assert_eq!(
+            host.session(2, 7),
+            Some(b),
+            "the other client's session is untouched"
+        );
+        assert_eq!(
+            log.borrow().keyframe_requests,
+            vec![1, 2],
+            "no encoder was asked a second time after the failure"
+        );
+
+        // The next request to the healthy encoder succeeds again.
+        let b_stream = host.session(2, 7).expect("B's session").stream_id;
+        let outputs = host.handle(control(
+            2,
+            ControlMessage::RequestKeyframe {
+                window: 7,
+                stream: b_stream,
+            },
+        ));
+        assert!(outputs.is_empty());
+        assert_eq!(log.borrow().keyframe_requests, vec![1, 2, 2]);
+    }
+
+    #[test]
+    fn a_media_header_carries_the_frames_sent_us() {
+        let (factory, _log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
+        host.handle(control(1, subscribe(7, &shared)));
+
+        let mut captured = frame(7, 1);
+        captured.sent_us = 1_700_000_123_456;
+        let outputs = host.handle(HostInput::Frame(captured));
+        let mut headers = 0;
+        for output in outputs {
+            if let HostOutput::Video { datagram, .. } = output {
+                let (header, _) = decode_media_header(&datagram).expect("a media datagram");
+                assert_eq!(
+                    header.sent_us, 1_700_000_123_456,
+                    "the session copied the caller's timestamp into the header"
+                );
+                headers += 1;
+            }
+        }
+        assert_eq!(headers, 1);
     }
 
     #[test]
@@ -1817,7 +2146,9 @@ mod tests {
         let mut host = HostSession::new(factory);
         host.window_opened(window(7));
         let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
         host.handle(control(1, subscribe(7, &shared)));
+        host.handle(control(2, hello(&shared)));
         host.handle(control(2, subscribe(7, &shared)));
         assert_eq!(host.session_count(), 2);
 
