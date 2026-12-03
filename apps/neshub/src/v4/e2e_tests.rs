@@ -42,7 +42,7 @@ use nesprotocol::v4::control::{
 };
 use nesprotocol::v4::ids::{StreamId, WIRE_VERSION, WindowId};
 use nesprotocol::v4::media::{
-    FLAG_KEYFRAME, MEDIA_VERSION, MediaHeader, MediaKind, decode_media_datagram,
+    FLAG_KEYFRAME, MAX_MEDIA_PAYLOAD, MEDIA_VERSION, MediaHeader, MediaKind, decode_media_datagram,
     encode_media_header,
 };
 use nesprotocol::v4::wire::{
@@ -55,7 +55,7 @@ use tokio::sync::mpsc;
 
 use super::capture::SYNTHETIC_WINDOW;
 use super::capture_loop::CaptureIngest;
-use super::encoded::{CaptureCommands, EncodedSlot, PreEncodedFactory};
+use super::encoded::{CaptureCommands, CaptureFormat, EncodedSlot, PreEncodedFactory};
 use super::host::{V4Event, V4Host, V4HostConfig, V4Server};
 
 /// The catalog's one window. Plan 2A has no compositor identity, so this is the
@@ -265,6 +265,10 @@ impl SinkHandle {
 /// through `tokio::join!`.
 struct TestHost {
     server: V4Server,
+    /// A clone of the host endpoint, used to stop `run`: the host now accepts
+    /// clients forever, so the end of a test's client work must be signalled by
+    /// closing the endpoint rather than by the server returning.
+    closer: iroh::Endpoint,
     events: mpsc::Sender<V4Event>,
     slot: EncodedSlot,
     sink: SinkHandle,
@@ -282,7 +286,18 @@ async fn start_host() -> TestHost {
         .expect("an in-process host endpoint");
 
     let (sink, handle) = TestCaptureSink::new();
-    let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, sink);
+    let factory = PreEncodedFactory::new(
+        WINDOW,
+        CODEC_ID_H264,
+        CaptureFormat {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bit_depth: 8,
+            chroma: 0,
+        },
+        sink,
+    );
     let slot = factory
         .slot(WINDOW)
         .expect("the factory captures the synthetic window");
@@ -291,6 +306,7 @@ async fn start_host() -> TestHost {
 
     TestHost {
         addr: endpoint.addr(),
+        closer: endpoint.clone(),
         server: V4Server::new(endpoint, host, events_rx),
         events,
         slot,
@@ -401,6 +417,7 @@ async fn expect_quiet(
 async fn one_client_receives_one_window_over_v4_iroh() {
     let TestHost {
         server,
+        closer,
         events,
         slot: _slot,
         sink,
@@ -668,8 +685,288 @@ async fn one_client_receives_one_window_over_v4_iroh() {
 
         // End the session the way a client that is leaving should: send the
         // application close and drain the endpoint. The host's loop must end its
-        // session, not keep serving a peer that is gone.
+        // session and return to `accept`, not keep serving a peer that is gone.
         client.close().await;
+        // Nothing else will dial, so the test is what stops the accept loop.
+        closer.close().await;
+    };
+
+    let (server_result, ()) = tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::join!(server.run(), client_work)
+    })
+    .await
+    .expect("the session finished within the limit");
+    server_result.expect("the host served its one client to a clean end");
+}
+
+/// A frame larger than one datagram is split by the host, arrives as several
+/// indexed datagrams, and the client's own reassembler puts it back together.
+///
+/// The single-packet test above proves routing and the media header. This one
+/// proves the other half of the wire contract: `packet_index`/`packet_count`
+/// describe the split, and `nesvideo`'s [`nesvideo::v4::FrameAssembler`] — the
+/// exact code the client runs — rebuilds the access unit byte for byte. The
+/// datagrams are fed to it out of order on purpose; QUIC datagrams are not
+/// ordered and the reassembler exists because of that.
+#[tokio::test]
+async fn a_multi_datagram_frame_arrives_with_indices_and_reassembles() {
+    let TestHost {
+        server,
+        closer,
+        events,
+        slot: _slot,
+        sink: _sink,
+        addr,
+    } = start_host().await;
+    let ticket = NestriTicket::new(addr, "v4-e2e-multi".to_owned());
+
+    let client_work = async {
+        let client_endpoint = iroh::Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .transport_config(transport())
+            .bind()
+            .await
+            .expect("an in-process client endpoint");
+        let mut client = tokio::time::timeout(
+            CONNECT_LIMIT,
+            V4Client::connect_with(client_endpoint, &ticket, profile()),
+        )
+        .await
+        .expect("the client dials the host within the limit")
+        .expect("a v4 connection and an accepted hello");
+
+        let early = client.session.select(WINDOW);
+        client.send(early).await.expect("control writes");
+        let mut delivered = Vec::new();
+        pump_until(
+            &mut client,
+            &mut delivered,
+            ARRIVE_LIMIT,
+            "the assigned stream",
+            |client| {
+                client
+                    .session
+                    .subscription(WINDOW)
+                    .and_then(|subscription| subscription.stream)
+                    .is_some()
+            },
+        )
+        .await;
+        let stream = client
+            .session
+            .subscription(WINDOW)
+            .and_then(|subscription| subscription.stream)
+            .expect("the pump returned only once a stream was assigned");
+
+        // Three datagrams: two full payloads and a tail. The bytes are seeded
+        // so a search for them in a control frame would be unmistakable.
+        let frame_bytes: Vec<u8> = (0..(MAX_MEDIA_PAYLOAD * 2 + 517))
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(0xC3))
+            .collect();
+        let ipc = encode_ipc_frame(
+            STREAM_VIDEO,
+            CODEC_H264,
+            FLAG_KEYFRAME,
+            TIMESTAMP_MS,
+            1920,
+            1080,
+            &frame_bytes,
+        );
+        let V4Event::Frame {
+            captured,
+            encoded,
+            codec_id,
+        } = CaptureIngest::new(CODEC_ID_H264)
+            .ingest(&ipc)
+            .expect("a well-formed H.264 layer frame")
+        else {
+            panic!("a captured frame is a frame event");
+        };
+        let expected_packets = encoded.data.len();
+        assert_eq!(
+            expected_packets,
+            3,
+            "a payload over two budgets is three packets: {} bytes of {MAX_MEDIA_PAYLOAD}",
+            frame_bytes.len()
+        );
+        events
+            .send(V4Event::Frame {
+                captured,
+                encoded,
+                codec_id,
+            })
+            .await
+            .expect("the host loop is still running");
+
+        pump_until_frames(
+            &mut client,
+            &mut delivered,
+            expected_packets,
+            ARRIVE_LIMIT,
+            "every datagram of the split frame",
+        )
+        .await;
+
+        // The header describes the split honestly: one frame sequence, indices
+        // 0..N, and a count that matches the number of datagrams.
+        let frame_seq = delivered[0].header.frame_seq;
+        let mut indices: Vec<u16> = Vec::new();
+        for datagram in &delivered {
+            assert_eq!(
+                datagram.header.frame_seq, frame_seq,
+                "every datagram belongs to the same access unit"
+            );
+            assert_eq!(
+                datagram.header.packet_count, expected_packets as u16,
+                "the header counts the packets of the whole frame"
+            );
+            assert_eq!(datagram.stream, stream);
+            assert!(datagram.header.is_keyframe());
+            indices.push(datagram.header.packet_index);
+        }
+        indices.sort_unstable();
+        assert_eq!(
+            indices,
+            (0..expected_packets as u16).collect::<Vec<_>>(),
+            "the datagrams carry every packet index exactly once"
+        );
+        assert_eq!(
+            client
+                .session
+                .stream(stream)
+                .map(|state| (state.datagrams, state.bytes, state.frames)),
+            Some((expected_packets as u64, frame_bytes.len() as u64, 1)),
+            "the client counted three datagrams of one frame, not three frames"
+        );
+
+        // The client's own reassembler, fed newest-first, rebuilds the exact
+        // bytes the layer encoded — the split and the join agree on the seam.
+        let mut assembler = nesvideo::v4::FrameAssembler::default();
+        let mut assembled = None;
+        for datagram in delivered.iter().rev() {
+            if let Some(unit) = assembler.push(&datagram.header, &datagram.data) {
+                assert!(assembled.is_none(), "one frame must complete exactly once");
+                assembled = Some(unit);
+            }
+        }
+        assert_eq!(
+            assembled.as_deref(),
+            Some(frame_bytes.as_slice()),
+            "the datagrams reassemble to the encoded access unit, byte for byte"
+        );
+
+        client.close().await;
+        closer.close().await;
+    };
+
+    let (server_result, ()) = tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::join!(server.run(), client_work)
+    })
+    .await
+    .expect("the session finished within the limit");
+    server_result.expect("the host served its one client to a clean end");
+}
+
+/// A client-originated keyframe request reaches the layer exactly once.
+///
+/// The subscription itself asks for a keyframe, so the test establishes that
+/// baseline first and then asserts that the client's `RequestKeyframe` adds
+/// exactly one more command — not zero (dropped) and not two (duplicated on the
+/// way through the session and the encoder adapter).
+#[tokio::test]
+async fn a_client_request_keyframe_reaches_the_command_sink_once() {
+    let TestHost {
+        server,
+        closer,
+        events: _events,
+        slot: _slot,
+        sink,
+        addr,
+    } = start_host().await;
+    let ticket = NestriTicket::new(addr, "v4-e2e-keyframe".to_owned());
+
+    let client_work = async {
+        let client_endpoint = iroh::Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .transport_config(transport())
+            .bind()
+            .await
+            .expect("an in-process client endpoint");
+        let mut client = tokio::time::timeout(
+            CONNECT_LIMIT,
+            V4Client::connect_with(client_endpoint, &ticket, profile()),
+        )
+        .await
+        .expect("the client dials the host within the limit")
+        .expect("a v4 connection and an accepted hello");
+
+        let early = client.session.select(WINDOW);
+        client.send(early).await.expect("control writes");
+        let mut delivered = Vec::new();
+        pump_until(
+            &mut client,
+            &mut delivered,
+            ARRIVE_LIMIT,
+            "the assigned stream",
+            |client| {
+                client
+                    .session
+                    .subscription(WINDOW)
+                    .and_then(|subscription| subscription.stream)
+                    .is_some()
+            },
+        )
+        .await;
+
+        // The subscription asked the layer for a keyframe before any frame
+        // existed. That one is the baseline, not the thing under test.
+        assert!(
+            sink.wait_for(Command::Keyframe, ARRIVE_LIMIT).await,
+            "the subscription asked the layer for a keyframe"
+        );
+        assert_eq!(
+            sink.seen(),
+            vec![Command::Keyframe],
+            "one subscription, one initial keyframe request"
+        );
+
+        let request = client.session.request_keyframe(WINDOW);
+        assert_eq!(
+            request.len(),
+            1,
+            "a request naming an assigned stream is one control message"
+        );
+        client.send(request).await.expect("the request is written");
+
+        let deadline = Instant::now() + ARRIVE_LIMIT;
+        while sink.seen().len() < 2 && Instant::now() < deadline {
+            tokio::time::sleep(TICK).await;
+        }
+        assert_eq!(
+            sink.seen(),
+            vec![Command::Keyframe, Command::Keyframe],
+            "exactly one additional keyframe request reached the layer, and nothing else"
+        );
+
+        // A request is control, not media: it must not make the host send a
+        // frame of its own, and it must not change the bitrate target.
+        expect_quiet(
+            &mut client,
+            &mut delivered,
+            0,
+            "a keyframe request produces no media and no bitrate command",
+        )
+        .await;
+        assert!(
+            !sink
+                .seen()
+                .iter()
+                .any(|command| matches!(command, Command::Bitrate(_))),
+            "the request did not touch the bitrate target"
+        );
+
+        client.close().await;
+        closer.close().await;
     };
 
     let (server_result, ()) = tokio::time::timeout(Duration::from_secs(40), async {
@@ -691,6 +988,7 @@ async fn one_client_receives_one_window_over_v4_iroh() {
 async fn no_control_envelope_carries_media_bytes() {
     let TestHost {
         server,
+        closer,
         events,
         slot: _slot,
         sink: _sink,
@@ -823,6 +1121,7 @@ async fn no_control_envelope_carries_media_bytes() {
         connection.close(0u32.into(), b"raw client done");
         drop(connection);
         client_endpoint.close().await;
+        closer.close().await;
     };
 
     let (server_result, ()) = tokio::time::timeout(Duration::from_secs(40), async {
@@ -943,6 +1242,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 async fn connect_with_uses_the_callers_endpoint() {
     let TestHost {
         server,
+        closer,
         events: _events,
         slot: _slot,
         sink: _sink,
@@ -982,6 +1282,7 @@ async fn connect_with_uses_the_callers_endpoint() {
             "the handshake over the caller's endpoint is answered"
         );
         client.close().await;
+        closer.close().await;
     };
 
     let (server_result, ()) = tokio::time::timeout(Duration::from_secs(40), async {

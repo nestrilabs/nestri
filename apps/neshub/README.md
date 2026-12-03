@@ -53,7 +53,9 @@ RUST_LOG=neshub=debug cargo run --bin neshub
 
 `--v4` is a separate, opt-in slice: one client, one synthetic window, video on
 v4 datagrams and control on `ALPN_V4`. It reads the same `nescapture` IPC and
-does not speak the v2 wire. It serves one connection and exits.
+does not speak the v2 wire. It serves one client at a time and keeps accepting:
+a failed handshake, a second client, or a disconnect closes that connection and
+returns to `accept()`, so a reconnect does not restart the hub.
 
 ```bash
 cargo run --bin neshub -- --v4 --relay none

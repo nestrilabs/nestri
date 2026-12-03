@@ -23,7 +23,7 @@ use crate::ticket::NestriTicket;
 use crate::v4::ALPN_V4;
 use crate::v4::capture::SYNTHETIC_WINDOW;
 use crate::v4::capture_loop::{CaptureLoop, DatagramCommands};
-use crate::v4::encoded::PreEncodedFactory;
+use crate::v4::encoded::{CaptureFormat, PreEncodedFactory};
 use crate::v4::host::{V4Event, V4Host, V4HostConfig, V4Server};
 use nesprotocol::v4::codec::CODEC_ID_H264;
 use nesprotocol::{ALPNS, Carrier};
@@ -273,16 +273,25 @@ async fn run_v4(args: Args) -> Result<()> {
     // host config so a frame from a differently configured layer is dropped
     // instead of published under an H.264 session.
     let codec_id = CODEC_ID_H264;
+    // The layer's picture, stated once: the factory refuses a profile that
+    // disagrees with it and the catalog advertises exactly this.
+    let format = CaptureFormat {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bit_depth: 8,
+        chroma: 0,
+    };
     let commands = DatagramCommands::new(DatagramCommands::DEFAULT_PATH)
         .context("create the layer command socket")?;
-    let factory = PreEncodedFactory::new(SYNTHETIC_WINDOW, codec_id, commands);
+    let factory = PreEncodedFactory::new(SYNTHETIC_WINDOW, codec_id, format, commands);
     let host = V4Host::new(
         factory,
         V4HostConfig {
             window: SYNTHETIC_WINDOW,
-            width: 1920,
-            height: 1080,
-            fps: 60,
+            width: format.width,
+            height: format.height,
+            fps: format.fps,
             codec_id,
         },
     );
@@ -321,6 +330,10 @@ async fn run_v4(args: Args) -> Result<()> {
     let mut capture_task = tokio::spawn(capture.run());
 
     tracing::info!("v4 host ready: one synthetic window, one client, no FEC and no audio");
+    // The server accepts for as long as the endpoint and the capture are alive:
+    // a failed handshake, a refused second client or a disconnect does not
+    // return from it, so the capture task is only aborted when there is no
+    // capture left to serve or no endpoint to accept on.
     let server = V4Server::new(endpoint, host, events_rx).run();
     let outcome = tokio::select! {
         served = server => {

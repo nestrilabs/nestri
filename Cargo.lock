@@ -3040,6 +3040,7 @@ dependencies = [
  "nesclient",
  "nesprotocol",
  "nessession",
+ "nesvideo",
  "serde",
  "serde_json",
  "tokio",

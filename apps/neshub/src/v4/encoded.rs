@@ -58,6 +58,67 @@ pub trait CaptureCommands: Send {
     fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError>;
 }
 
+/// What the layer's encoder produces, beyond its codec.
+///
+/// The v4 profile is a promise about the picture a client can decode: codec,
+/// size, rate, component depth and chroma format. The layer's IPC frame names
+/// only the codec and the size, so the rest is configuration the host must
+/// state rather than infer. A profile is refused when it disagrees with this
+/// value, before a session exists, because the host cannot transcode, resize or
+/// drop from 10 bits to 8 — it can only carry the bytes the layer made.
+///
+/// Size is also checked per frame by the host: the IPC carries a picture size
+/// and a layer reconfigured to another resolution would otherwise be advertised
+/// as the one the catalog promised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureFormat {
+    /// Encoded picture width in pixels.
+    pub width: u32,
+    /// Encoded picture height in pixels.
+    pub height: u32,
+    /// Frames per second the layer is configured to produce.
+    pub fps: u16,
+    /// Bits per component the layer encodes: 8, 10 or 12.
+    pub bit_depth: u8,
+    /// The chroma format id the layer encodes, opaque to the host.
+    pub chroma: u8,
+}
+
+impl CaptureFormat {
+    /// The first field that disagrees with `profile`, if any.
+    ///
+    /// Named field-by-field so a refusal says which promise the profile broke
+    /// rather than "profile mismatch"; a client author needs to know whether to
+    /// ask for another size, rate or depth.
+    fn mismatch(&self, profile: &ClientProfile) -> Option<String> {
+        if profile.width != self.width || profile.height != self.height {
+            return Some(format!(
+                "profile asks for {}x{} but the layer captures {}x{}",
+                profile.width, profile.height, self.width, self.height
+            ));
+        }
+        if profile.fps != self.fps {
+            return Some(format!(
+                "profile asks for {} fps but the layer captures {} fps",
+                profile.fps, self.fps
+            ));
+        }
+        if profile.bit_depth != self.bit_depth {
+            return Some(format!(
+                "profile asks for {}-bit components but the layer captures {}-bit",
+                profile.bit_depth, self.bit_depth
+            ));
+        }
+        if profile.chroma != self.chroma {
+            return Some(format!(
+                "profile asks for chroma {} but the layer captures chroma {}",
+                profile.chroma, self.chroma
+            ));
+        }
+        None
+    }
+}
+
 /// The command sink shared by every encoder one factory creates.
 ///
 /// `Mutex<Box<dyn CaptureCommands>>` rather than `Arc<dyn CaptureCommands +
@@ -163,23 +224,33 @@ pub struct PreEncodedFactory {
     /// The codec the layer's IPC frames carry. A profile must name this codec;
     /// the host cannot transcode.
     codec_id: u16,
+    /// The picture the layer's encoder produces. A profile must agree with it
+    /// in size, rate, depth and chroma, for the same reason as the codec: the
+    /// host carries bytes, it does not convert them.
+    format: CaptureFormat,
     slots: BTreeMap<WindowId, EncodedSlot>,
     sink: Arc<Sink>,
 }
 
 impl PreEncodedFactory {
     /// A factory for the one window the layer captures, whose frames are
-    /// `codec_id`, with `commands` as the layer's command sink.
+    /// `codec_id` and `format`, with `commands` as the layer's command sink.
     ///
-    /// The codec is a constructor argument because the refusal has to happen
-    /// at subscription time, before any frame arrives: the factory cannot wait
-    /// to learn the codec from the first datagram and still refuse an
+    /// The codec and format are constructor arguments because the refusal has
+    /// to happen at subscription time, before any frame arrives: the factory
+    /// cannot wait to learn them from the first datagram and still refuse an
     /// incompatible profile before it is negotiated.
-    pub fn new(window: WindowId, codec_id: u16, commands: impl CaptureCommands + 'static) -> Self {
+    pub fn new(
+        window: WindowId,
+        codec_id: u16,
+        format: CaptureFormat,
+        commands: impl CaptureCommands + 'static,
+    ) -> Self {
         let mut slots = BTreeMap::new();
         slots.insert(window, EncodedSlot::new());
         Self {
             codec_id,
+            format,
             slots,
             sink: Arc::new(Sink::new(commands)),
         }
@@ -192,6 +263,15 @@ impl PreEncodedFactory {
     /// first capture.
     pub fn codec_id(&self) -> u16 {
         self.codec_id
+    }
+
+    /// The picture the layer's encoder produces.
+    ///
+    /// The host pins the same value in its config and drops any captured frame
+    /// whose size disagrees, so a layer reconfigured mid-run cannot be
+    /// advertised under the catalog entry a client subscribed to.
+    pub fn format(&self) -> CaptureFormat {
+        self.format
     }
 
     /// The slot the capture loop publishes this window's frames into.
@@ -227,6 +307,14 @@ impl EncoderFactory for PreEncodedFactory {
                     profile.codec_id, self.codec_id
                 ),
             });
+        }
+
+        if let Some(reason) = self.format.mismatch(profile) {
+            // The layer's picture is fixed for the life of this process, so a
+            // profile that names another size, rate, depth or chroma would be
+            // attached to bytes its decoder cannot use. Refuse it now, with
+            // the field that disagreed, rather than after the first frame.
+            return Err(EncodeError::Refused { reason });
         }
 
         let slot = self
@@ -392,6 +480,18 @@ mod tests {
         }
     }
 
+    /// The picture the layer is configured to produce in these tests: 1080p60,
+    /// 8-bit, chroma 0 — the same values `profile()` names.
+    fn format() -> CaptureFormat {
+        CaptureFormat {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bit_depth: 8,
+            chroma: 0,
+        }
+    }
+
     fn captured_at(seq: u32) -> CapturedFrame {
         CapturedFrame {
             window: WINDOW,
@@ -413,7 +513,7 @@ mod tests {
     #[test]
     fn a_published_frame_is_returned_by_the_session_encoder() {
         let (commands, _seen) = RecordingCommands::new();
-        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), commands);
         let slot = factory
             .slot(WINDOW)
             .expect("the factory captures this window");
@@ -441,7 +541,7 @@ mod tests {
     #[test]
     fn a_stale_slot_frame_is_not_returned_for_a_newer_capture_event() {
         let (commands, _seen) = RecordingCommands::new();
-        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), commands);
         let slot = factory
             .slot(WINDOW)
             .expect("the factory captures this window");
@@ -475,7 +575,7 @@ mod tests {
     #[test]
     fn a_delta_is_not_returned_before_a_keyframe() {
         let (commands, _seen) = RecordingCommands::new();
-        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), commands);
         let slot = factory
             .slot(WINDOW)
             .expect("the factory captures this window");
@@ -508,7 +608,7 @@ mod tests {
     #[test]
     fn an_empty_slot_idles_the_session() {
         let (commands, _seen) = RecordingCommands::new();
-        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), commands);
         let mut encoder = factory
             .create(&profile(CODEC_ID_H264), WINDOW)
             .expect("H.264 matches the capture codec");
@@ -525,7 +625,7 @@ mod tests {
     #[test]
     fn a_cleared_slot_idles_the_session() {
         let (commands, _seen) = RecordingCommands::new();
-        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), commands);
         let slot = factory
             .slot(WINDOW)
             .expect("the factory captures this window");
@@ -548,7 +648,7 @@ mod tests {
     #[test]
     fn a_profile_with_the_wrong_codec_is_refused() {
         let (commands, _seen) = RecordingCommands::new();
-        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), commands);
 
         let refused = factory.create(&profile(CODEC_ID_H265), WINDOW);
 
@@ -561,7 +661,7 @@ mod tests {
     #[test]
     fn a_pyrowave_profile_is_refused_until_v4_pyrowave_exists() {
         let (commands, _seen) = RecordingCommands::new();
-        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), commands);
 
         match factory.create(&profile(CODEC_ID_PYROWAVE), WINDOW) {
             Err(EncodeError::Refused { reason }) => {
@@ -575,7 +675,8 @@ mod tests {
         }
 
         let (commands, _seen) = RecordingCommands::new();
-        let mut pyro_capture = PreEncodedFactory::new(WINDOW, CODEC_ID_PYROWAVE, commands);
+        let mut pyro_capture =
+            PreEncodedFactory::new(WINDOW, CODEC_ID_PYROWAVE, format(), commands);
         assert!(
             pyro_capture
                 .create(&profile(CODEC_ID_PYROWAVE), WINDOW)
@@ -590,10 +691,88 @@ mod tests {
         );
     }
 
+    /// A 4K profile cannot be attached to a 1080p capture: the host would send
+    /// 1920x1080 bytes that the client asked to scale above its own surface.
+    #[test]
+    fn a_4k_profile_is_refused() {
+        let (commands, _seen) = RecordingCommands::new();
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), commands);
+        let mut asked = profile(CODEC_ID_H264);
+        asked.width = 3840;
+        asked.height = 2160;
+
+        match factory.create(&asked, WINDOW) {
+            Err(EncodeError::Refused { reason }) => assert!(
+                reason.contains("3840x2160") && reason.contains("1920x1080"),
+                "the refusal names both pictures: {reason}"
+            ),
+            Err(other) => panic!("a 4K profile is refused, but not as a refusal: {other:?}"),
+            Ok(_) => panic!("a 4K profile must not be attached to a 1080p capture"),
+        }
+    }
+
+    /// 10-bit capture bytes decoded as 8-bit are a wrong picture, not a
+    /// slightly worse one. The depth is part of the profile's promise.
+    #[test]
+    fn a_10_bit_profile_is_refused() {
+        let (commands, _seen) = RecordingCommands::new();
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), commands);
+        let mut asked = profile(CODEC_ID_H264);
+        asked.bit_depth = 10;
+
+        match factory.create(&asked, WINDOW) {
+            Err(EncodeError::Refused { reason }) => assert!(
+                reason.contains("10-bit") && reason.contains("8-bit"),
+                "the refusal names both depths: {reason}"
+            ),
+            Err(other) => panic!("a 10-bit profile is refused, not failed: {other:?}"),
+            Ok(_) => panic!("a 10-bit profile must not be attached to 8-bit capture"),
+        }
+    }
+
+    /// The rate is advertised to the client and used for pacing; a client that
+    /// asked for 120 fps is not served by a 60 fps layer.
+    #[test]
+    fn a_120_fps_profile_is_refused() {
+        let (commands, _seen) = RecordingCommands::new();
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), commands);
+        let mut asked = profile(CODEC_ID_H264);
+        asked.fps = 120;
+
+        match factory.create(&asked, WINDOW) {
+            Err(EncodeError::Refused { reason }) => assert!(
+                reason.contains("120 fps") && reason.contains("60 fps"),
+                "the refusal names both rates: {reason}"
+            ),
+            Err(other) => panic!("a 120 fps profile is refused, not failed: {other:?}"),
+            Ok(_) => panic!("a 120 fps profile must not be attached to 60 fps capture"),
+        }
+    }
+
+    /// Chroma is opaque to the host, which makes it exactly the kind of field
+    /// that would otherwise be ignored: the ids only mean something to the
+    /// decoder, so the host must compare the numbers rather than assume.
+    #[test]
+    fn a_chroma_mismatch_profile_is_refused() {
+        let (commands, _seen) = RecordingCommands::new();
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), commands);
+        let mut asked = profile(CODEC_ID_H264);
+        asked.chroma = 1;
+
+        match factory.create(&asked, WINDOW) {
+            Err(EncodeError::Refused { reason }) => assert!(
+                reason.contains("chroma 1") && reason.contains("chroma 0"),
+                "the refusal names both chroma formats: {reason}"
+            ),
+            Err(other) => panic!("a chroma mismatch is refused, not failed: {other:?}"),
+            Ok(_) => panic!("a chroma mismatch must not be attached to this capture"),
+        }
+    }
+
     #[test]
     fn a_bitrate_change_reaches_only_the_command_sink() {
         let (commands, seen) = RecordingCommands::new();
-        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), commands);
         let slot = factory
             .slot(WINDOW)
             .expect("the factory captures this window");
@@ -620,7 +799,7 @@ mod tests {
     #[test]
     fn a_keyframe_request_reaches_only_the_command_sink() {
         let (commands, seen) = RecordingCommands::new();
-        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), commands);
         let slot = factory
             .slot(WINDOW)
             .expect("the factory captures this window");
@@ -663,7 +842,7 @@ mod tests {
 
     #[test]
     fn a_dropped_command_is_reported_not_swallowed() {
-        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, DroppingCommands);
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), DroppingCommands);
         let slot = factory
             .slot(WINDOW)
             .expect("the factory captures this window");
@@ -703,7 +882,7 @@ mod tests {
     #[test]
     fn a_window_the_factory_does_not_capture_is_refused() {
         let (commands, _seen) = RecordingCommands::new();
-        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), commands);
 
         assert!(factory.slot(WINDOW + 1).is_none());
         assert!(

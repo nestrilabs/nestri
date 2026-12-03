@@ -39,6 +39,13 @@ pub const HANDSHAKE_REQUIRED: u16 = 0x0308;
 /// A bitrate target of zero names no picture budget.
 pub const INVALID_BITRATE: u16 = 0x0309;
 
+/// A control request's envelope decoded but its body did not.
+///
+/// The peer asked for something in a message shape this build cannot read, so
+/// the answer is a typed refusal rather than silence: a client waiting for a
+/// `StreamAssigned` that will never come would hang instead of retrying.
+pub const MALFORMED_MESSAGE: u16 = 0x030A;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,6 +65,7 @@ mod tests {
             UNSUPPORTED_WIRE_VERSION,
             HANDSHAKE_REQUIRED,
             INVALID_BITRATE,
+            MALFORMED_MESSAGE,
         ];
         for (index, code) in codes.iter().enumerate() {
             assert!(

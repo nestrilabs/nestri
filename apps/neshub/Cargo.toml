@@ -34,3 +34,7 @@ nessession = { path = "../../crates/nessession" }
 # against the real host over one in-process iroh connection. It is a dev
 # dependency because the hub binary itself never links the client.
 nesclient = { path = "../../crates/nesclient" }
+# The multi-datagram end-to-end test feeds the host's datagrams through the
+# client's own `FrameAssembler`, so the split and the reassembly seam are
+# tested against each other rather than against a test copy.
+nesvideo = { path = "../nesvideo" }

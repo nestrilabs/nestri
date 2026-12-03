@@ -23,14 +23,15 @@ use std::time::Duration;
 use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use nesprotocol::v4::control::{
-    CaptureSources, DecodedControl, WindowInfo, WindowRole, decode_control_message,
+    CaptureSources, ControlMessage, DecodedControl, WindowInfo, WindowRole, decode_control_message,
     encode_control_message,
 };
+use nesprotocol::v4::errors;
 use nesprotocol::v4::ids::{ClientId, WindowId};
 use nesprotocol::v4::media::MAX_MEDIA_DATAGRAM_BYTES;
 use nesprotocol::v4::wire::{
-    CONTROL_FRAME_PREFIX_LEN, control_frame_len, decode_envelope, encode_control_frame,
-    encode_envelope,
+    CONTROL_FRAME_PREFIX_LEN, FLAG_REQUEST, control_frame_len, decode_envelope,
+    encode_control_frame, encode_envelope,
 };
 use nessession::{CapturedFrame, EncodedFrame, HostInput, HostOutput, HostSession};
 use tokio::sync::mpsc;
@@ -59,6 +60,25 @@ pub const V4_CLIENT: ClientId = 1;
 /// stream accept are bounded. Five seconds is far longer than a healthy write
 /// and far shorter than a client would wait before deciding the host is dead.
 const CONTROL_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The application close code for a control stream this host cannot read.
+///
+/// The stream's length framing was intact, so the peer spoke the wire badly
+/// rather than slowly; there is no message to answer and no way to resynchronise
+/// a stream whose contents are unknown. Non-zero on purpose: 0 is a clean end,
+/// and a client that logged "clean close" after sending nonsense would hide the
+/// bug it needs to fix.
+const CLOSE_UNREADABLE_CONTROL: u32 = 0x10;
+
+/// The application close code for a second client while one is already active.
+const CLOSE_BUSY: u32 = 0x11;
+
+/// The application close code for a connection that did not speak [`ALPN_V4`].
+///
+/// The endpoint advertises one ALPN; a peer that negotiated another one asked
+/// this host for a protocol it does not serve. Non-zero so the refusal is not
+/// mistaken for a clean end of a v4 session.
+const CLOSE_NOT_V4: u32 = 0x12;
 
 /// What the synthetic window claims about itself.
 ///
@@ -152,6 +172,19 @@ pub enum V4Output {
         /// The datagram, header included.
         datagram: Vec<u8>,
     },
+    /// The connection must be closed with a non-zero application code.
+    ///
+    /// Only an unreadable control frame produces one: the stream's framing was
+    /// intact, so the peer is speaking this wire badly rather than merely
+    /// slowly, and there is no request to answer. Everything else ends with a
+    /// normal close so a client can tell a protocol refusal from a session that
+    /// finished.
+    Close {
+        /// The application close code; never zero.
+        code: u32,
+        /// Why, for the peer's log and ours.
+        reason: &'static str,
+    },
 }
 
 /// The host side of one v4 session: a catalog, sessions and the slot they read.
@@ -179,6 +212,20 @@ impl V4Host {
             factory.codec_id(),
             config.codec_id,
             "the host must pin the codec the factory's layer actually encodes"
+        );
+        let picture = factory.format();
+        assert!(
+            picture.width == config.width
+                && picture.height == config.height
+                && picture.fps == config.fps,
+            "the catalog must describe the picture the layer actually produces: \
+             config {}x{}@{} but the layer captures {}x{}@{}",
+            config.width,
+            config.height,
+            config.fps,
+            picture.width,
+            picture.height,
+            picture.fps
         );
         assert!(
             config.width > 0 && config.height > 0 && config.fps > 0,
@@ -213,39 +260,79 @@ impl V4Host {
                 encoded,
                 codec_id,
             } => self.on_frame(captured, encoded, codec_id),
-            V4Event::ClientGone(client) => self
-                .host
-                .handle(HostInput::ClientGone(client))
-                .into_iter()
-                .filter_map(encode_output)
-                .collect(),
+            V4Event::ClientGone(client) => {
+                // No encoder will read the slot until the next subscription.
+                // A frame left there belongs to a session that is over, and a
+                // duplicate of the last picture presented as new is worse than
+                // a blank first frame.
+                self.slot.clear();
+                self.host
+                    .handle(HostInput::ClientGone(client))
+                    .into_iter()
+                    .filter_map(encode_output)
+                    .collect()
+            }
         }
     }
 
     /// One client's control envelope.
     ///
-    /// Everything that is not a message this build knows is ignored, as the
-    /// wire requires: an unknown kind, a body that does not decode, or enough
-    /// bytes to fail the envelope's own bounds. None of them is a reason to
-    /// drop a connection, and there is no request here to answer with a typed
-    /// error.
+    /// A kind this build does not define is ignored, as the wire requires: it
+    /// may be a newer peer's message and there is nothing to answer.
+    ///
+    /// A *known* message whose body does not decode is different. If the
+    /// envelope carries [`FLAG_REQUEST`], the peer is waiting for an answer —
+    /// usually a `StreamAssigned` — and dropping the message in silence leaves
+    /// it waiting forever. The host answers with a typed [`ControlMessage::Error`]
+    /// naming the kind and the decode failure. A frame whose *envelope* does not
+    /// decode is worse: the stream's contents are unknowable, so the connection
+    /// is closed with a non-zero application code instead of being read on.
     fn on_control(&mut self, client: ClientId, bytes: &[u8]) -> Vec<V4Output> {
         let envelope = match decode_envelope(bytes) {
             Ok(envelope) => envelope,
             Err(error) => {
-                tracing::debug!(%client, "ignoring a control frame that is not an envelope: {error}");
-                return Vec::new();
+                tracing::warn!(
+                    %client,
+                    "closing the connection: a control frame is not an envelope: {error}"
+                );
+                return vec![V4Output::Close {
+                    code: CLOSE_UNREADABLE_CONTROL,
+                    reason: "control frame is not an envelope",
+                }];
             }
         };
         let decoded = match decode_control_message(&envelope) {
             Ok(decoded) => decoded,
             Err(error) => {
-                tracing::debug!(
+                if envelope.flags & FLAG_REQUEST == 0 {
+                    // Nothing is waiting on this one: a report or a response
+                    // this build cannot read changes no state and needs no
+                    // answer.
+                    tracing::debug!(
+                        %client,
+                        kind = format_args!("{:#06x}", envelope.kind),
+                        "ignoring a control message this build cannot read: {error}"
+                    );
+                    return Vec::new();
+                }
+                tracing::warn!(
                     %client,
                     kind = format_args!("{:#06x}", envelope.kind),
-                    "ignoring a control message this build cannot read: {error}"
+                    "refusing a malformed control request: {error}"
                 );
-                return Vec::new();
+                let reply = ControlMessage::Error {
+                    code: errors::MALFORMED_MESSAGE,
+                    message: format!(
+                        "control kind {:#06x} does not decode: {error}",
+                        envelope.kind
+                    ),
+                };
+                return encode_output(HostOutput::Control {
+                    client,
+                    message: reply,
+                })
+                .into_iter()
+                .collect();
             }
         };
         let DecodedControl::Message(message) = decoded else {
@@ -295,6 +382,19 @@ impl V4Host {
                 codec_id,
                 expected = self.config.codec_id,
                 "ignoring a frame encoded with a codec this host did not pin"
+            );
+            return Vec::new();
+        }
+        // The catalog promised one picture. A layer reconfigured to another
+        // resolution would otherwise be packetised under that promise and the
+        // client would scale or crop bytes it was told were 1080p.
+        if captured.width != self.config.width || captured.height != self.config.height {
+            tracing::warn!(
+                width = captured.width,
+                height = captured.height,
+                expected_width = self.config.width,
+                expected_height = self.config.height,
+                "ignoring a frame whose picture size differs from the advertised window"
             );
             return Vec::new();
         }
@@ -363,8 +463,25 @@ async fn read_control(recv: &mut RecvStream) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Write every output to the connection. `false` means the control stream is
-/// gone and the session should end.
+/// Why a served session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionEnd {
+    /// The client, its control stream or the transport ended the session.
+    Normal,
+    /// The peer sent a control frame this host cannot read; close with a code.
+    Unreadable {
+        /// The non-zero application close code.
+        code: u32,
+        /// Why, for the peer's log.
+        reason: &'static str,
+    },
+    /// The capture side is gone; no later session can be served.
+    CaptureGone,
+    /// The endpoint closed while this session was active.
+    EndpointClosed,
+}
+
+/// Write every output to the connection. `Some(end)` means the session is over.
 ///
 /// Control and media share this loop, so a control write is bounded: a client
 /// that stops reading its stream must not hold every later datagram behind an
@@ -374,7 +491,7 @@ async fn write_outputs(
     connection: &Connection,
     send: &mut SendStream,
     outputs: Vec<V4Output>,
-) -> bool {
+) -> Option<SessionEnd> {
     for output in outputs {
         match output {
             V4Output::Control { bytes, .. } => {
@@ -384,14 +501,14 @@ async fn write_outputs(
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
                         tracing::warn!("v4 control stream write failed: {error}");
-                        return false;
+                        return Some(SessionEnd::Normal);
                     }
                     Err(_) => {
                         tracing::warn!(
                             timeout_ms = CONTROL_STREAM_TIMEOUT.as_millis(),
                             "v4 control write made no progress; ending the session so media does not queue behind it"
                         );
-                        return false;
+                        return Some(SessionEnd::Normal);
                     }
                 }
             }
@@ -414,12 +531,173 @@ async fn write_outputs(
                     tracing::warn!("dropping a v4 media datagram: {error}");
                 }
             }
+            // The host already logged the reason. Closing is the loop's job, so
+            // the peer learns why instead of seeing a stream that went quiet.
+            V4Output::Close { code, reason } => {
+                return Some(SessionEnd::Unreadable { code, reason });
+            }
         }
     }
-    true
+    None
 }
 
-/// The v4 host endpoint: one connection, one control stream and its datagrams.
+/// Accept connections and hand them to the session loop.
+///
+/// This runs apart from the session loop because a handshake is a network
+/// round-trip: a probe, a port scan or a dial that is abandoned halfway must
+/// not delay service to the active client, and its failure is a `warn!` rather
+/// than the end of the host. Every connection that speaks another ALPN is
+/// closed here, so `run` only ever sees v4 peers.
+///
+/// Accepting while a session is active is deliberate: the session loop refuses
+/// a second peer immediately instead of leaving it waiting for as long as the
+/// first client stays.
+async fn accept_connections(endpoint: iroh::Endpoint, connections: mpsc::Sender<Connection>) {
+    while let Some(incoming) = endpoint.accept().await {
+        match incoming.await {
+            Ok(connection) => {
+                if connection.alpn() != ALPN_V4 {
+                    tracing::warn!(
+                        alpn = ?connection.alpn(),
+                        expected = ?ALPN_V4,
+                        "refusing a v4 endpoint's connection on another ALPN"
+                    );
+                    connection.close(CLOSE_NOT_V4.into(), b"unexpected alpn");
+                    continue;
+                }
+                if connections.send(connection).await.is_err() {
+                    // The session loop is gone; nothing will serve this peer.
+                    return;
+                }
+            }
+            Err(error) => {
+                // A failed or aborted handshake says nothing about the host's
+                // health. It must not terminate the accept loop, let alone the
+                // capture task behind it.
+                tracing::warn!("v4 handshake failed; continuing to accept: {error}");
+            }
+        }
+    }
+}
+
+/// Serve one accepted connection until it ends.
+///
+/// The client opens the control stream and writes its `Hello` on it; the host
+/// accepts that stream. A bidi stream is not visible to the peer until its
+/// first byte arrives, so a host-opened stream would leave the client's
+/// `accept_bi` waiting for a message the host is waiting for the client to
+/// send. Reads run on their own task because a frame read is several awaits and
+/// a cancellation halfway through would lose the stream's framing for every
+/// later message.
+///
+/// Every path out closes the connection — normally, or with the host's refusal
+/// code — so the caller can simply accept the next client.
+async fn serve(
+    connection: &Connection,
+    host: &mut V4Host,
+    events: &mut mpsc::Receiver<V4Event>,
+    incoming: &mut mpsc::Receiver<Connection>,
+) -> SessionEnd {
+    let (mut send, mut recv) =
+        match tokio::time::timeout(CONTROL_STREAM_TIMEOUT, connection.accept_bi()).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                // The peer dropped before opening a control stream. That is a
+                // dead probe, not a host failure: close it and accept again.
+                tracing::warn!("v4 client opened no control stream: {error}");
+                connection.close(0u32.into(), b"no control stream");
+                return SessionEnd::Normal;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    timeout_ms = CONTROL_STREAM_TIMEOUT.as_millis(),
+                    "v4 client did not open a control stream in time; closing it"
+                );
+                connection.close(0u32.into(), b"no control stream");
+                return SessionEnd::Normal;
+            }
+        };
+    let (control_tx, mut control_rx) = mpsc::channel::<Vec<u8>>(64);
+    let reader = tokio::spawn(async move {
+        loop {
+            match read_control(&mut recv).await {
+                Ok(bytes) => {
+                    if control_tx.send(bytes).await.is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!("v4 control stream read failed: {error}");
+                    break;
+                }
+            }
+        }
+    });
+
+    let client = V4_CLIENT;
+    let end = loop {
+        tokio::select! {
+            event = events.recv() => {
+                let Some(event) = event else {
+                    // The capture side is gone; no new media can arrive, and
+                    // nothing this session does can change that.
+                    break SessionEnd::CaptureGone;
+                };
+                if let Some(end) = write_outputs(connection, &mut send, host.handle(event)).await {
+                    break end;
+                }
+            }
+            message = control_rx.recv() => {
+                let Some(bytes) = message else {
+                    // The reader ended: EOF, a framing refusal, or a connection
+                    // that closed. Whatever the cause, this session can no
+                    // longer receive control, and a stream session without its
+                    // control half is stuck, not degraded. End it instead of
+                    // serving media to a client that cannot ask for anything.
+                    tracing::warn!("v4 control stream ended; ending the session");
+                    break SessionEnd::Normal;
+                };
+                if let Some(end) = write_outputs(
+                    connection,
+                    &mut send,
+                    host.handle(V4Event::Control { client, bytes }),
+                )
+                .await
+                {
+                    break end;
+                }
+            }
+            extra = incoming.recv() => {
+                match extra {
+                    // One client at a time. The peer is told why; it is not
+                    // left waiting for a session that will not start.
+                    Some(extra) => {
+                        tracing::warn!(
+                            remote = %extra.remote_id().fmt_short(),
+                            "refusing a second v4 client while one is active"
+                        );
+                        extra.close(CLOSE_BUSY.into(), b"one client at a time");
+                    }
+                    None => break SessionEnd::EndpointClosed,
+                }
+            }
+            _ = connection.closed() => break SessionEnd::Normal,
+        }
+    };
+
+    reader.abort();
+    let _ = host.handle(V4Event::ClientGone(client));
+    let _ = send.finish();
+    match end {
+        SessionEnd::Unreadable { code, reason } => {
+            connection.close(code.into(), reason.as_bytes());
+        }
+        _ => connection.close(0u32.into(), b"v4 session ended"),
+    }
+    end
+}
+
+/// The v4 host endpoint: one active client at a time, and its datagrams.
 pub struct V4Server {
     endpoint: iroh::Endpoint,
     host: V4Host,
@@ -436,15 +714,13 @@ impl V4Server {
         }
     }
 
-    /// Accept one client and serve it until its connection ends.
+    /// Accept clients until the endpoint or the capture side ends.
     ///
-    /// The client opens the control stream and writes its `Hello` on it; the
-    /// host accepts that stream. A bidi stream is not visible to the peer until
-    /// its first byte arrives, so a host-opened stream would leave the client's
-    /// `accept_bi` waiting for a message the host is waiting for the client to
-    /// send. Reads run on their own task because a frame read is several awaits
-    /// and a cancellation halfway through would lose the stream's framing for
-    /// every later message.
+    /// Plan 2A serves one client at a time and keeps serving: a failed
+    /// handshake, a wrong ALPN, a peer that vanishes before its control stream
+    /// and a client that leaves are all reasons to close one connection and
+    /// return to `accept()`. None of them stops `neshub` or the capture task,
+    /// and a reconnect is served without a restart.
     pub async fn run(self) -> anyhow::Result<()> {
         let Self {
             endpoint,
@@ -452,86 +728,28 @@ impl V4Server {
             mut events,
         } = self;
 
-        let Some(incoming) = endpoint.accept().await else {
-            return Ok(());
-        };
-        let connection = incoming.await?;
-        if connection.alpn() != ALPN_V4 {
-            connection.close(0u32.into(), b"unexpected alpn");
-            anyhow::bail!(
-                "accepted a connection with ALPN {:?}, expected {ALPN_V4:?}",
-                connection.alpn()
+        // The accept loop is a separate task so a handshake in progress never
+        // blocks the session that is already running.
+        let (connections, mut incoming) = mpsc::channel::<Connection>(8);
+        let acceptor = tokio::spawn(accept_connections(endpoint.clone(), connections));
+
+        while let Some(connection) = incoming.recv().await {
+            let remote = connection.remote_id();
+            tracing::info!(remote = %remote.fmt_short(), "v4 client connected");
+            let end = serve(&connection, &mut host, &mut events, &mut incoming).await;
+            tracing::info!(
+                remote = %remote.fmt_short(),
+                ?end,
+                "v4 client gone; accepting the next connection"
             );
-        }
-        let remote = connection.remote_id();
-        tracing::info!(remote = %remote.fmt_short(), "v4 client connected");
-
-        let (mut send, mut recv) =
-            match tokio::time::timeout(CONTROL_STREAM_TIMEOUT, connection.accept_bi()).await {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(error)) => return Err(error.into()),
-                Err(_) => {
-                    connection.close(0u32.into(), b"no control stream");
-                    anyhow::bail!(
-                        "client opened no control stream within {} ms",
-                        CONTROL_STREAM_TIMEOUT.as_millis()
-                    );
-                }
-            };
-        let (control_tx, mut control_rx) = mpsc::channel::<Vec<u8>>(64);
-        let reader = tokio::spawn(async move {
-            loop {
-                match read_control(&mut recv).await {
-                    Ok(bytes) => {
-                        if control_tx.send(bytes).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!("v4 control stream read failed: {error}");
-                        break;
-                    }
-                }
-            }
-        });
-
-        let client = V4_CLIENT;
-        loop {
-            tokio::select! {
-                event = events.recv() => {
-                    let Some(event) = event else {
-                        // The capture side is gone; no new media can arrive.
-                        break;
-                    };
-                    let outputs = host.handle(event);
-                    if !write_outputs(&connection, &mut send, outputs).await {
-                        break;
-                    }
-                }
-                message = control_rx.recv() => {
-                    let Some(bytes) = message else {
-                        // The reader ended: EOF, a framing refusal, or a
-                        // connection that closed. Whatever the cause, this
-                        // session can no longer receive control, and a stream
-                        // session without its control half is stuck, not
-                        // degraded. End it instead of silently serving media to
-                        // a client that cannot ask for anything.
-                        tracing::warn!("v4 control stream ended; ending the session");
-                        break;
-                    };
-                    let outputs = host.handle(V4Event::Control { client, bytes });
-                    if !write_outputs(&connection, &mut send, outputs).await {
-                        break;
-                    }
-                }
-                _ = connection.closed() => break,
+            if matches!(end, SessionEnd::CaptureGone | SessionEnd::EndpointClosed) {
+                // Either there is no capture to serve or no endpoint to accept
+                // on; both are the end of the host, not of one session.
+                break;
             }
         }
 
-        reader.abort();
-        let _ = host.handle(V4Event::ClientGone(client));
-        let _ = send.finish();
-        tracing::info!(remote = %remote.fmt_short(), "v4 client gone");
+        acceptor.abort();
         Ok(())
     }
 }
@@ -606,9 +824,21 @@ mod tests {
         }
     }
 
+    /// The picture the layer produces in these tests: the same 1080p60 the
+    /// synthetic window advertises.
+    fn capture_format() -> super::super::encoded::CaptureFormat {
+        super::super::encoded::CaptureFormat {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bit_depth: 8,
+            chroma: 0,
+        }
+    }
+
     fn host() -> (V4Host, Arc<Mutex<Vec<Command>>>) {
         let (commands, seen) = RecordingCommands::new();
-        let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, capture_format(), commands);
         (V4Host::new(factory, config()), seen)
     }
 
@@ -697,6 +927,9 @@ mod tests {
                     _ => None,
                 },
                 V4Output::Video { .. } => None,
+                V4Output::Close { code, .. } => {
+                    panic!("a handshake must not close the connection (code {code:#04x})")
+                }
             })
             .collect();
         assert_eq!(opened.len(), 1, "one catalog entry for the one window");
@@ -804,6 +1037,9 @@ mod tests {
                     _ => None,
                 },
                 V4Output::Video { .. } => None,
+                V4Output::Close { code, .. } => {
+                    panic!("a subscription must not close the connection (code {code:#04x})")
+                }
             })
             .expect("the subscription was assigned a stream");
         let frame = encoded(true);
@@ -899,17 +1135,56 @@ mod tests {
         );
     }
 
-    /// A control frame that is not an envelope is ignored, and the connection
-    /// remains usable: the handshake after it must still be answered.
+    /// The catalog promise includes the picture size. A layer that reconfigures
+    /// to 720p must not be sent as the advertised 1080p window: the client would
+    /// scale a picture the host said it need not scale.
     #[test]
-    fn a_truncated_envelope_is_ignored_and_hello_is_still_answered() {
+    fn a_720p_frame_for_a_1080p_window_produces_no_output() {
+        let (mut host, _seen) = host();
+        host.handle(control(envelope(&hello())));
+        host.handle(control(envelope(&subscribe())));
+
+        let mut smaller = captured(SEQ);
+        smaller.width = 1280;
+        smaller.height = 720;
+        let outputs = host.handle(V4Event::Frame {
+            captured: smaller,
+            encoded: encoded(true),
+            codec_id: CODEC_ID_H264,
+        });
+
+        assert!(
+            outputs.is_empty(),
+            "a 720p frame is not published or packetised as the 1080p window"
+        );
+
+        // The slot was left alone: the next matching frame still arrives.
+        let matching = host.handle(V4Event::Frame {
+            captured: captured(SEQ + 1),
+            encoded: encoded(true),
+            codec_id: CODEC_ID_H264,
+        });
+        assert_eq!(
+            matching.len(),
+            encoded(true).data.len(),
+            "a size mismatch does not poison the slot"
+        );
+    }
+
+    /// A control frame that is not an envelope leaves the stream's contents
+    /// unknowable; the host closes that connection with a non-zero code. The
+    /// host itself is untouched, so a later valid handshake is still answered.
+    #[test]
+    fn an_unreadable_envelope_closes_the_connection_and_hello_is_still_answered() {
         let (mut host, _seen) = host();
 
         let outputs = host.handle(control(vec![0x01, 0x02, 0x00]));
-        assert!(
-            outputs.is_empty(),
-            "a truncated envelope changes nothing and answers nothing"
-        );
+        assert_eq!(outputs.len(), 1, "one decision: close this connection");
+        let V4Output::Close { code, .. } = &outputs[0] else {
+            panic!("an unreadable envelope must close the connection, not be ignored");
+        };
+        assert_ne!(*code, 0, "the close code must be non-zero to be a refusal");
+        assert_eq!(*code, CLOSE_UNREADABLE_CONTROL);
 
         let outputs = host.handle(control(envelope(&hello())));
         assert!(
@@ -919,6 +1194,66 @@ mod tests {
                     if matches!(decode(bytes), ControlMessage::WindowOpened(_))
             )),
             "the host still answers a valid handshake"
+        );
+    }
+
+    /// A correctly framed request whose body does not decode must not be
+    /// dropped: a client waiting for `StreamAssigned` would hang forever. The
+    /// host answers with a typed `Error` naming the kind.
+    #[test]
+    fn a_malformed_control_request_is_answered_with_a_typed_error() {
+        use nesprotocol::v4::control::KIND_SUBSCRIBE;
+
+        let (mut host, _seen) = host();
+        host.handle(control(envelope(&hello())));
+
+        // The envelope is well formed and asks for an answer, but its body is
+        // missing the fields a Subscribe needs: a known kind this build cannot
+        // read. (An unknown-only TLV list passes the envelope's own validation,
+        // which is exactly the case a client can produce with a newer schema.)
+        let mut body = Vec::new();
+        nesprotocol::v4::wire::put_tlv(&mut body, 0x7F01, &[0]);
+        let mut bytes = Vec::new();
+        encode_envelope(
+            &mut bytes,
+            &Envelope {
+                kind: KIND_SUBSCRIBE,
+                flags: FLAG_REQUEST,
+                body,
+            },
+        )
+        .expect("an envelope with a valid TLV list still encodes");
+
+        let outputs = host.handle(control(bytes));
+
+        assert_eq!(outputs.len(), 1, "one typed refusal and no media");
+        let V4Output::Control { bytes, .. } = &outputs[0] else {
+            panic!("a malformed request is answered on the control stream");
+        };
+        match decode(bytes) {
+            ControlMessage::Error { code, message } => {
+                assert_eq!(
+                    code,
+                    errors::MALFORMED_MESSAGE,
+                    "the refusal uses the stable malformed-message code"
+                );
+                assert!(
+                    message.contains("0105"),
+                    "the refusal names the kind the client sent: {message}"
+                );
+            }
+            other => panic!("expected a typed error, got {other:?}"),
+        }
+
+        // The session was not poisoned: the client can retry correctly.
+        let outputs = host.handle(control(envelope(&subscribe())));
+        assert!(
+            outputs.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(decode(bytes), ControlMessage::StreamAssigned { .. })
+            )),
+            "a valid subscription after the refusal still assigns a stream"
         );
     }
 
@@ -942,7 +1277,7 @@ mod tests {
             .expect("client endpoint");
 
         let (commands, seen) = RecordingCommands::new();
-        let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, capture_format(), commands);
         let (events, events_rx) = mpsc::channel(8);
         let host = V4Host::new(factory, config());
         // `HostSession` holds a boxed encoder factory, which is deliberately not
@@ -950,6 +1285,9 @@ mod tests {
         // test client therefore share one task through `join!` rather than a
         // spawned task.
         let server_addr = server_endpoint.addr();
+        // `run` now serves clients forever, so the test owns the shutdown: a
+        // clone of the endpoint can close it once the client work is done.
+        let closer = server_endpoint.clone();
         let server = V4Server::new(server_endpoint, host, events_rx);
 
         let client = async {
@@ -1051,6 +1389,11 @@ mod tests {
             assert!(reached, "the bitrate change reached the command sink");
 
             connection.close(0u32.into(), b"done");
+            // Let the host reap the closed connection and return to `accept`
+            // before stopping it, so this test exercises the session end rather
+            // than an endpoint closed mid-session.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            closer.close().await;
         };
 
         let (server_result, ()) = tokio::join!(server.run(), client);
@@ -1078,12 +1421,13 @@ mod tests {
             .expect("client endpoint");
 
         let (commands, _seen) = RecordingCommands::new();
-        let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, capture_format(), commands);
         // Held for the whole test: a closed event channel is a separate reason
         // for the server to end, and this test must exercise control EOF only.
         let (_events, events_rx) = mpsc::channel(8);
         let host = V4Host::new(factory, config());
         let server_addr = server_endpoint.addr();
+        let closer = server_endpoint.clone();
         let server = V4Server::new(server_endpoint, host, events_rx);
 
         let client = async {
@@ -1108,20 +1452,230 @@ mod tests {
             assert!(matches!(decode(&bytes), ControlMessage::WindowOpened(_)));
 
             send.finish().expect("close the control stream's send half");
-            // Keep the connection alive until the server has ended: dropping it
-            // would also close the connection, which would make this test pass
-            // through the `connection.closed()` branch instead of the control
-            // EOF branch it is meant to exercise.
+            // The server must close this connection once its control half
+            // reaches EOF. Observing that close is the assertion: `run` no
+            // longer returns when one session ends, it returns to `accept`.
+            tokio::time::timeout(timeout, connection.closed())
+                .await
+                .expect("the server ends the session when control EOF arrives");
+            closer.close().await;
             connection
         };
 
-        let (server_result, connection) = tokio::time::timeout(Duration::from_secs(5), async {
+        let (server_result, connection) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(server.run(), client)
         })
         .await
         .expect("the server ends the session when control EOF arrives");
         drop(connection);
         server_result.expect("the server ends the session instead of hanging");
+    }
+
+    /// Dial, say `Hello` and read the catalog.
+    ///
+    /// `None` when the host closed the connection before answering — a busy
+    /// host refuses a dial it cannot serve — so the caller can retry a
+    /// reconnect the way a real client would.
+    async fn try_hello(
+        endpoint: &iroh::Endpoint,
+        addr: &iroh::EndpointAddr,
+    ) -> Option<(Connection, SendStream, RecvStream)> {
+        let timeout = Duration::from_secs(5);
+        let connection = tokio::time::timeout(timeout, endpoint.connect(addr.clone(), ALPN_V4))
+            .await
+            .ok()?
+            .ok()?;
+        let (mut send, mut recv) = tokio::time::timeout(timeout, connection.open_bi())
+            .await
+            .ok()?
+            .ok()?;
+        write_control(&mut send, &envelope(&hello())).await.ok()?;
+        let bytes = tokio::time::timeout(timeout, read_control(&mut recv))
+            .await
+            .ok()?
+            .ok()?;
+        assert!(
+            matches!(decode(&bytes), ControlMessage::WindowOpened(_)),
+            "the host answered the hello with its catalog"
+        );
+        Some((connection, send, recv))
+    }
+
+    /// Retry [`try_hello`] until the host is free, then hand back the streams.
+    ///
+    /// A reconnect is not instantaneous: the host may still be tearing down the
+    /// previous session when the new dial arrives. Retrying is what a client
+    /// does; what this must prove is that the host serves it without a restart.
+    async fn reconnect(
+        endpoint: &iroh::Endpoint,
+        addr: &iroh::EndpointAddr,
+    ) -> (Connection, SendStream, RecvStream) {
+        for _ in 0..40 {
+            if let Some(streams) = try_hello(endpoint, addr).await {
+                return streams;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the host did not serve a reconnect");
+    }
+
+    /// The host survives everything that is not a valid client: a handshake for
+    /// an ALPN it does not offer, a handshake for another offered ALPN, and a
+    /// disconnect. Then it serves a reconnect, on the same running `run`.
+    #[tokio::test]
+    async fn a_failed_handshake_does_not_end_the_host_and_a_reconnect_is_served() {
+        use iroh::endpoint::{ConnectionError, RelayMode, presets};
+
+        const OTHER_ALPN: &[u8] = b"/nestri/not-v4/1";
+        let server_endpoint = iroh::Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN_V4.to_vec(), OTHER_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .expect("server endpoint");
+        let addr = server_endpoint.addr();
+        let closer = server_endpoint.clone();
+
+        let (commands, _seen) = RecordingCommands::new();
+        let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, capture_format(), commands);
+        // Held so a closed event channel cannot be the reason the host stops.
+        let (_events, events_rx) = mpsc::channel(8);
+        let server = V4Server::new(server_endpoint, V4Host::new(factory, config()), events_rx);
+
+        let client = async {
+            let timeout = Duration::from_secs(10);
+            let peer = iroh::Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .expect("client endpoint");
+
+            // 1. A dial for an ALPN the endpoint does not offer fails the
+            //    handshake itself. Depending on which side observes it first it
+            //    is a connect error or a closed connection; either way the host
+            //    must keep accepting.
+            match tokio::time::timeout(timeout, peer.connect(addr.clone(), b"/nestri/absent/1"))
+                .await
+            {
+                Ok(Ok(connection)) => {
+                    let _ = tokio::time::timeout(timeout, connection.closed()).await;
+                }
+                Ok(Err(_)) => {}
+                Err(_) => panic!("a handshake for an unoffered ALPN must fail, not hang"),
+            }
+
+            // 2. A handshake that succeeds on another offered ALPN is closed by
+            //    the host's accept loop, and the host keeps serving v4.
+            let other = tokio::time::timeout(timeout, peer.connect(addr.clone(), OTHER_ALPN))
+                .await
+                .expect("the other ALPN dials")
+                .expect("the endpoint offers that ALPN");
+            let reason = tokio::time::timeout(timeout, other.closed())
+                .await
+                .expect("the host refuses a connection on another ALPN");
+            assert!(
+                matches!(reason, ConnectionError::ApplicationClosed(_)),
+                "a non-v4 peer is closed with an application code, got {reason:?}"
+            );
+
+            // 3. The host is still serving v4.
+            let (first, _send, _recv) = try_hello(&peer, &addr)
+                .await
+                .expect("the host serves v4 after a failed handshake");
+
+            // 4. A reconnect after that client leaves is served by the same
+            //    running host: no restart, no capture task to respawn.
+            first.close(0u32.into(), b"first done");
+            let (second, _send, _recv) = reconnect(&peer, &addr).await;
+            second.close(0u32.into(), b"second done");
+
+            closer.close().await;
+            peer.close().await;
+        };
+
+        let (server_result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(server.run(), client)
+        })
+        .await
+        .expect("the host served a reconnect without ending");
+        server_result.expect("the host ends only when its endpoint closes");
+    }
+
+    /// While one client is served, a second is closed immediately with a code
+    /// that says why. It is not left waiting for the first to leave.
+    #[tokio::test]
+    async fn a_second_client_is_closed_while_one_is_active() {
+        use iroh::endpoint::{ApplicationClose, ConnectionError, RelayMode, presets};
+
+        let server_endpoint = iroh::Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN_V4.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .expect("server endpoint");
+        let addr = server_endpoint.addr();
+        let closer = server_endpoint.clone();
+
+        let (commands, _seen) = RecordingCommands::new();
+        let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, capture_format(), commands);
+        let (_events, events_rx) = mpsc::channel(8);
+        let server = V4Server::new(server_endpoint, V4Host::new(factory, config()), events_rx);
+
+        let client = async {
+            let timeout = Duration::from_secs(10);
+            let peer = iroh::Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .bind()
+                .await
+                .expect("client endpoint");
+
+            let (first, mut send, mut recv) = try_hello(&peer, &addr)
+                .await
+                .expect("the first client is served");
+
+            let second = tokio::time::timeout(timeout, peer.connect(addr.clone(), ALPN_V4))
+                .await
+                .expect("the second connection dials")
+                .expect("a v4 connection");
+            let reason = tokio::time::timeout(timeout, second.closed())
+                .await
+                .expect("the host closes the second client");
+            match reason {
+                ConnectionError::ApplicationClosed(ApplicationClose { error_code, .. }) => {
+                    assert_eq!(
+                        u64::from(error_code),
+                        u64::from(CLOSE_BUSY),
+                        "the close code says the host already has its one client"
+                    );
+                }
+                other => panic!("expected the busy refusal, got {other:?}"),
+            }
+
+            // The refusal touched only the second connection: the active
+            // client's control stream still works.
+            write_control(&mut send, &envelope(&subscribe()))
+                .await
+                .expect("the first client's control stream is still open");
+            let bytes = tokio::time::timeout(timeout, read_control(&mut recv))
+                .await
+                .expect("the assignment arrives")
+                .expect("one envelope");
+            assert!(
+                matches!(decode(&bytes), ControlMessage::StreamAssigned { .. }),
+                "the active client is still served after a second was refused"
+            );
+
+            first.close(0u32.into(), b"done");
+            closer.close().await;
+            peer.close().await;
+        };
+
+        let (server_result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(server.run(), client)
+        })
+        .await
+        .expect("the host refuses one client without disturbing the other");
+        server_result.expect("the host ends only when its endpoint closes");
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {

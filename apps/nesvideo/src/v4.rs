@@ -262,8 +262,13 @@ fn frame_is_fec_shaped(header: &MediaHeader, extensions: &[u8]) -> bool {
 /// newest accepted sequence and the last delivered unit are tracked per stream
 /// with a wrapping comparison, so duplicates of a delivered frame are dropped
 /// rather than sent to the decoder twice.
+///
+/// Public because it is the client half of the split/reassembly seam: the
+/// host's end-to-end test feeds the datagrams a real host sent through this
+/// exact code, so a packetisation change and a reassembly change cannot drift
+/// apart while both unit tests stay green.
 #[derive(Default)]
-struct FrameAssembler {
+pub struct FrameAssembler {
     streams: HashMap<StreamId, StreamAssembly>,
 }
 
@@ -298,7 +303,7 @@ impl FrameAssembler {
     }
 
     /// Add one datagram, returning the whole frame when it is complete.
-    fn push(&mut self, header: &MediaHeader, data: &[u8]) -> Option<Vec<u8>> {
+    pub fn push(&mut self, header: &MediaHeader, data: &[u8]) -> Option<Vec<u8>> {
         let seq = header.frame_seq;
         let index = usize::from(header.packet_index);
         let count = usize::from(header.packet_count);

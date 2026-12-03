@@ -18,6 +18,11 @@ This is the first executable slice of Nestri v4: one Vulkan-layer-captured
   list, but `--v4` pins H.264 and refuses a different `NESCAPTURE_CODEC`; the
   manual baseline uses H.264. PyroWave is a registered v4 codec id (`4`) but is
   refused until its v4 framing and client decode exist.
+- Advertises 1920x1080 at 60 FPS, 8-bit components, chroma 0, because that is
+  what the layer is configured to encode. A profile that asks for another codec,
+  size, frame rate, bit depth or chroma is refused before a session exists, and
+  a captured frame whose picture size differs from the advertised window is
+  dropped rather than sent as that window.
 - Uses no FEC, no audio, no input, no overlay and no multi-window logic.
 
 The v2 path is unchanged. v2 and v4 do not interoperate: different ALPN, wire
@@ -62,6 +67,10 @@ test is `cargo test -p neshub v4::e2e_tests`.
 | audio, input, overlay, lobby | Plan 3 and later |
 | PyroWave v4 framing and decode | later codec plan |
 
-`neshub --v4` serves one connection and exits when that client disconnects; a
-restart is expected in 2A. `nesvideo --v4` displays one window and has no
-reconnect or input path.
+`neshub --v4` serves one client at a time and keeps accepting. A failed QUIC
+handshake, a connection on another ALPN, a peer that never opens the control
+stream, an unreadable control frame, and a client that simply leaves all close
+that one connection and return to `accept()`; the capture task keeps running, so
+a reconnect is served without a hub restart. A second client while one is active
+is closed with an application code that says the host is busy. `nesvideo --v4`
+displays one window and has no reconnect or input path of its own.

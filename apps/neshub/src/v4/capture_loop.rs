@@ -524,7 +524,7 @@ mod tests {
     use nessession::EncoderFactory;
 
     use super::super::capture::SYNTHETIC_WINDOW;
-    use super::super::encoded::PreEncodedFactory;
+    use super::super::encoded::{CaptureFormat, PreEncodedFactory};
     use super::super::host::{V4Host, V4HostConfig};
 
     fn ipc_frame(codec: u8, flags: u8, timestamp_ms: u32, data: &[u8]) -> Vec<u8> {
@@ -639,7 +639,18 @@ mod tests {
         assert!(encoded.keyframe, "the IPC keyframe flag is preserved");
 
         // The host publishes into the window's slot, where a session reads it.
-        let mut factory = PreEncodedFactory::new(SYNTHETIC_WINDOW, CODEC_ID_H264, NoCommands);
+        let mut factory = PreEncodedFactory::new(
+            SYNTHETIC_WINDOW,
+            CODEC_ID_H264,
+            CaptureFormat {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bit_depth: 8,
+                chroma: 0,
+            },
+            NoCommands,
+        );
         let mut encoder = factory
             .create(&profile(), SYNTHETIC_WINDOW)
             .expect("an H.264 profile matches the capture codec");
