@@ -492,6 +492,7 @@ pub enum ControlMessage {
     StreamAssigned { window: WindowId, stream: StreamId, descriptor: StreamDescriptor },
     ReceiverReport(ReceiverReport),
     BitrateUpdate { window: WindowId, bitrate_kbps: u32 },
+    RequestKeyframe { window: WindowId, stream: StreamId },
     ClockProbe(ClockProbe),
     Error { code: u16, message: String },
 }
@@ -586,8 +587,9 @@ pub trait EncoderFactory {
 pub trait FrameEncoder {
     fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError>;
     fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), EncodeError>;
+    fn request_keyframe(&mut self) -> Result<(), EncodeError> { Ok(()) }
 }
-pub struct CapturedFrame { pub window: WindowId, pub seq: u32, pub width: u32, pub height: u32, pub bytes: Vec<u8> }
+pub struct CapturedFrame { pub window: WindowId, pub seq: u32, pub width: u32, pub height: u32, pub sent_us: u64, pub bytes: Vec<u8> }
 pub struct EncodedFrame { pub data: Vec<Vec<u8>>, pub keyframe: bool }
 ```
 
@@ -621,7 +623,7 @@ Expected: FAIL because the crate does not exist.
 
 - [x] **Step 3: Implement**
 
-`HostSession` stores `WindowCatalog`, `ClientState` and `HashMap<SessionId, ClientSession>`. A session key is `(client, window, codec_id, profile)`. Never look up by window alone. `set_bitrate_kbps` is per session. If `EncoderFactory::create` fails, emit `ControlMessage::Error` for that client and leave every other session untouched. If an encoder fails after creation, recreate it once with the same profile; if that fails, retire the session and emit one Error. Each session owns a monotonic frame counter; every EncodedFrame gets the next `frame_seq`, even if one capture produces several. Store the last report `sample_seq` and ignore a report that is not newer. Refuse a Hello whose `version != WIRE_VERSION`. Error codes live in `nesprotocol::v4::errors` (`0x0301..=0x0307`), not in the host crate; Task 9 imports the same constants.
+`HostSession` stores `WindowCatalog`, `ClientState` and `HashMap<SessionId, ClientSession>`. A session key is `(client, window, codec_id, profile)`. Never look up by window alone. `set_bitrate_kbps` is per session. Refuse a Subscribe until an accepted Hello; a Hello whose `version != WIRE_VERSION` is refused. If `EncoderFactory::create` fails, emit `ControlMessage::Error` for that client and leave every other session untouched. If an encoder fails after creation, recreate it once with the same profile and request a keyframe from the replacement; if that fails, retire the session and emit one Error. Each session owns a monotonic frame counter; every EncodedFrame gets the next `frame_seq`, even if one capture produces several. Stamp `sent_us` from `CapturedFrame`. Store the last report `sample_seq` and ignore a report that is not newer. Handle `RequestKeyframe` only for the exact `(client, window, stream)` session. Error codes live in `nesprotocol::v4::errors` (`0x0301..=0x0309`), not in the host crate; Task 9 imports the same constants.
 
 - [x] **Step 4: Run the tests**
 
@@ -655,9 +657,11 @@ pub struct ClientSession { /* catalog, subscriptions, streams, feedback */ }
 
 pub enum ClientInput { ControlBytes(Vec<u8>), MediaDatagram(Vec<u8>) }
 pub enum ClientOutput {
+    Hello { version: u16, features: u64, profile: ClientProfile },
     Subscribe { window: WindowId, profile: ClientProfile },
     Unsubscribe { window: WindowId },
     BitrateUpdate { window: WindowId, kbps: u32 },
+    RequestKeyframe { window: WindowId, stream: StreamId },
     Frame { window: WindowId, stream: StreamId, header: MediaHeader, extensions: Vec<u8>, data: Vec<u8> },
     Audio { stream: StreamId, header: MediaHeader, extensions: Vec<u8>, data: Vec<u8> },
     Feedback(ReceiverReport),
@@ -666,8 +670,10 @@ pub enum ClientOutput {
 
 impl ClientSession {
     pub fn new(profile: ClientProfile) -> Self;
+    pub fn hello(&mut self) -> Vec<ClientOutput>;
     pub fn select(&mut self, window: WindowId) -> Vec<ClientOutput>;
     pub fn deselect(&mut self, window: WindowId) -> Vec<ClientOutput>;
+    pub fn request_keyframe(&mut self, window: WindowId) -> Vec<ClientOutput>;
     pub fn handle(&mut self, input: ClientInput) -> Result<Vec<ClientOutput>, ClientError>;
     pub fn request_bitrate(&mut self, window: WindowId, kbps: u32) -> Vec<ClientOutput>;
 }
