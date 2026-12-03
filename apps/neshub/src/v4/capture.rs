@@ -209,6 +209,17 @@ mod tests {
     }
 
     #[test]
+    fn a_declared_length_past_the_datagram_is_refused() {
+        let mut datagram = video(CODEC_H264, FLAG_KEYFRAME, 1, PAYLOAD);
+        datagram[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        assert!(
+            parse_capture(&datagram).is_none(),
+            "a near-u32::MAX declared length is refused, not overflowed"
+        );
+    }
+
+    #[test]
     fn a_frame_with_no_pixels_is_refused() {
         for (width, height) in [(0, 1080), (1920, 0), (0, 0)] {
             let datagram = encode_ipc_frame(STREAM_VIDEO, CODEC_H264, 0, 1, width, height, PAYLOAD);

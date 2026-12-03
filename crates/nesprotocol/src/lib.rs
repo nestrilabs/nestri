@@ -264,7 +264,12 @@ pub fn decode_ipc_frame(buf: &[u8]) -> Option<DecodedIpcFrame<'_>> {
     let height = u16::from_le_bytes([buf[14], buf[15]]);
     let data_len = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
 
-    if buf.len() < IPC_HEADER_LEN + data_len {
+    // The declared length is untrusted input, so the header offset is checked
+    // rather than added: on a 32-bit target `IPC_HEADER_LEN + u32::MAX` does
+    // not fit in `usize`, and a debug build would panic instead of refusing
+    // the datagram. A length that cannot be addressed names no payload.
+    let end = IPC_HEADER_LEN.checked_add(data_len)?;
+    if buf.len() < end {
         return None;
     }
 
@@ -275,7 +280,7 @@ pub fn decode_ipc_frame(buf: &[u8]) -> Option<DecodedIpcFrame<'_>> {
         timestamp_ms,
         width,
         height,
-        data: &buf[IPC_HEADER_LEN..IPC_HEADER_LEN + data_len],
+        data: &buf[IPC_HEADER_LEN..end],
     })
 }
 
@@ -1153,5 +1158,28 @@ mod media_control_tests {
             }
         }
         assert_eq!(codec_name(CODEC_PYROWAVE), "pyrowave");
+    }
+}
+
+#[cfg(test)]
+mod ipc_decode_tests {
+    use super::*;
+
+    /// The declared payload length is read from the wire and must not be
+    /// trusted as arithmetic. A near-`u32::MAX` value would overflow the
+    /// header offset on a 32-bit target and panic in a debug build; the
+    /// reader has to refuse the datagram instead.
+    #[test]
+    fn a_declared_payload_near_u32_max_is_refused() {
+        let boundary = u32::MAX - IPC_HEADER_LEN as u32 + 1;
+        for declared in [u32::MAX, boundary] {
+            let mut datagram = encode_ipc_frame(STREAM_VIDEO, CODEC_H264, 0, 1, 1920, 1080, b"one");
+            datagram[16..20].copy_from_slice(&declared.to_le_bytes());
+
+            assert!(
+                decode_ipc_frame(&datagram).is_none(),
+                "a declared length of {declared} names no payload"
+            );
+        }
     }
 }

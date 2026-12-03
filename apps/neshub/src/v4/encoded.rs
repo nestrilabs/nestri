@@ -3,9 +3,15 @@
 //! In 2A the layer encodes and `neshub` only carries bytes: there is no
 //! encoder here to configure, and asking one to encode would mean encoding a
 //! second time. So the host's [`EncoderFactory`] hands out encoders that read
-//! the newest frame the capture loop published into an [`EncodedSlot`], and
-//! forward the two properties a session may still change — bitrate and
-//! keyframe requests — to the layer over [`CaptureCommands`].
+//! the frame the capture loop published into an [`EncodedSlot`], and forward
+//! the two properties a session may still change — bitrate and keyframe
+//! requests — to the layer over [`CaptureCommands`].
+//!
+//! The adapter is strict about identity and decodability. A slot frame is
+//! returned only for the capture event it was published for, so a publish of
+//! frame N+1 can never be packetised under event N's timestamp. A session
+//! waits for a keyframe before it sends anything, so one created mid-stream
+//! does not start on a delta whose references the client never received.
 //!
 //! Refusals are deliberate. A session whose profile names a codec other than
 //! the one the capture produces is refused rather than attached to bytes its
@@ -32,12 +38,24 @@ use nessession::{CapturedFrame, EncodeError, EncodedFrame, EncoderFactory, Frame
 /// must not block — this is called from the host loop — so the sink is a
 /// channel sender or a non-blocking datagram socket, never a synchronous write
 /// to a peer that may have stopped reading.
+///
+/// A command that could not be handed to the layer is reported, not swallowed:
+/// a session that believes its bitrate changed when the layer never heard it
+/// will keep measuring the old target and never recover.
 pub trait CaptureCommands: Send {
     /// Ask the layer for a keyframe at its next opportunity.
-    fn request_keyframe(&self);
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError`] when the request could not be delivered.
+    fn request_keyframe(&self) -> Result<(), EncodeError>;
 
     /// Set the layer encoder's target bitrate, in kbit/s.
-    fn set_bitrate_kbps(&self, kbps: u32);
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError`] when the target could not be delivered.
+    fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError>;
 }
 
 /// The command sink shared by every encoder one factory creates.
@@ -68,14 +86,22 @@ impl Sink {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn request_keyframe(&self) {
-        self.lock().request_keyframe();
+    fn request_keyframe(&self) -> Result<(), EncodeError> {
+        self.lock().request_keyframe()
     }
 
-    fn set_bitrate_kbps(&self, kbps: u32) {
-        self.lock().set_bitrate_kbps(kbps);
+    fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError> {
+        self.lock().set_bitrate_kbps(kbps)
     }
 }
+
+/// One encoded frame and the capture sequence it belongs to.
+///
+/// The sequence is what makes the slot safe against the capture loop and the
+/// host running as separate steps: a publish of frame N+1 must not be encoded
+/// as event N's frame, or the packets would carry N's `sent_us` over N+1's
+/// bytes and the client would lose a reference frame it never got.
+type SlotFrame = (u32, EncodedFrame);
 
 /// The newest encoded frame for one window, written by the capture loop and
 /// read by that window's session encoders.
@@ -86,7 +112,7 @@ impl Sink {
 /// session on the same window and all of them send the same encoded bytes.
 #[derive(Debug, Clone, Default)]
 pub struct EncodedSlot {
-    frame: Arc<Mutex<Option<EncodedFrame>>>,
+    frame: Arc<Mutex<Option<SlotFrame>>>,
 }
 
 impl EncodedSlot {
@@ -95,28 +121,32 @@ impl EncodedSlot {
         Self::default()
     }
 
-    /// Replace the slot's frame with `frame`.
+    /// Publish `frame` as the encoded form of capture sequence `seq`.
+    ///
+    /// `seq` is the [`CapturedFrame::seq`] of the event the host will feed the
+    /// session. An encoder returns this frame only for that event.
     ///
     /// A later publish overwrites an unread frame. The client keeps its last
     /// picture, and a stale frame sent as if it were new would only add
     /// latency behind the newer one.
-    pub fn publish(&self, frame: EncodedFrame) {
-        *self.lock() = Some(frame);
+    pub fn publish(&self, seq: u32, frame: EncodedFrame) {
+        *self.lock() = Some((seq, frame));
     }
 
-    /// Forget the frame, so the next encode fails instead of repeating it.
+    /// Forget the frame, so the next encode produces no packets.
     ///
     /// Used when a capture source goes away: a duplicate of the last picture
-    /// presented as a new frame is worse than no frame.
+    /// presented as a new frame is worse than no frame. It is not an encode
+    /// failure — a capture gap must not retire the session.
     pub fn clear(&self) {
         *self.lock() = None;
     }
 
-    fn newest(&self) -> Option<EncodedFrame> {
+    fn newest(&self) -> Option<SlotFrame> {
         self.lock().clone()
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<EncodedFrame>> {
+    fn lock(&self) -> MutexGuard<'_, Option<SlotFrame>> {
         self.frame
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -201,37 +231,71 @@ impl EncoderFactory for PreEncodedFactory {
         Ok(Box::new(EncodedSlotEncoder {
             slot,
             sink: Arc::clone(&self.sink),
+            awaiting_keyframe: true,
         }))
     }
 }
 
 /// One session's view of the layer's already-encoded output.
 ///
-/// It does not encode: the layer did that. It hands the session the newest
-/// frame and forwards the two post-negotiation changes to the layer.
+/// It does not encode: the layer did that. It hands the session the frame for
+/// the capture event it was asked about, once that frame is one the client can
+/// start decoding from, and forwards the two post-negotiation changes to the
+/// layer.
 pub struct EncodedSlotEncoder {
     slot: EncodedSlot,
     sink: Arc<Sink>,
+    /// No packets leave until an independently decodable frame arrives.
+    ///
+    /// A session created after the stream started would otherwise send a delta
+    /// whose references the client never received, and the decoder would show
+    /// artifacts until the layer happened to produce a keyframe. Set again by
+    /// [`FrameEncoder::request_keyframe`], so a client that asked for a
+    /// keyframe is not sent deltas against a picture it says it cannot use.
+    awaiting_keyframe: bool,
 }
 
 impl FrameEncoder for EncodedSlotEncoder {
-    fn encode(&mut self, _frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError> {
+    fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError> {
         // `CapturedFrame::bytes` is empty on this path: capture already encoded
         // the picture, so the frame's payload is the slot's, not the input's.
-        let frame = self.slot.newest().ok_or_else(|| EncodeError::Failed {
-            reason: "no encoded frame has been published for this window".to_owned(),
-        })?;
+        //
+        // An empty or cleared slot is a capture gap, not an encoder failure: it
+        // returns no packets so the session stays alive and resumes when the
+        // source comes back. `EncodeError::Failed` here would make the host
+        // replace and retire a session that is merely waiting.
+        let Some((seq, encoded)) = self.slot.newest() else {
+            return Ok(Vec::new());
+        };
 
-        Ok(vec![frame])
+        // The slot's frame belongs to a different capture event. Returning it
+        // would packetise newer bytes under this event's timestamp and skip a
+        // sequence the client needs; returning nothing lets the event pass as
+        // a gap instead.
+        if seq != frame.seq {
+            return Ok(Vec::new());
+        }
+
+        if self.awaiting_keyframe {
+            if !encoded.keyframe {
+                return Ok(Vec::new());
+            }
+            self.awaiting_keyframe = false;
+        }
+
+        Ok(vec![encoded])
     }
 
     fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), EncodeError> {
-        self.sink.set_bitrate_kbps(kbps);
-        Ok(())
+        self.sink.set_bitrate_kbps(kbps)
     }
 
     fn request_keyframe(&mut self) -> Result<(), EncodeError> {
-        self.sink.request_keyframe();
+        self.sink.request_keyframe()?;
+        // Only after the layer has the request: a dropped command produces no
+        // keyframe, and waiting for one that was never asked for would starve
+        // the stream.
+        self.awaiting_keyframe = true;
         Ok(())
     }
 }
@@ -244,6 +308,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     const WINDOW: WindowId = 1;
+    const SEQ: u32 = 9;
 
     /// One call the encoder adapter made on the layer.
     #[derive(Debug, PartialEq, Eq)]
@@ -271,18 +336,37 @@ mod tests {
     }
 
     impl CaptureCommands for RecordingCommands {
-        fn request_keyframe(&self) {
+        fn request_keyframe(&self) -> Result<(), EncodeError> {
             self.seen
                 .lock()
                 .expect("unpoisoned")
                 .push(Command::Keyframe);
+            Ok(())
         }
 
-        fn set_bitrate_kbps(&self, kbps: u32) {
+        fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError> {
             self.seen
                 .lock()
                 .expect("unpoisoned")
                 .push(Command::Bitrate(kbps));
+            Ok(())
+        }
+    }
+
+    /// A sink whose layer has stopped listening.
+    struct DroppingCommands;
+
+    impl CaptureCommands for DroppingCommands {
+        fn request_keyframe(&self) -> Result<(), EncodeError> {
+            Err(EncodeError::Failed {
+                reason: "the layer's command socket is gone".to_owned(),
+            })
+        }
+
+        fn set_bitrate_kbps(&self, _kbps: u32) -> Result<(), EncodeError> {
+            Err(EncodeError::Failed {
+                reason: "the layer's command socket is gone".to_owned(),
+            })
         }
     }
 
@@ -299,13 +383,13 @@ mod tests {
         }
     }
 
-    fn captured() -> CapturedFrame {
+    fn captured_at(seq: u32) -> CapturedFrame {
         CapturedFrame {
             window: WINDOW,
-            seq: 9,
+            seq,
             width: 1920,
             height: 1080,
-            sent_us: 9_000,
+            sent_us: u64::from(seq) * 1_000,
             bytes: Vec::new(),
         }
     }
@@ -329,36 +413,24 @@ mod tests {
             .expect("H.264 matches the capture codec");
 
         let published = encoded(true);
-        slot.publish(published.clone());
+        slot.publish(SEQ, published.clone());
 
         assert_eq!(
-            encoder.encode(&captured()).expect("a frame is ready"),
+            encoder.encode(&captured_at(SEQ)).expect("a frame is ready"),
             vec![published.clone()],
             "the encoder returns the published frame's packets"
         );
         assert_eq!(
-            encoder.encode(&captured()).expect("a frame is still ready"),
+            encoder
+                .encode(&captured_at(SEQ))
+                .expect("a frame is still ready"),
             vec![published],
             "encoding clones the slot; it does not consume the frame"
         );
     }
 
     #[test]
-    fn an_empty_slot_fails_the_encode() {
-        let (commands, _seen) = RecordingCommands::new();
-        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
-        let mut encoder = factory
-            .create(&profile(CODEC_ID_H264), WINDOW)
-            .expect("H.264 matches the capture codec");
-
-        assert!(
-            matches!(encoder.encode(&captured()), Err(EncodeError::Failed { .. })),
-            "no published frame is an encode failure, not a duplicate of the last one"
-        );
-    }
-
-    #[test]
-    fn a_cleared_slot_fails_the_encode() {
+    fn a_stale_slot_frame_is_not_returned_for_a_newer_capture_event() {
         let (commands, _seen) = RecordingCommands::new();
         let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
         let slot = factory
@@ -368,12 +440,99 @@ mod tests {
             .create(&profile(CODEC_ID_H264), WINDOW)
             .expect("H.264 matches the capture codec");
 
-        slot.publish(encoded(true));
+        // Deliver sequence 9 first, so the keyframe gate is already open and
+        // only the sequence identity is under test.
+        slot.publish(SEQ, encoded(true));
+        assert_eq!(
+            encoder.encode(&captured_at(SEQ)).expect("seq 9 arrives"),
+            vec![encoded(true)]
+        );
+
+        // A publish for 10 is in the slot when the host encodes event 11, and
+        // a publish for 10 while it encodes event 9: neither may use it.
+        slot.publish(SEQ + 1, encoded(true));
+        assert_eq!(
+            encoder.encode(&captured_at(SEQ + 2)).expect("event 11"),
+            Vec::<EncodedFrame>::new(),
+            "frame 10's bytes are not event 11's picture"
+        );
+        assert_eq!(
+            encoder.encode(&captured_at(SEQ)).expect("event 9 again"),
+            Vec::<EncodedFrame>::new(),
+            "frame 10's bytes must not be packetised under event 9's timestamp"
+        );
+    }
+
+    #[test]
+    fn a_delta_is_not_returned_before_a_keyframe() {
+        let (commands, _seen) = RecordingCommands::new();
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let slot = factory
+            .slot(WINDOW)
+            .expect("the factory captures this window");
+        let mut encoder = factory
+            .create(&profile(CODEC_ID_H264), WINDOW)
+            .expect("H.264 matches the capture codec");
+
+        slot.publish(SEQ, encoded(false));
+        assert_eq!(
+            encoder.encode(&captured_at(SEQ)).expect("event 9"),
+            Vec::<EncodedFrame>::new(),
+            "a session that starts mid-stream must not send a delta first"
+        );
+
+        slot.publish(SEQ + 1, encoded(true));
+        assert_eq!(
+            encoder.encode(&captured_at(SEQ + 1)).expect("event 10"),
+            vec![encoded(true)],
+            "the first keyframe opens the gate"
+        );
+
+        slot.publish(SEQ + 2, encoded(false));
+        assert_eq!(
+            encoder.encode(&captured_at(SEQ + 2)).expect("event 11"),
+            vec![encoded(false)],
+            "deltas follow once a keyframe has been sent"
+        );
+    }
+
+    #[test]
+    fn an_empty_slot_idles_the_session() {
+        let (commands, _seen) = RecordingCommands::new();
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let mut encoder = factory
+            .create(&profile(CODEC_ID_H264), WINDOW)
+            .expect("H.264 matches the capture codec");
+
+        assert_eq!(
+            encoder
+                .encode(&captured_at(SEQ))
+                .expect("no frame is not an error"),
+            Vec::<EncodedFrame>::new(),
+            "a capture gap produces no packets and does not retire the session"
+        );
+    }
+
+    #[test]
+    fn a_cleared_slot_idles_the_session() {
+        let (commands, _seen) = RecordingCommands::new();
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        let slot = factory
+            .slot(WINDOW)
+            .expect("the factory captures this window");
+        let mut encoder = factory
+            .create(&profile(CODEC_ID_H264), WINDOW)
+            .expect("H.264 matches the capture codec");
+
+        slot.publish(SEQ, encoded(true));
         slot.clear();
 
-        assert!(
-            matches!(encoder.encode(&captured()), Err(EncodeError::Failed { .. })),
-            "a cleared slot repeats nothing"
+        assert_eq!(
+            encoder
+                .encode(&captured_at(SEQ))
+                .expect("a cleared slot idles"),
+            Vec::<EncodedFrame>::new(),
+            "a cleared slot repeats nothing and fails nothing"
         );
     }
 
@@ -429,8 +588,8 @@ mod tests {
         let slot = factory
             .slot(WINDOW)
             .expect("the factory captures this window");
-        let published = encoded(false);
-        slot.publish(published.clone());
+        let published = encoded(true);
+        slot.publish(SEQ, published.clone());
         let mut encoder = factory
             .create(&profile(CODEC_ID_H264), WINDOW)
             .expect("H.264 matches the capture codec");
@@ -443,7 +602,7 @@ mod tests {
             "one bitrate command reaches the layer"
         );
         assert_eq!(
-            encoder.encode(&captured()).expect("a frame is ready"),
+            encoder.encode(&captured_at(SEQ)).expect("a frame is ready"),
             vec![published],
             "a bitrate change never mutates the encoded frame"
         );
@@ -456,11 +615,16 @@ mod tests {
         let slot = factory
             .slot(WINDOW)
             .expect("the factory captures this window");
-        let published = encoded(true);
-        slot.publish(published.clone());
+        slot.publish(SEQ, encoded(true));
         let mut encoder = factory
             .create(&profile(CODEC_ID_H264), WINDOW)
             .expect("H.264 matches the capture codec");
+        assert_eq!(
+            encoder
+                .encode(&captured_at(SEQ))
+                .expect("the first keyframe"),
+            vec![encoded(true)]
+        );
 
         encoder.request_keyframe().expect("the sink takes it");
 
@@ -469,10 +633,61 @@ mod tests {
             vec![Command::Keyframe],
             "one keyframe command reaches the layer"
         );
+
+        // The published keyframe is older than the request; the host does not
+        // re-encode an event it already sent, so the gate is tested on the next
+        // capture event instead.
+        slot.publish(SEQ + 1, encoded(false));
         assert_eq!(
-            encoder.encode(&captured()).expect("a frame is ready"),
-            vec![published],
-            "a keyframe request never rewrites the frame"
+            encoder.encode(&captured_at(SEQ + 1)).expect("event 10"),
+            Vec::<EncodedFrame>::new(),
+            "deltas are withheld until the requested keyframe arrives"
+        );
+
+        slot.publish(SEQ + 2, encoded(true));
+        assert_eq!(
+            encoder.encode(&captured_at(SEQ + 2)).expect("event 11"),
+            vec![encoded(true)],
+            "the requested keyframe resumes the stream"
+        );
+    }
+
+    #[test]
+    fn a_dropped_command_is_reported_not_swallowed() {
+        let mut factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, DroppingCommands);
+        let slot = factory
+            .slot(WINDOW)
+            .expect("the factory captures this window");
+        slot.publish(SEQ, encoded(true));
+        let mut encoder = factory
+            .create(&profile(CODEC_ID_H264), WINDOW)
+            .expect("H.264 matches the capture codec");
+        assert_eq!(
+            encoder
+                .encode(&captured_at(SEQ))
+                .expect("the first keyframe"),
+            vec![encoded(true)]
+        );
+
+        assert!(
+            matches!(encoder.request_keyframe(), Err(EncodeError::Failed { .. })),
+            "a keyframe request the layer never got is an error, not a no-op"
+        );
+        assert!(
+            matches!(
+                encoder.set_bitrate_kbps(1_000),
+                Err(EncodeError::Failed { .. })
+            ),
+            "a bitrate target the layer never got is an error, not a no-op"
+        );
+
+        // The failed request did not start a wait that can never end: deltas
+        // still flow, because the layer was never asked to stop them.
+        slot.publish(SEQ + 1, encoded(false));
+        assert_eq!(
+            encoder.encode(&captured_at(SEQ + 1)).expect("event 10"),
+            vec![encoded(false)],
+            "a reported command failure leaves the stream running"
         );
     }
 
