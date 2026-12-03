@@ -25,7 +25,7 @@
 
 ## Review Focus
 
-- A 1080p encoded frame split at the path-MTU boundary reassembles to identical bytes; no datagram exceeds `MTU` after the 24-byte media header.
+- A 1080p encoded frame split at the 1150-byte media-datagram budget reassembles to identical bytes; no datagram exceeds the budget after the 24-byte media header. The budget is below QUIC's 1200-byte initial path MTU minus its datagram overhead (about 1162 bytes).
 - The first frame after `Subscribe` is a keyframe, and a keyframe request reaches `nescapture` exactly once.
 - A bitrate update reaches only the subscribed client's encoder adapter; it does not rebuild the stream or change the profile.
 - Control bytes never carry media payload; media datagrams never decode as a control envelope.
@@ -317,7 +317,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-Read Unix datagrams from `NESCAPTURE_IPC_PATH` (default `/tmp/nestri-video.sock`). `CaptureLoop::new` takes the expected `codec_id`; drop and count any frame whose parsed `codec_id` differs, and fail startup if the configured capture codec (`NESCAPTURE_CODEC`) is known to differ. `nescapture` defaults to AV1 when unpinned, so a fixed H.264 factory must not silently consume AV1 bytes. Keep a `u32` frame counter starting at 0; use it as `CapturedFrame.seq`, not the IPC millisecond timestamp, so two frames in the same millisecond cannot collide in the pre-encoded slot. For each valid frame, split `capture.data` into chunks of `1200 - nesprotocol::v4::media::MEDIA_HEADER_LEN` bytes (1176), build `EncodedFrame { data: chunks, keyframe: capture.keyframe }`, and send `V4Event::Frame { captured: CapturedFrame { window: 1, seq: next_frame_seq, width, height, sent_us, bytes: Vec::new() }, encoded, codec_id: capture.codec_id }` to the host task; the host also rejects a codec mismatch. `DatagramCommands` binds/connects to `/tmp/nescapture-cmd.sock` and sends `[MSG_IDR_REQUEST]` or a `MSG_ENCODE_SETTINGS` bitrate command. Drop malformed datagrams and increment a counter; do not emit media.
+Read Unix datagrams from `NESCAPTURE_IPC_PATH` (default `/tmp/nestri-video.sock`). `CaptureLoop::new` takes the expected `codec_id`; drop and count any frame whose parsed `codec_id` differs, and fail startup if the configured capture codec (`NESCAPTURE_CODEC`) is known to differ. `nescapture` defaults to AV1 when unpinned, so a fixed H.264 factory must not silently consume AV1 bytes. Keep a `u32` frame counter starting at 0; use it as `CapturedFrame.seq`, not the IPC millisecond timestamp, so two frames in the same millisecond cannot collide in the pre-encoded slot. For each valid frame, split `capture.data` into chunks of `MAX_MEDIA_PAYLOAD = 1150 - nesprotocol::v4::media::MEDIA_HEADER_LEN` bytes (1126), build `EncodedFrame { data: chunks, keyframe: capture.keyframe }`, and send `V4Event::Frame { captured: CapturedFrame { window: 1, seq: next_frame_seq, width, height, sent_us, bytes: Vec::new() }, encoded, codec_id: capture.codec_id }` to the host task; the host also rejects a codec mismatch. 1150 is a conservative media-datagram budget: QUIC's 1200-byte initial path MTU carries only about 1162 bytes of datagram payload, so a 24-byte header plus 1176 bytes would be refused before PMTUD. Do not use 1200 as the budget. `DatagramCommands` binds/connects to `/tmp/nescapture-cmd.sock` and sends `[MSG_IDR_REQUEST]` or a `MSG_ENCODE_SETTINGS` bitrate command. Drop malformed datagrams and increment a counter; do not emit media.
 
 - [ ] **Step 4: Run the tests**
 
