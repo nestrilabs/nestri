@@ -53,7 +53,7 @@ use std::cell::{Cell, RefCell};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 
@@ -85,6 +85,14 @@ const BACKLOG: libc::c_int = MAX_CONNECTIONS as libc::c_int;
 /// caught by `MSG_CTRUNC` and dropped, never trusted with half a credential.
 const CONTROL_WORDS: usize = 8;
 
+/// The most messages one wake of an event loop drains before returning.
+///
+/// [`LayerIpcServer::recv`] returns one message per call, so a draining loop
+/// needs a bound: a client that floods the registry must not hold the
+/// compositor inside one callback. What is left stays level-triggered and wakes
+/// the loop again straight away.
+pub const MESSAGES_PER_WAKE: usize = 64;
+
 /// The registry, as one listening socket and the connections it accepted.
 ///
 /// One socket for every client: the pid of a message's sender is its
@@ -106,7 +114,14 @@ pub struct LayerIpcServer {
     /// Where the next [`LayerIpcServer::recv`] starts, so one chatty client
     /// cannot starve the others.
     next: Cell<usize>,
+    /// How many datagrams arrived from another user and were refused. Counted
+    /// because the socket is `0600`: any non-zero value means the path was
+    /// replaced or the mode was loosened, which is worth seeing in a log.
+    foreign: Cell<u64>,
     path: PathBuf,
+    /// The `(device, inode)` pair of the socket file this server created, so
+    /// `Drop` removes that file and not whatever a later nescope bound.
+    identity: (u64, u64),
 }
 
 impl LayerIpcServer {
@@ -151,16 +166,19 @@ impl LayerIpcServer {
         // else holds it; `UnixDatagram` closes it on drop.
         let listener = unsafe { UnixDatagram::from_raw_fd(fd) };
 
-        if let Err(error) = bind_private(
+        let identity = match bind_private(
             &listener,
             &temporary_address,
             temporary_length,
             &temporary,
             path,
         ) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error);
-        }
+            Ok(identity) => identity,
+            Err(error) => {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(error);
+            }
+        };
 
         // No datagram arrives on a `SOCK_SEQPACKET` socket that has not been
         // listened on: a client's connect is refused outright. This is the one
@@ -192,7 +210,9 @@ impl LayerIpcServer {
             poller,
             connections: RefCell::new(Vec::new()),
             next: Cell::new(0),
+            foreign: Cell::new(0),
             path: path.to_path_buf(),
+            identity,
         })
     }
 
@@ -250,6 +270,16 @@ impl LayerIpcServer {
                     return Ok(Some((pid, message)));
                 }
                 Ok(Read::Nothing) => self.next.set(index + 1),
+                Ok(Read::Foreign(credentials)) => {
+                    let refused = self.foreign.get() + 1;
+                    self.foreign.set(refused);
+                    tracing::debug!(
+                        "layer registry — refused a datagram from uid {} (pid {}); {refused} refused so far",
+                        credentials.uid,
+                        credentials.pid
+                    );
+                    self.next.set(index + 1);
+                }
                 Ok(Read::Closed) => {
                     connections.swap_remove(index);
                 }
@@ -264,23 +294,43 @@ impl LayerIpcServer {
         Ok(None)
     }
 
-    /// Accept every client waiting to connect, up to [`MAX_CONNECTIONS`].
+    /// Accept every client waiting to connect, refusing any past
+    /// [`MAX_CONNECTIONS`].
+    ///
+    /// Refusing means accepting and closing at once, not leaving the client
+    /// queued. The listener is watched level-triggered: a client left waiting
+    /// in the backlog keeps the watched fd readable with nothing to read, which
+    /// is a compositor spinning at 100% CPU for as long as that client waits.
+    /// Closing the connection also tells the client, whose capture layer logs
+    /// once and stops.
     ///
     /// A failure here is logged and the queue left alone: the client's connect
     /// failed, its capture layer logs once, and the compositor keeps running.
     fn accept_pending(&self) {
         let mut connections = self.connections.borrow_mut();
-        while connections.len() < MAX_CONNECTIONS {
+        // One listen backlog's worth of connections can be waiting, so this
+        // terminates even if every one of them is refused.
+        for _ in 0..=BACKLOG as usize {
             match accept(&self.listener) {
+                Ok(connection) if connections.len() >= MAX_CONNECTIONS => {
+                    tracing::debug!(
+                        "layer registry — {MAX_CONNECTIONS} clients are connected; refusing another"
+                    );
+                    drop(connection);
+                }
                 Ok(connection) => {
                     // `O_NONBLOCK` is not inherited by an accepted socket, so
-                    // `accept4` sets it; `SO_PASSCRED` is inherited, but setting
-                    // it here keeps the guarantee local to the connection it
-                    // applies to.
+                    // `accept4` sets it; `SO_PASSCRED` is inherited, but asking
+                    // for it here keeps the guarantee on the connection it
+                    // applies to. A connection whose credentials cannot be
+                    // enabled would deliver datagrams this reader has to drop,
+                    // so it is closed and its slot kept free rather than
+                    // half-working.
                     if let Err(error) = set_passcred(&connection) {
                         tracing::debug!(
-                            "layer registry — a connection has no credentials: {error}"
+                            "layer registry — a connection without credentials was dropped: {error}"
                         );
+                        continue;
                     }
                     if let Err(error) = poll_readable(&self.poller, &connection) {
                         tracing::debug!("layer registry — a connection is not watched: {error}");
@@ -311,10 +361,16 @@ impl AsFd for LayerIpcServer {
 impl Drop for LayerIpcServer {
     /// Remove the socket file, so the next nescope starts from a clean path.
     ///
+    /// Only the file this server created: a crash of this one followed by a new
+    /// nescope can leave the path naming a socket that is not ours, and
+    /// unlinking that would cut off its clients.
+    ///
     /// A crash skips this, which is why [`LayerIpcServer::bind`] knows how to
     /// tell a stale file from a live one.
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if file_identity(&self.path).is_ok_and(|identity| identity == self.identity) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -322,6 +378,8 @@ impl Drop for LayerIpcServer {
 enum Read {
     /// A message and the pid of the process that sent it.
     Message(u32, LayerMessage),
+    /// A well-formed datagram from another user: not trusted, connection kept.
+    Foreign(libc::ucred),
     /// Nothing to read now: an empty queue, or a datagram that was dropped.
     Nothing,
     /// The peer hung up; the connection is finished.
@@ -363,8 +421,18 @@ fn read_connection(socket: &UnixDatagram, buf: &mut [u8]) -> io::Result<Read> {
     // Credentials first: without them the datagram names no sender, and a
     // reader that took the id anyway would attribute the surface to whoever
     // the payload claimed to be.
-    let Some(pid) = credentials_pid(&mhdr) else {
+    let Some(credentials) = credentials(&mhdr) else {
         tracing::debug!("layer registry — a message with no credentials was dropped");
+        return Ok(Read::Nothing);
+    };
+    if !same_user(&credentials) {
+        // The kernel names the sending user and cannot be lied to about it. A
+        // surface name from another user is not this compositor's to act on.
+        return Ok(Read::Foreign(credentials));
+    }
+    // pid 0 names no process; a datagram claiming it is dropped.
+    let Some(pid) = u32::try_from(credentials.pid).ok().filter(|pid| *pid != 0) else {
+        tracing::debug!("layer registry — a message from pid 0 was dropped");
         return Ok(Read::Nothing);
     };
     if mhdr.msg_flags & libc::MSG_CTRUNC != 0 {
@@ -408,7 +476,7 @@ fn bind_private(
     length: libc::socklen_t,
     temporary: &Path,
     path: &Path,
-) -> io::Result<()> {
+) -> io::Result<(u64, u64)> {
     match raw_bind(socket, address, length) {
         Ok(()) => {}
         // A temporary file left by a dead process with this pid is ours to
@@ -421,15 +489,36 @@ fn bind_private(
     }
 
     std::fs::set_permissions(temporary, std::fs::Permissions::from_mode(0o600))?;
+    let identity = file_identity(temporary)?;
 
     // A live registry at this path is not ours to replace: unlinking it would
-    // silently cut off every capture layer in the session.
+    // silently cut off every capture layer in the session. Probed again here,
+    // after the bind, so the gap between the check and the rename is as small
+    // as this end can make it.
     if path.exists() && listening(path) {
         return Err(io::Error::from_raw_os_error(libc::EADDRINUSE));
     }
     // `rename` is atomic and replaces a stale socket file, so the path is never
     // absent between the two.
-    std::fs::rename(temporary, path)
+    std::fs::rename(temporary, path)?;
+
+    // The rename is atomic, but the path can still have been replaced by
+    // something else between the check and now. Only a path that still names
+    // the socket this process bound is ours to keep and later to remove.
+    if file_identity(path)? != identity {
+        return Err(io::Error::other(format!(
+            "layer registry path {} was replaced while it was being bound",
+            path.display()
+        )));
+    }
+    Ok(identity)
+}
+
+/// The `(device, inode)` pair a path names, which is what makes two paths the
+/// same file.
+fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
+    let metadata = std::fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 /// The private name a socket is bound at before it is renamed into place.
@@ -618,7 +707,7 @@ fn set_passcred(socket: &UnixDatagram) -> io::Result<()> {
 /// `CMSG_FIRSTHDR`/`CMSG_NXTHDR` and stops at its bound. A record shorter than
 /// a `struct ucred` is not read: a short credential is not a credential, and
 /// the pid in a truncated one is not the sender's.
-fn credentials_pid(mhdr: &libc::msghdr) -> Option<u32> {
+fn credentials(mhdr: &libc::msghdr) -> Option<libc::ucred> {
     let needed = unsafe { libc::CMSG_LEN(size_of::<libc::ucred>() as libc::c_uint) } as usize;
     // SAFETY: the walk reads only headers the kernel wrote inside
     // `msg_control`/`msg_controllen`; `CMSG_NXTHDR` stops at that bound.
@@ -634,15 +723,26 @@ fn credentials_pid(mhdr: &libc::msghdr) -> Option<u32> {
             // ucred` at `CMSG_DATA`, inside the same control buffer. It is read
             // unaligned because the control buffer is `u64`-aligned and the
             // kernel does not promise more than that for the record.
-            let credentials =
-                unsafe { std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::ucred>()) };
-            // pid 0 names no process; a datagram claiming it is dropped.
-            return u32::try_from(credentials.pid).ok().filter(|pid| *pid != 0);
+            return Some(unsafe {
+                std::ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::ucred>())
+            });
         }
         // SAFETY: the same walk; null once the next header would not fit.
         header = unsafe { libc::CMSG_NXTHDR(mhdr, header) };
     }
     None
+}
+
+/// Whether a datagram's credential names this process's own user.
+///
+/// The credential is the kernel's, so it cannot be forged by the sender; the
+/// only question left is whether the sender is another user, whose surface
+/// names this compositor must not act on. The socket is `0600`, so a foreign
+/// uid should never reach here — this is the check that makes that a fact the
+/// code relies on rather than a property of the filesystem it hopes for.
+fn same_user(credentials: &libc::ucred) -> bool {
+    // SAFETY: `geteuid` has no preconditions.
+    credentials.uid == unsafe { libc::geteuid() }
 }
 
 /// A path as a `sockaddr_un`, or an error naming why it cannot be one.
@@ -976,6 +1076,27 @@ mod tests {
         socket
     }
 
+    /// A server removes the socket file it created and nothing else: after a
+    /// crash, a new nescope may own the path, and unlinking that would cut off
+    /// its clients.
+    #[test]
+    fn a_server_does_not_unlink_a_socket_it_did_not_create() {
+        let dir = TempDir::new("identity");
+        let path = dir.socket();
+        let first = LayerIpcServer::bind(&path).expect("binds");
+        // The path is taken over, as it would be after this server's crash.
+        std::fs::remove_file(&path).expect("the path can be replaced");
+        let second = LayerIpcServer::bind(&path).expect("the second registry binds");
+
+        drop(first);
+        assert!(
+            path.exists(),
+            "the first server removed a socket file it did not create"
+        );
+        drop(second);
+        assert!(!path.exists(), "the owner removed its own socket");
+    }
+
     /// The fd an event loop watches is readable once a client connects or a
     /// datagram is queued, and stops being readable once the server has dealt
     /// with it — a level-triggered source that stayed readable would spin the
@@ -1037,6 +1158,111 @@ mod tests {
         // SAFETY: a zeroed `msghdr` names no buffer at all; nothing reads
         // through it.
         let empty: libc::msghdr = unsafe { std::mem::zeroed() };
-        assert_eq!(credentials_pid(&empty), None);
+        assert_eq!(credentials(&empty), None);
+    }
+
+    /// The same refusal over a real socket: a receiver that never asked for
+    /// credentials gets none, and a well-formed message on it is dropped.
+    #[test]
+    fn a_datagram_without_credentials_is_dropped() {
+        let (sender, receiver) = seqpacket_pair();
+        sender
+            .send(&encode_layer_message(&LayerMessage::Added(wayland(1))))
+            .expect("a well-formed message is sent");
+        let mut buf = [0u8; LAYER_IPC_HEADER_LEN];
+        // `read_connection` is the real `recvmsg` path; the receiver never set
+        // `SO_PASSCRED`, so the kernel stamped no `SCM_CREDENTIALS` on it.
+        match read_connection(&receiver, &mut buf).expect("reads") {
+            Read::Nothing => {}
+            _ => panic!("a datagram with no credentials was accepted"),
+        }
+    }
+
+    /// The uid gate: only this process's own user is trusted, whatever pid the
+    /// datagram's credential names.
+    #[test]
+    fn a_datagram_from_another_user_is_refused() {
+        // SAFETY: `geteuid` has no preconditions.
+        let ours = libc::ucred {
+            pid: 1,
+            uid: unsafe { libc::geteuid() },
+            gid: 0,
+        };
+        let foreign = libc::ucred {
+            uid: ours.uid.wrapping_add(1),
+            ..ours
+        };
+        assert!(same_user(&ours), "the compositor's own user is trusted");
+        assert!(!same_user(&foreign), "another user is never trusted");
+    }
+
+    /// A full registry must not leave the listener readable. The event loop
+    /// watches it level-triggered, so a waiting client that nobody deals with
+    /// would spin the compositor at 100% CPU for as long as it waits.
+    #[test]
+    fn a_full_registry_does_not_spin_the_watched_fd() {
+        let dir = TempDir::new("full");
+        let path = dir.socket();
+        let server = LayerIpcServer::bind(&path).expect("binds");
+        let mut buf = [0u8; LAYER_IPC_HEADER_LEN];
+
+        // Fill the cap in batches: each `recv` accepts what is waiting, so the
+        // listen backlog never has to hold the whole set at once.
+        let mut clients = Vec::new();
+        while clients.len() < MAX_CONNECTIONS {
+            let batch = (MAX_CONNECTIONS - clients.len()).min(16);
+            clients.extend((0..batch).map(|_| connect(&path)));
+            assert_eq!(server.recv(&mut buf).expect("accepts"), None);
+        }
+        assert_eq!(
+            server.connection_count(),
+            MAX_CONNECTIONS,
+            "the cap is full"
+        );
+
+        // One more client than the registry keeps, waiting in the backlog.
+        clients.push(connect(&path));
+        assert!(readable(&server), "a waiting client makes the fd readable");
+
+        // Dealing with the queue refuses it and leaves the fd quiet: a refusal
+        // that left the listener readable would be the spin.
+        assert_eq!(server.recv(&mut buf).expect("refuses"), None);
+        assert!(
+            !readable(&server),
+            "the refused client left the fd quiet, so the loop cannot spin"
+        );
+        assert_eq!(
+            server.connection_count(),
+            MAX_CONNECTIONS,
+            "the refused client took no slot"
+        );
+    }
+
+    /// A connected `SOCK_SEQPACKET` pair with no socket options set, so a
+    /// receiver that has not asked for credentials receives none.
+    fn seqpacket_pair() -> (UnixDatagram, UnixDatagram) {
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a live two-element array for `socketpair(2)` to fill.
+        let paired = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(
+            paired,
+            0,
+            "a seqpacket pair: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: both descriptors are fresh and owned by this test.
+        unsafe {
+            (
+                UnixDatagram::from_raw_fd(fds[0]),
+                UnixDatagram::from_raw_fd(fds[1]),
+            )
+        }
     }
 }

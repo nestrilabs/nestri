@@ -430,31 +430,40 @@ fn main() {
         }
     };
     if let Some(server) = layer_ipc {
-        loop_handle
-            .insert_source(
-                Generic::new(server, Interest::READ, Mode::Level),
-                |_, server, _data| {
-                    // One wake can carry several clients' messages, so drain
-                    // until the registry is quiet. Task 3 maps these into the
-                    // catalog; until then they are drained so no capture layer
-                    // backs up on a socket nobody reads.
-                    let mut buf = [0u8; nesprotocol::v4::layer_ipc::LAYER_IPC_HEADER_LEN];
-                    loop {
-                        match server.recv(&mut buf) {
-                            Ok(Some((pid, message))) => {
-                                tracing::debug!("layer registry — {message:?} from pid {pid}");
-                            }
-                            Ok(None) => break,
-                            Err(e) => {
-                                tracing::debug!("layer registry — {e}");
-                                break;
-                            }
+        let registered = loop_handle.insert_source(
+            Generic::new(server, Interest::READ, Mode::Level),
+            |_, server, _data| {
+                // One wake can carry several clients' messages, so drain a
+                // bounded batch rather than until the socket is empty: one
+                // `recv` is one message, and a client that floods the registry
+                // must not hold the compositor inside this callback. What is
+                // left stays level-triggered and wakes the loop again. Task 3
+                // maps these into the catalog; until then they are drained so
+                // no capture layer backs up on a socket nobody reads.
+                let mut buf = [0u8; nesprotocol::v4::layer_ipc::LAYER_IPC_HEADER_LEN];
+                for _ in 0..layer_ipc::MESSAGES_PER_WAKE {
+                    match server.recv(&mut buf) {
+                        Ok(Some((pid, message))) => {
+                            tracing::debug!("layer registry — {message:?} from pid {pid}");
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            tracing::debug!("layer registry — {error}");
+                            break;
                         }
                     }
-                    Ok(PostAction::Continue)
-                },
-            )
-            .expect("Failed to register layer surface registry");
+                }
+                Ok(PostAction::Continue)
+            },
+        );
+        // The registry is an extra: a compositor that cannot watch it runs
+        // without layer attribution, exactly as it does without a hub. The
+        // source (and the socket it owns) is dropped with the error.
+        if let Err(error) = registered {
+            tracing::warn!(
+                "Layer surface registry source was not registered ({error}) — layer surfaces will not be attributed"
+            );
+        }
     }
 
     // Said out loud because in compositor mode nothing else can work them out.

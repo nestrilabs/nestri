@@ -92,6 +92,23 @@ impl LayerIpcClient {
         if connected != 0 {
             return Err(io::Error::last_os_error());
         }
+        // Who answered. `SO_PEERCRED` is the kernel's account of the process
+        // that is listening, so a socket some other user bound first — the
+        // `/tmp` fallback path is writable by everyone — is refused here,
+        // before a single surface name is sent to it.
+        let credentials = peer_credentials(&socket)?;
+        if !same_user(&credentials) {
+            // SAFETY: `geteuid` has no preconditions.
+            let ours = unsafe { libc::geteuid() };
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "layer registry at {} belongs to uid {} (this process is uid {ours})",
+                    path.display(),
+                    credentials.uid
+                ),
+            ));
+        }
         Ok(Self { socket })
     }
 
@@ -153,6 +170,13 @@ static ANNOUNCE_FAILED: AtomicBool = AtomicBool::new(false);
 /// points inside another process, where there is no error worth failing a
 /// surface over. A registry that is absent or has gone away is logged once.
 pub fn announce(message: &LayerMessage) {
+    // A key that names no surface is the layer's own mistake, not the socket's.
+    // Dropping it here — rather than through `announce`'s refusal — keeps the
+    // one-warning latch for socket failures, so a registry that goes away later
+    // is still reported once.
+    if message.key().id == 0 {
+        return;
+    }
     let Some(client) = client() else {
         return;
     };
@@ -186,6 +210,47 @@ fn client() -> Option<&'static LayerIpcClient> {
             }
         })
         .as_ref()
+}
+
+/// The credentials of the process on the other end of a connected socket.
+///
+/// `SO_PEERCRED` is answered by the kernel from the listening socket's
+/// `struct file`, so it cannot be forged by the peer and does not depend on
+/// anything the peer sent.
+fn peer_credentials(socket: &UnixDatagram) -> io::Result<libc::ucred> {
+    // SAFETY: `struct ucred` is plain integers; the kernel fills all of it.
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the option is a `struct ucred` and the pointer names a live local
+    // for the length given.
+    let got = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut credentials as *mut libc::ucred as *mut libc::c_void,
+            &mut length,
+        )
+    };
+    if got != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if length as usize != size_of::<libc::ucred>() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SO_PEERCRED did not answer with one struct ucred",
+        ));
+    }
+    Ok(credentials)
+}
+
+/// Whether a peer's credential names this process's own user.
+///
+/// A registry owned by another user is one that could learn every window this
+/// process opens, and one this process cannot trust the answers of.
+fn same_user(credentials: &libc::ucred) -> bool {
+    // SAFETY: `geteuid` has no preconditions.
+    credentials.uid == unsafe { libc::geteuid() }
 }
 
 /// A path as a `sockaddr_un`, or an error naming why it cannot be one.
@@ -395,6 +460,42 @@ mod tests {
             next_datagram(&server),
             None,
             "nothing was sent for a key the wire refuses"
+        );
+    }
+
+    /// The uid gate: a surface name is only sent to a registry this process's
+    /// own user owns. `/tmp` is the fallback path, and without this another
+    /// user could bind it first and be told about every window that opens.
+    #[test]
+    fn a_registry_of_another_user_is_refused() {
+        // SAFETY: `geteuid` has no preconditions.
+        let ours = libc::ucred {
+            pid: 1,
+            uid: unsafe { libc::geteuid() },
+            gid: 0,
+        };
+        let foreign = libc::ucred {
+            uid: ours.uid.wrapping_add(1),
+            ..ours
+        };
+        assert!(same_user(&ours), "this process's own user is trusted");
+        assert!(!same_user(&foreign), "another user's socket is refused");
+    }
+
+    /// The gate is checked on the socket that was actually connected, and the
+    /// same-uid registry the loopback uses passes it.
+    #[test]
+    fn a_connected_registry_reports_this_user() {
+        let dir = TempDir::new("peer-cred");
+        let path = dir.socket();
+        let _registry = bind(&path);
+        let client = LayerIpcClient::connect(&path).expect("connects");
+        let credentials =
+            peer_credentials(&client.socket).expect("SO_PEERCRED on a connected socket");
+        assert_eq!(credentials.uid, unsafe { libc::geteuid() });
+        assert_eq!(
+            u32::try_from(credentials.pid).expect("a pid fits u32"),
+            std::process::id()
         );
     }
 }
