@@ -99,13 +99,14 @@ pub struct Tlv<'a> { pub tag: u16, pub value: &'a [u8] }
 
 pub fn encode_envelope(out: &mut Vec<u8>, message: &Envelope) -> Result<(), WireError>;
 pub fn decode_envelope(buf: &[u8]) -> Result<Envelope, WireError>;
+pub fn decode_envelope_prefix(buf: &[u8]) -> Result<(Envelope, usize), WireError>;
 pub fn put_tlv(out: &mut Vec<u8>, tag: u16, value: &[u8]);
 pub fn read_tlvs(body: &[u8]) -> Result<Vec<Tlv<'_>>, WireError>;
 ```
 
-`WireError` lives in `v4/mod.rs` and is shared by later modules.
+`WireError` lives in `v4/mod.rs` and is shared by later modules. Required-feature masks are cumulative; an error names the envelope `kind`.
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 #[test]
@@ -120,21 +121,21 @@ fn an_unknown_required_feature_is_reported_not_ignored()
 
 Required-feature test: body carries `REQUIRED_FEATURES` with an unknown bit; decode returns `WireError::UnsupportedRequiredFeature`.
 
-- [ ] **Step 2: Run the tests**
+- [x] **Step 2: Run the tests**
 
 Run: `cargo test -p nesprotocol v4::wire`
 Expected: FAIL because `v4` does not exist.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Envelope: `[kind u16][flags u16][length u32][body]`, little-endian. TLV: `[tag u16][length u16][value]`. Reject control bodies over 64 KiB. Unknown optional tags are returned to the caller.
 
-- [ ] **Step 4: Run the tests**
+- [x] **Step 4: Run the tests**
 
 Run: `cargo test -p nesprotocol v4::wire`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/nesprotocol/src/v4 crates/nesprotocol/src/lib.rs
@@ -498,7 +499,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-Encode each variant as a tagged TLV body. `WindowInfo` carries `sources` as a `u8` bitmask and `has_overlays` as a flag. `ClientProfile` is fixed-layout; reject zero width, height or FPS. Unknown enum values decode as their `Unknown` variant.
+Encode each variant as a tagged TLV body. The message discriminator uses `0x0100..=0x01FF`; field tags use `0x0200..=0x7FFF`. Envelope-level tags are `0x0001..=0x00FF` (including `TAG_REQUIRED_FEATURES = 0x0001`); media-extension tags are `0x8000..=0xFFFF`. `WindowInfo` carries `sources` as a `u8` bitmask and `has_overlays` as a flag. `ClientProfile` is fixed-layout; reject zero width, height or FPS. Unknown enum values decode as their `Unknown` variant.
 
 - [ ] **Step 4: Run the tests**
 
