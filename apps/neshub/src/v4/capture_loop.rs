@@ -18,6 +18,11 @@
 //! another uid is dropped and counted, because a layer in another user's
 //! process is not this hub's to encode.
 //!
+//! That path has no codec pin. A window's codec is announced per window by the
+//! compositor's `LayerStream` and held by the hybrid factory, so the host's
+//! per-window entry is what decides whether a frame is that window's picture.
+//! The 2A synthetic path keeps its pin: it advertises one window at one codec.
+//!
 //! Two things are deliberately done here rather than in the host:
 //!
 //! * The frame sequence. The layer's IPC carries a millisecond timestamp, and
@@ -76,10 +81,24 @@ pub enum CaptureAttribution {
     /// Plan 2A: the layer captures one surface, which the host advertises as
     /// this synthetic window. A plain `recv`: no credentials are read, because
     /// there is nothing to distinguish.
-    Synthetic(WindowId),
+    ///
+    /// The codec is pinned here because the 2A catalog advertises exactly one
+    /// window at exactly one codec, and a client negotiated its decoder for it.
+    /// A frame of another codec is dropped before it reaches the host.
+    Synthetic {
+        /// The window every frame is published as.
+        window: WindowId,
+        /// The codec the host pinned for that window.
+        codec_id: u16,
+    },
     /// Plan 2B2: the frame belongs to whichever window the compositor's
     /// `LayerStream` binds the sending pid to. Requires `SO_PASSCRED` and
     /// `recvmsg`; the pid comes only from `SCM_CREDENTIALS`.
+    ///
+    /// Nothing is pinned here. The hybrid factory accepts a per-window codec
+    /// from `LayerStream`, so a process-wide pin would drop a layer this host
+    /// has an entry for — and, worse, make it look like the layer never spoke.
+    /// The host's per-window codec and picture entry is the gate.
     SenderPid,
 }
 
@@ -120,7 +139,12 @@ fn split_payload(data: &[u8]) -> Vec<Vec<u8>> {
 /// agree on what a dropped frame is. It publishes nothing: the event it returns
 /// is the whole of its output.
 pub struct CaptureIngest {
-    expected_codec: u16,
+    /// The codec every accepted frame must name, when this path has a pin.
+    ///
+    /// `Some` for the 2A synthetic window, whose catalog entry promises one
+    /// codec. `None` on the pid-attributed path: each window's layer entry is
+    /// the gate there, and it lives in the host, not here.
+    expected_codec: Option<u16>,
     /// The window every capture names before the host sees it.
     ///
     /// [`SYNTHETIC_WINDOW`] in 2A; [`UNMAPPED_WINDOW`] on the pid-attributed
@@ -139,15 +163,17 @@ impl CaptureIngest {
     /// must not publish the AV1 bytes `nescapture` produces when nobody pinned
     /// its codec, because the client negotiated a decoder for the former.
     pub fn new(expected_codec: u16) -> Self {
-        Self::naming(expected_codec, SYNTHETIC_WINDOW)
+        Self::naming(Some(expected_codec), SYNTHETIC_WINDOW)
     }
 
     /// Ingest frames, naming `window` on every capture.
     ///
     /// [`SYNTHETIC_WINDOW`] is 2A's one advertised window; [`UNMAPPED_WINDOW`]
     /// says the host's pid-to-window map decides, because this side knows the
-    /// sender's pid and not the window.
-    fn naming(expected_codec: u16, window: WindowId) -> Self {
+    /// sender's pid and not the window. `expected_codec` is the 2A pin; the
+    /// pid-attributed path passes `None` and lets the host's per-window entry
+    /// decide.
+    fn naming(expected_codec: Option<u16>, window: WindowId) -> Self {
         Self {
             expected_codec,
             window,
@@ -157,8 +183,8 @@ impl CaptureIngest {
         }
     }
 
-    /// The codec every accepted frame must name.
-    pub fn expected_codec(&self) -> u16 {
+    /// The codec every accepted frame must name, when this ingest has a pin.
+    pub fn expected_codec(&self) -> Option<u16> {
         self.expected_codec
     }
 
@@ -213,14 +239,16 @@ impl CaptureIngest {
             return None;
         };
 
-        if capture.codec_id != self.expected_codec {
+        if let Some(expected) = self.expected_codec
+            && capture.codec_id != expected
+        {
             self.dropped_wrong_codec += 1;
             // Once, and then occasionally: a mispinned codec drops every frame,
             // so saying so sixty times a second would bury the reason.
             if self.dropped_wrong_codec == 1 || self.dropped_wrong_codec.is_multiple_of(600) {
                 tracing::warn!(
                     codec_id = capture.codec_id,
-                    expected = self.expected_codec,
+                    expected,
                     dropped = self.dropped_wrong_codec,
                     "dropping layer frames encoded with a codec this host did not pin; \
                      check NESCAPTURE_CODEC"
@@ -261,7 +289,10 @@ impl CaptureIngest {
         self.dropped_malformed
     }
 
-    /// Frames refused because their codec was not the one this host pinned.
+    /// Frames refused because their codec was not the one this path pinned.
+    ///
+    /// Only the 2A synthetic path has a pin; the pid-attributed path counts
+    /// zero here and leaves the codec gate to each window's host entry.
     pub fn dropped_wrong_codec(&self) -> u64 {
         self.dropped_wrong_codec
     }
@@ -290,7 +321,10 @@ impl CaptureLoop {
             video_ipc,
             ingest: CaptureIngest::new(codec_id),
             events,
-            attribution: CaptureAttribution::Synthetic(SYNTHETIC_WINDOW),
+            attribution: CaptureAttribution::Synthetic {
+                window: SYNTHETIC_WINDOW,
+                codec_id,
+            },
         }
     }
 
@@ -302,18 +336,25 @@ impl CaptureLoop {
     /// a [`V4Event::LayerFrame`]. The synthetic mode is Plan 2A's
     /// `--layer-capture` host and reads with a plain `recv`, because one surface
     /// needs no attribution.
+    ///
+    /// The codec pin is a property of the attribution, not an argument: the 2A
+    /// synthetic window carries one codec, and the pid-attributed path carries
+    /// whatever each window's `LayerStream` announced. Passing a process-wide
+    /// codec to the pid path would drop a layer the hybrid factory has an entry
+    /// for.
     pub fn with_attribution(
         video_ipc: PathBuf,
-        codec_id: u16,
         events: mpsc::Sender<V4Event>,
         attribution: CaptureAttribution,
     ) -> Self {
         // The window the attribution names is the window every frame carries.
         // `Synthetic` is 2A's one advertised window; `SenderPid` has none until
-        // the host maps the sender.
+        // the host maps the sender, and no pin at all.
         let ingest = match attribution {
-            CaptureAttribution::Synthetic(window) => CaptureIngest::naming(codec_id, window),
-            CaptureAttribution::SenderPid => CaptureIngest::naming(codec_id, UNMAPPED_WINDOW),
+            CaptureAttribution::Synthetic { window, codec_id } => {
+                CaptureIngest::naming(Some(codec_id), window)
+            }
+            CaptureAttribution::SenderPid => CaptureIngest::naming(None, UNMAPPED_WINDOW),
         };
         Self {
             video_ipc,
@@ -328,7 +369,9 @@ impl CaptureLoop {
     /// The layer may start after the hub, so an absent socket file is not an
     /// error here. A codec that is pinned in the environment and cannot be the
     /// one this host expects is different — every frame would be dropped, and
-    /// that should fail startup, not the stream.
+    /// that should fail startup, not the stream. The pid-attributed path has no
+    /// process-wide pin, so there is nothing here to conflict with: each
+    /// window's layer entry gates its codec in the host.
     pub fn startup_check(&self) -> anyhow::Result<()> {
         let configured = std::env::var("NESCAPTURE_CODEC").ok();
         self.check_configured(configured.as_deref())
@@ -339,7 +382,13 @@ impl CaptureLoop {
     /// Split out so the refusal can be tested without writing a process-wide
     /// environment variable from a parallel test.
     fn check_configured(&self, configured: Option<&str>) -> anyhow::Result<()> {
-        match codec_conflict(configured, self.ingest.expected_codec()) {
+        let Some(expected) = self.ingest.expected_codec() else {
+            // No pin on this path: an environment codec is not a conflict,
+            // because the host's per-window entry decides what each window may
+            // carry.
+            return Ok(());
+        };
+        match codec_conflict(configured, expected) {
             Some(reason) => Err(anyhow::anyhow!(reason)),
             None => Ok(()),
         }
@@ -355,7 +404,7 @@ impl CaptureLoop {
     /// to, which is a normal shutdown, not a failure.
     pub async fn run(self) -> anyhow::Result<()> {
         match self.attribution {
-            CaptureAttribution::Synthetic(_) => self.run_synthetic().await,
+            CaptureAttribution::Synthetic { .. } => self.run_synthetic().await,
             CaptureAttribution::SenderPid => self.run_by_pid().await,
         }
     }
@@ -370,7 +419,7 @@ impl CaptureLoop {
         })?;
         tracing::info!(
             socket = %self.video_ipc.display(),
-            codec_id = self.ingest.expected_codec(),
+            codec_id = ?self.ingest.expected_codec(),
             "reading the layer's video IPC"
         );
 
@@ -412,7 +461,6 @@ impl CaptureLoop {
         })?;
         tracing::info!(
             socket = %self.video_ipc.display(),
-            codec_id = self.ingest.expected_codec(),
             "reading the layer's video IPC, attributing frames by sender pid"
         );
 
@@ -430,7 +478,9 @@ impl CaptureLoop {
             };
             let (n, pid) = received;
             // A datagram the kernel says is ours but no process sent is not a
-            // frame; parse and the codec pin still decide the rest.
+            // frame; parsing decides the rest here. The codec is not checked:
+            // the host holds one entry per window and drops what its entry does
+            // not promise.
             let Some(layer) = self.ingest.ingest_pid(&buf[..n], pid) else {
                 continue;
             };
@@ -1541,6 +1591,30 @@ mod tests {
         );
     }
 
+    /// The pid-attributed path has no process-wide codec. The hybrid factory
+    /// accepts whatever codec the compositor's `LayerStream` announced for a
+    /// window, so ingestion must carry the datagram's own codec through and
+    /// leave the gate to the host's per-window entry. Pinning H.264 here would
+    /// accept a non-H.264 layer at subscription and then starve it silently.
+    #[test]
+    fn a_pid_attributed_frame_keeps_the_codec_its_layer_named() {
+        let mut ingest = CaptureIngest::naming(None, UNMAPPED_WINDOW);
+
+        let av1 = ipc_frame(CODEC_AV1, FLAG_KEYFRAME, 5, b"av1 bytes");
+        let layer = ingest
+            .ingest_pid(&av1, 4_242)
+            .expect("a well-formed frame of any codec is carried");
+
+        assert_eq!(layer.pid, 4_242);
+        assert_eq!(layer.codec_id, CODEC_ID_AV1, "the datagram's codec is kept");
+        assert_eq!(layer.captured.window, UNMAPPED_WINDOW);
+        assert_eq!(
+            ingest.dropped_wrong_codec(),
+            0,
+            "nothing is pinned on this path, so nothing is a wrong codec here"
+        );
+    }
+
     #[test]
     fn a_configured_capture_codec_that_cannot_match_is_refused_at_startup() {
         for (configured, expected) in [
@@ -1602,6 +1676,25 @@ mod tests {
             err.contains("av1") && err.contains("NESCAPTURE_CODEC"),
             "the failure names the setting that is wrong: {err}"
         );
+    }
+
+    /// The pid-attributed path pins no codec, so an environment pin is not a
+    /// conflict it can prove: each window's layer entry decides in the host.
+    #[test]
+    fn a_pid_attributed_loop_has_no_codec_to_conflict_with() {
+        let (events, _events_rx) = mpsc::channel(1);
+        let capture = CaptureLoop::with_attribution(
+            PathBuf::from("/nonexistent"),
+            events,
+            CaptureAttribution::SenderPid,
+        );
+
+        for configured in [None, Some("h264"), Some("av1"), Some("h265")] {
+            assert!(
+                capture.check_configured(configured).is_ok(),
+                "NESCAPTURE_CODEC={configured:?} cannot conflict with a per-window codec"
+            );
+        }
     }
 
     // ── Attribution by sender pid ────────────────────────────────────────────
@@ -1703,12 +1796,8 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let (events, mut events_rx) = mpsc::channel(8);
-        let capture = CaptureLoop::with_attribution(
-            path.clone(),
-            CODEC_ID_H264,
-            events,
-            CaptureAttribution::SenderPid,
-        );
+        let capture =
+            CaptureLoop::with_attribution(path.clone(), events, CaptureAttribution::SenderPid);
         let task = tokio::spawn(capture.run());
 
         // The layer, as the kernel sees it: this process, which is the pid the
@@ -2012,9 +2101,11 @@ mod tests {
         let (events, mut events_rx) = mpsc::channel(8);
         let capture = CaptureLoop::with_attribution(
             path.clone(),
-            CODEC_ID_H264,
             events,
-            CaptureAttribution::Synthetic(42),
+            CaptureAttribution::Synthetic {
+                window: 42,
+                codec_id: CODEC_ID_H264,
+            },
         );
         let task = tokio::spawn(capture.run());
 

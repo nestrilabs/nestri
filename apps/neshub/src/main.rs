@@ -392,27 +392,201 @@ async fn run_v4(args: Args) -> Result<()> {
 
 /// The layer command sink used when its socket cannot be opened.
 ///
-/// The compositor catalog is still served: a layer window's session streams,
-/// but a keyframe or bitrate request is reported as failed instead of silently
-/// claimed to have been delivered. The layer never heard it, and a session that
-/// believes otherwise waits for a keyframe that is not coming. One unusable
-/// command socket must not refuse to start a host whose primary producer is the
-/// compositor.
+/// The compositor catalog is still served, and so is the layer branch: a
+/// session on a layer window streams the layer's own pre-encoded bytes. What it
+/// cannot do is *ask* the layer to change anything.
+///
+/// Reporting that as a delivery failure is the wrong answer.
+/// `HostSession::on_subscribe` reads a failed keyframe request as an encoder
+/// refusal and answers `ENCODER_REFUSED`, so every layer subscription on this
+/// host would be refused; a failed bitrate request retires the live session.
+/// Neither is true: the encoder exists, it just cannot be addressed. So the
+/// fallback accepts the request and records it once. The session stays
+/// `awaiting_keyframe` until the layer emits its next natural IDR, and its
+/// bitrate stays whatever the layer was already using — a visible line in the
+/// log, not a dead stream.
 struct UnavailableLayerCommands {
+    /// What went wrong when the socket was opened, for the one log line.
     reason: String,
+    /// Whether that line has been written. Every later request logs at debug:
+    /// a client may ask for a keyframe or a target repeatedly, and this is a
+    /// startup failure that has already been reported.
+    reported: std::sync::atomic::AtomicBool,
+}
+
+impl UnavailableLayerCommands {
+    /// A sink that records `reason` once instead of delivering anything.
+    fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            reported: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Accept one request the layer will not hear.
+    ///
+    /// `Ok` on purpose: see the type's documentation. The request is recorded,
+    /// never claimed to have been delivered.
+    fn accept(&self, request: &str) -> Result<(), EncodeError> {
+        if !self
+            .reported
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::warn!(
+                request,
+                reason = %self.reason,
+                "the layer cannot be asked to change its encoder: this session keeps the layer's \
+                 current stream and starts on its next natural keyframe"
+            );
+        } else {
+            tracing::debug!(
+                request,
+                reason = %self.reason,
+                "dropped a layer command: the command socket is unavailable"
+            );
+        }
+        Ok(())
+    }
 }
 
 impl CaptureCommands for UnavailableLayerCommands {
     fn request_keyframe(&self) -> Result<(), EncodeError> {
-        Err(EncodeError::Failed {
-            reason: self.reason.clone(),
+        self.accept("keyframe")
+    }
+
+    fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError> {
+        self.accept(&format!("bitrate {kbps} kbit/s"))
+    }
+}
+
+#[cfg(test)]
+mod layer_sink_tests {
+    use super::UnavailableLayerCommands;
+    use crate::v4::encoded::{CaptureCommands, CaptureFormat, PreEncodedFactory};
+
+    use nesprotocol::v4::codec::CODEC_ID_H264;
+    use nesprotocol::v4::control::{
+        AUDIO_LAYOUT_STEREO, CaptureSources, ClientProfile, ControlMessage, WindowInfo, WindowRole,
+    };
+    use nesprotocol::v4::ids::{ClientId, WIRE_VERSION, WindowId};
+    use nessession::{HostInput, HostOutput, HostSession};
+
+    const WINDOW: WindowId = 7;
+    const CLIENT: ClientId = 1;
+
+    fn profile() -> ClientProfile {
+        ClientProfile {
+            codec_id: CODEC_ID_H264,
+            bit_depth: 8,
+            chroma: 0,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            initial_bitrate_kbps: 8_000,
+            audio_layouts: AUDIO_LAYOUT_STEREO,
+        }
+    }
+
+    fn format() -> CaptureFormat {
+        CaptureFormat {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bit_depth: 8,
+            chroma: 0,
+        }
+    }
+
+    fn window_info() -> WindowInfo {
+        WindowInfo {
+            id: WINDOW,
+            title: "layer window".to_owned(),
+            app_id: None,
+            role: WindowRole::Regular,
+            width: 1920,
+            height: 1080,
+            focused: false,
+            fullscreen: false,
+            primary: false,
+            sources: CaptureSources::LAYER,
+            has_overlays: false,
+        }
+    }
+
+    fn host_with_fallback() -> HostSession {
+        let sink = UnavailableLayerCommands::new("the layer command socket could not be opened");
+        let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, format(), sink);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window_info());
+        host.handle(HostInput::Control {
+            client: CLIENT,
+            message: ControlMessage::Hello {
+                version: WIRE_VERSION,
+                features: 0,
+                profile: profile(),
+            },
+        });
+        host
+    }
+
+    fn assigned(outputs: &[HostOutput]) -> bool {
+        outputs.iter().any(|output| {
+            matches!(
+                output,
+                HostOutput::Control {
+                    message: ControlMessage::StreamAssigned { window, .. },
+                    ..
+                } if *window == WINDOW
+            )
         })
     }
 
-    fn set_bitrate_kbps(&self, _kbps: u32) -> Result<(), EncodeError> {
-        Err(EncodeError::Failed {
-            reason: self.reason.clone(),
-        })
+    /// A failed keyframe request is read as an encoder refusal, so an
+    /// unavailable command socket must not fail it: every layer subscription on
+    /// that host would be refused, and a bitrate change would retire the live
+    /// session. The fallback accepts and records the request instead; the
+    /// session stays `awaiting_keyframe` until the layer's next natural IDR.
+    #[test]
+    fn a_layer_subscription_is_served_without_a_command_socket() {
+        let mut host = host_with_fallback();
+
+        let outputs = host.handle(HostInput::Control {
+            client: CLIENT,
+            message: ControlMessage::Subscribe {
+                window: WINDOW,
+                profile: profile(),
+            },
+        });
+        assert!(
+            assigned(&outputs),
+            "the layer subscription is assigned, not refused: {outputs:?}"
+        );
+        assert_eq!(host.session_count(), 1);
+
+        let outputs = host.handle(HostInput::Control {
+            client: CLIENT,
+            message: ControlMessage::BitrateUpdate {
+                window: WINDOW,
+                bitrate_kbps: 4_000,
+            },
+        });
+        assert!(
+            outputs.is_empty(),
+            "a bitrate target the layer will not hear is not an error: {outputs:?}"
+        );
+        assert_eq!(
+            host.session_count(),
+            1,
+            "a bitrate change must not retire a live layer session"
+        );
+    }
+
+    /// The sink's own contract: it reports nothing as a delivery failure.
+    #[test]
+    fn the_fallback_sink_accepts_what_it_cannot_deliver() {
+        let sink = UnavailableLayerCommands::new("the layer command socket could not be opened");
+        assert!(sink.request_keyframe().is_ok());
+        assert!(sink.set_bitrate_kbps(4_000).is_ok());
     }
 }
 
@@ -452,15 +626,14 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
         Err(error) => {
             tracing::warn!(
                 path = DatagramCommands::DEFAULT_PATH,
-                "could not open the layer command socket: layer keyframe and bitrate requests \
-                 will fail. The compositor catalog is still served: {error}"
+                "could not open the layer command socket: the layer branch still streams, but \
+                 its keyframe and bitrate requests will be recorded and dropped. The compositor \
+                 catalog is still served: {error}"
             );
-            PreEncodedFactory::empty(UnavailableLayerCommands {
-                reason: format!(
-                    "the layer command socket at {} could not be opened: {error}",
-                    DatagramCommands::DEFAULT_PATH
-                ),
-            })
+            PreEncodedFactory::empty(UnavailableLayerCommands::new(format!(
+                "the layer command socket at {} could not be opened: {error}",
+                DatagramCommands::DEFAULT_PATH
+            )))
         }
     };
     // The source map the factory reads and the host writes. One `Arc` for both
@@ -468,8 +641,10 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
     // subscription, and it is what routes a layer frame to the right window.
     let sources = Arc::new(SourceMap::new());
     let factory = HybridFactory::new(compositor, layer, Arc::clone(&sources));
-    // A catalog host's window and picture come from the compositor's records;
-    // only the pinned codec describes this host, and the factory enforces it.
+    // A catalog host's window and picture come from the compositor's records.
+    // `config.codec_id` is only this constructor's non-zero guard: which codec a
+    // window carries is decided per window by the source map and the layer
+    // entry, so this value names the reference codec, not a process-wide pin.
     let host = V4Host::new_with_catalog(
         factory,
         Arc::clone(&store),
@@ -525,22 +700,12 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
     // above must not leave a bound video path or a capture task behind.
     let (video_ipc, video_ipc_source) = args.v4_video_ipc();
     let layer_socket = video_ipc.clone();
-    let capture = CaptureLoop::with_attribution(
-        video_ipc,
-        codec_id,
-        events.clone(),
-        CaptureAttribution::SenderPid,
-    );
-    // A pin that cannot match the codec this host advertises costs the layer
-    // fallback, not the compositor session: say so and keep serving rather
-    // than refuse to start a host that would otherwise work.
-    if let Err(error) = capture.startup_check() {
-        tracing::warn!(
-            socket = %layer_socket.display(),
-            source = video_ipc_source,
-            "the layer capture cannot produce the codec this host advertises: {error}"
-        );
-    }
+    // No codec pin on this path. A window's codec is what the compositor's
+    // `LayerStream` announced for it, and the hybrid factory holds that entry;
+    // a process-wide pin here would drop a layer the host has an entry for, and
+    // would do it before the host's per-window gate ever saw the frame.
+    let capture =
+        CaptureLoop::with_attribution(video_ipc, events.clone(), CaptureAttribution::SenderPid);
     tracing::info!(
         socket = %layer_socket.display(),
         source = video_ipc_source,

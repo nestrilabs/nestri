@@ -427,6 +427,19 @@ pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     /// `LayerStream` (or one whose binding was lost) would otherwise fill the
     /// log at frame rate, and the count is what says it happened.
     dropped_unknown_layer_pid: u64,
+    /// Layer frames refused because their codec was not the window's entry.
+    ///
+    /// Rate-limited the same way as the unknown-pid drops: a layer configured
+    /// against its catalog entry emits every frame with the wrong codec, and
+    /// one warn line plus a count is what makes that visible without burying
+    /// the log.
+    dropped_layer_codec: u64,
+    /// Layer frames refused because their picture was not the window's entry.
+    ///
+    /// A layer that restarted at another size keeps sending the old one until
+    /// its catalog entry catches up; counted and rate-limited for the same
+    /// reason as the codec drops.
+    dropped_layer_picture: u64,
     /// Layer bindings a catalog change removed because the window stopped
     /// advertising `LAYER`.
     ///
@@ -526,6 +539,8 @@ impl V4Host<ImportedWindow> {
             unimportable: BTreeSet::new(),
             layer_windows: BTreeMap::new(),
             dropped_unknown_layer_pid: 0,
+            dropped_layer_codec: 0,
+            dropped_layer_picture: 0,
             healed_layer_bindings: 0,
             retired_layer_windows: 0,
         }
@@ -597,6 +612,8 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             unimportable: BTreeSet::new(),
             layer_windows: BTreeMap::new(),
             dropped_unknown_layer_pid: 0,
+            dropped_layer_codec: 0,
+            dropped_layer_picture: 0,
             healed_layer_bindings: 0,
             retired_layer_windows: 0,
         }
@@ -811,6 +828,18 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         self.dropped_unknown_layer_pid
     }
 
+    /// Layer frames dropped because their codec was not the window's entry.
+    #[allow(dead_code)] // Read by the layer frame-path tests; the count is logged too.
+    pub fn dropped_layer_codec(&self) -> u64 {
+        self.dropped_layer_codec
+    }
+
+    /// Layer frames dropped because their picture was not the window's entry.
+    #[allow(dead_code)] // Read by the layer frame-path tests; the count is logged too.
+    pub fn dropped_layer_picture(&self) -> u64 {
+        self.dropped_layer_picture
+    }
+
     /// Layer bindings a catalog change removed because the window lost `LAYER`.
     #[allow(dead_code)] // Read by the binding tests; the heal is logged where it happens.
     pub fn healed_layer_bindings(&self) -> u64 {
@@ -841,12 +870,32 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                     // presented as new is worse than a blank first frame.
                     slot.clear();
                 }
+                // A catalog host has no single slot: each layer window's cell
+                // belongs to the factory. The windows this client held are
+                // read before its sessions go, so a window it leaves with
+                // nobody watching starts the next subscriber on the layer's
+                // next keyframe instead of the stream that just ended. A window
+                // another client still watches keeps its cell: that session is
+                // not over.
+                let layer_windows: Vec<WindowId> = self
+                    .host
+                    .subscribed_windows(client)
+                    .into_iter()
+                    .filter(|window| self.layer_selected(*window))
+                    .collect();
                 let mut outputs: Vec<V4Output> = self
                     .host
                     .handle(HostInput::ClientGone(client))
                     .into_iter()
                     .filter_map(encode_output)
                     .collect();
+                let stale: Vec<WindowId> = layer_windows
+                    .into_iter()
+                    .filter(|window| self.clients_watching(*window).is_empty())
+                    .collect();
+                for window in stale {
+                    self.host.clear_layer_frame(window);
+                }
                 outputs.extend(self.reconcile_requests());
                 outputs
             }
@@ -939,23 +988,47 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             return Vec::new();
         };
         if capture.codec_id != codec_id {
-            tracing::warn!(
-                window,
-                codec_id = capture.codec_id,
-                expected = codec_id,
-                "ignoring a layer frame encoded with a codec this window's layer does not promise"
-            );
+            self.dropped_layer_codec += 1;
+            let dropped = self.dropped_layer_codec;
+            // Once, then occasionally: a layer configured against its entry
+            // sends every frame with the wrong codec.
+            if dropped == 1 || dropped.is_multiple_of(600) {
+                tracing::warn!(
+                    window,
+                    codec_id = capture.codec_id,
+                    expected = codec_id,
+                    dropped,
+                    "ignoring layer frames encoded with a codec this window's layer does not promise"
+                );
+            } else {
+                tracing::debug!(
+                    window,
+                    dropped,
+                    "dropping another layer frame encoded with another codec"
+                );
+            }
             return Vec::new();
         }
         if captured.width != picture.width || captured.height != picture.height {
-            tracing::warn!(
-                window,
-                width = captured.width,
-                height = captured.height,
-                expected_width = picture.width,
-                expected_height = picture.height,
-                "ignoring a layer frame whose picture size differs from the advertised window"
-            );
+            self.dropped_layer_picture += 1;
+            let dropped = self.dropped_layer_picture;
+            if dropped == 1 || dropped.is_multiple_of(600) {
+                tracing::warn!(
+                    window,
+                    width = captured.width,
+                    height = captured.height,
+                    expected_width = picture.width,
+                    expected_height = picture.height,
+                    dropped,
+                    "ignoring layer frames whose picture size differs from the advertised window"
+                );
+            } else {
+                tracing::debug!(
+                    window,
+                    dropped,
+                    "dropping another layer frame of another picture size"
+                );
+            }
             return Vec::new();
         }
         let Some(slot) = self.host.layer_slot(window) else {
@@ -6036,19 +6109,31 @@ mod tests {
 
     /// One encoded frame as the capture loop sends it: attributed by sender.
     fn layer_event(pid: u32, seq: u32, keyframe: bool) -> V4Event {
+        layer_event_as(pid, seq, CODEC_ID_H264, 1920, 1080, keyframe)
+    }
+
+    /// The same, with the codec and picture the layer's datagram actually named.
+    fn layer_event_as(
+        pid: u32,
+        seq: u32,
+        codec_id: u16,
+        width: u32,
+        height: u32,
+        keyframe: bool,
+    ) -> V4Event {
         V4Event::LayerFrame(LayerCapture {
             pid,
             captured: CapturedFrame {
                 // The pid path names no window: the host's map is the authority.
                 window: 0,
                 seq,
-                width: 1920,
-                height: 1080,
+                width,
+                height,
                 sent_us: 3_000_000 + u64::from(seq),
                 bytes: Vec::new(),
             },
             encoded: encoded(keyframe),
-            codec_id: CODEC_ID_H264,
+            codec_id,
         })
     }
 
@@ -6122,6 +6207,11 @@ mod tests {
     /// The mirror case: a layer-selected window's compositor buffer is not its
     /// picture. It must not be imported or encoded — but nescope holds it until
     /// the ack, so the ack is still the one thing this event returns.
+    ///
+    /// The buffer is deliberately 720p while the layer announced 1080p: a drop
+    /// placed after the catalog's geometry update would broadcast
+    /// `WindowChanged(1280x720)` and retire the session, which is exactly what
+    /// this must not do.
     #[test]
     fn a_compositor_frame_is_not_sent_to_a_layer_session() {
         let mut fixture = switch_host();
@@ -6137,7 +6227,7 @@ mod tests {
 
         let outputs = fixture
             .host
-            .handle(composer_event(SWITCH_WINDOW, 7, 1920, 1080));
+            .handle(composer_event(SWITCH_WINDOW, 7, 1280, 720));
 
         assert_eq!(
             videos(&outputs),
@@ -6150,10 +6240,113 @@ mod tests {
             "the held buffer is still released, and nothing else is emitted"
         );
         assert!(
+            !outputs.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(
+                        decode(bytes),
+                        ControlMessage::WindowChanged(info) if info.id == SWITCH_WINDOW
+                    )
+            )),
+            "a compositor buffer for a layer window does not move the catalog: {outputs:?}"
+        );
+        assert_eq!(
+            fixture.host.session_count(),
+            1,
+            "the layer session was not retired for a picture it does not use"
+        );
+        assert!(
+            !fixture.host.buffer_sizes.contains_key(&SWITCH_WINDOW),
+            "the compositor's size did not become the catalog's"
+        );
+        assert_eq!(
+            fixture
+                .host
+                .window(SWITCH_WINDOW)
+                .map(|info| (info.width, info.height)),
+            Some((1920, 1080)),
+            "the catalog still advertises the layer's picture"
+        );
+        assert_eq!(
+            fixture
+                .host
+                .host
+                .layer_entry(SWITCH_WINDOW)
+                .map(|(_codec_id, picture)| (picture.width, picture.height)),
+            Some((1920, 1080)),
+            "the layer entry is untouched"
+        );
+        assert!(
             fixture.store.get_matching(SWITCH_WINDOW, 7).is_none(),
             "the frame was dropped before the import, not stored"
         );
         assert_eq!(fixture.host.import_failures(), 0, "a drop is not a failure");
+    }
+
+    /// The layer's entry is the codec promise the client's profile was checked
+    /// against. A frame encoded to another codec must not be published into the
+    /// window's cell: the session would hand the client bytes its decoder
+    /// cannot read.
+    #[test]
+    fn a_layer_frame_with_another_codec_is_not_published() {
+        let mut fixture = switch_host();
+        open_with(&mut fixture, SWITCH_WINDOW, CaptureSources::LAYER);
+        fixture.host.handle(control(envelope(&hello())));
+        bind_layer(&mut fixture, SWITCH_WINDOW, LAYER_PID);
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+
+        let outputs = fixture.host.handle(layer_event_as(
+            LAYER_PID,
+            5,
+            CODEC_ID_H265,
+            1920,
+            1080,
+            true,
+        ));
+
+        assert!(
+            outputs.is_empty(),
+            "another codec is not this window's picture: {outputs:?}"
+        );
+        assert_eq!(
+            fixture.layer_slot.newest(),
+            None,
+            "nothing was published into the slot"
+        );
+        assert_eq!(fixture.host.session_count(), 1, "the session stays alive");
+        assert_eq!(
+            fixture.host.dropped_layer_codec(),
+            1,
+            "the drop is counted, not logged per frame"
+        );
+    }
+
+    /// The same gate for the picture: the catalog advertises the entry's size,
+    /// so bytes of another size must not be sent under that promise.
+    #[test]
+    fn a_layer_frame_with_another_picture_is_not_published() {
+        let mut fixture = switch_host();
+        open_with(&mut fixture, SWITCH_WINDOW, CaptureSources::LAYER);
+        fixture.host.handle(control(envelope(&hello())));
+        bind_layer(&mut fixture, SWITCH_WINDOW, LAYER_PID);
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+
+        let outputs =
+            fixture
+                .host
+                .handle(layer_event_as(LAYER_PID, 5, CODEC_ID_H264, 1280, 720, true));
+
+        assert!(
+            outputs.is_empty(),
+            "another picture size is not the advertised window: {outputs:?}"
+        );
+        assert_eq!(
+            fixture.layer_slot.newest(),
+            None,
+            "nothing was published into the slot"
+        );
+        assert_eq!(fixture.host.session_count(), 1, "the session stays alive");
+        assert_eq!(fixture.host.dropped_layer_picture(), 1);
     }
 
     /// A pid the compositor never bound names no window, so the frame has
@@ -6183,6 +6376,45 @@ mod tests {
             fixture.layer_slot.newest(),
             None,
             "nothing was published into the window's slot"
+        );
+    }
+
+    /// The cell is the factory's, not the host's, so a catalog host's
+    /// `ClientGone` used to leave a layer window's last picture behind: the
+    /// next subscriber's encoder starts from the stream that already ended. The
+    /// leaving client's layer windows are cleared once nobody watches them; a
+    /// window the client never held is untouched.
+    #[test]
+    fn a_leaving_client_clears_only_the_layer_cells_it_held() {
+        let mut fixture = switch_host();
+        open_with(&mut fixture, SWITCH_WINDOW, CaptureSources::LAYER);
+        open_with(&mut fixture, NEIGHBOUR_WINDOW, CaptureSources::LAYER);
+        fixture.host.handle(control(envelope(&hello())));
+        bind_layer(&mut fixture, SWITCH_WINDOW, LAYER_PID);
+        bind_layer(&mut fixture, NEIGHBOUR_WINDOW, LAYER_PID + 1);
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+
+        // Both windows have a published frame; only one has a subscriber.
+        fixture.host.handle(layer_event(LAYER_PID, 5, true));
+        let neighbour = fixture
+            .host
+            .host
+            .layer_slot(NEIGHBOUR_WINDOW)
+            .expect("the neighbour's binding registered a cell");
+        neighbour.publish(5, encoded(true));
+        assert_eq!(fixture.layer_slot.newest(), Some((5, encoded(true))));
+
+        fixture.host.handle(V4Event::ClientGone(CLIENT));
+
+        assert_eq!(
+            fixture.layer_slot.newest(),
+            None,
+            "the window the leaving client watched starts the next session clean"
+        );
+        assert_eq!(
+            neighbour.newest(),
+            Some((5, encoded(true))),
+            "a window the client never held keeps its cell"
         );
     }
 
