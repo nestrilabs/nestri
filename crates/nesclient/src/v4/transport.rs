@@ -137,16 +137,32 @@ pub enum V4Event {
 impl V4Client {
     /// Connect to a host and send the handshake.
     ///
-    /// Binds a client endpoint, connects on [`ALPN_V4`], opens the one
-    /// bidirectional control stream, and writes the session's `Hello` on it
-    /// before returning. The host gates every subscription on that hello and
-    /// accepts the stream only once its first byte arrives, so this ordering is
-    /// part of the protocol rather than a convenience.
+    /// Binds a client endpoint with the production [`presets::N0`] stack,
+    /// connects on [`ALPN_V4`], opens the one bidirectional control stream, and
+    /// writes the session's `Hello` on it before returning. The host gates
+    /// every subscription on that hello and accepts the stream only once its
+    /// first byte arrives, so this ordering is part of the protocol rather than
+    /// a convenience.
     pub async fn connect(ticket: &NestriTicket, profile: ClientProfile) -> anyhow::Result<Self> {
         let endpoint = iroh::Endpoint::builder(presets::N0)
             .bind()
             .await
             .context("could not bind the v4 client endpoint")?;
+        Self::connect_with(endpoint, ticket, profile).await
+    }
+
+    /// [`V4Client::connect`] over an endpoint the caller configured.
+    ///
+    /// The connection, the ALPN, the control stream and the handshake are the
+    /// same; only endpoint policy differs. A caller with no relay or discovery
+    /// service to reach — a LAN-only deployment, or a test with both ends in one
+    /// process — passes a minimal, relay-disabled endpoint instead of waiting
+    /// for the production stack's first path to settle.
+    pub async fn connect_with(
+        endpoint: Endpoint,
+        ticket: &NestriTicket,
+        profile: ClientProfile,
+    ) -> anyhow::Result<Self> {
         let connection = endpoint
             .connect(ticket.endpoint_addr.clone(), ALPN_V4)
             .await

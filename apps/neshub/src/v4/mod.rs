@@ -7,6 +7,8 @@
 
 pub mod capture;
 pub mod capture_loop;
+#[cfg(test)]
+mod e2e_tests;
 pub mod encoded;
 pub mod host;
 

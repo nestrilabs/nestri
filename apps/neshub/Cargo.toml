@@ -28,3 +28,9 @@ uuid = { version = "1", features = ["v7"] }
 
 nesprotocol = { path = "../../crates/nesprotocol" }
 nessession = { path = "../../crates/nessession" }
+
+[dev-dependencies]
+# The end-to-end test in `v4::e2e_tests` drives the real client transport
+# against the real host over one in-process iroh connection. It is a dev
+# dependency because the hub binary itself never links the client.
+nesclient = { path = "../../crates/nesclient" }

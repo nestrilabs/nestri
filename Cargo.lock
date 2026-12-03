@@ -3037,6 +3037,7 @@ dependencies = [
  "clap",
  "iroh",
  "libc",
+ "nesclient",
  "nesprotocol",
  "nessession",
  "serde",
