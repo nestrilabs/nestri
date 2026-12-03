@@ -208,24 +208,28 @@ fn apply_relay(
 ///
 /// Plan 2A's capture loop owns the Unix command socket, and it is the next
 /// task's deliverable. Standing the control endpoint up before it means there
-/// is nowhere to send a keyframe or bitrate request yet. Refusing here would
-/// make every subscription fail before capture exists, so the request is
-/// accepted and the gap is reported on every use: a warning in the log, never a
-/// silent no-op in a release build.
+/// is nowhere to send a keyframe or bitrate request yet, so both are refused
+/// with [`EncodeError::Failed`]. A subscription that cannot be told to key is
+/// refused (`ENCODER_REFUSED`) instead of being left to wait for a keyframe the
+/// layer never heard about. Task 4 replaces this with the real datagram sink.
 struct UnbridgedCommands;
 
 impl CaptureCommands for UnbridgedCommands {
     fn request_keyframe(&self) -> Result<(), EncodeError> {
-        tracing::warn!("v4 capture bridge is not wired yet; keyframe request has nowhere to go");
-        Ok(())
+        tracing::warn!("v4 capture bridge is not wired yet; keyframe request refused");
+        Err(EncodeError::Failed {
+            reason: "the v4 capture bridge is not wired yet".to_owned(),
+        })
     }
 
     fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError> {
         tracing::warn!(
             kbps,
-            "v4 capture bridge is not wired yet; bitrate request has nowhere to go"
+            "v4 capture bridge is not wired yet; bitrate request refused"
         );
-        Ok(())
+        Err(EncodeError::Failed {
+            reason: "the v4 capture bridge is not wired yet".to_owned(),
+        })
     }
 }
 
@@ -249,8 +253,11 @@ async fn run_v4(args: Args) -> Result<()> {
 
     // The layer's IPC frames are H.264 in the reference 2A configuration. A
     // profile naming any other codec is refused by the factory rather than
-    // attached to bytes its client cannot decode.
-    let factory = PreEncodedFactory::new(SYNTHETIC_WINDOW, CODEC_ID_H264, UnbridgedCommands);
+    // attached to bytes its client cannot decode. The same id is pinned in the
+    // host config so a frame from a differently configured layer is dropped
+    // instead of published under an H.264 session.
+    let codec_id = CODEC_ID_H264;
+    let factory = PreEncodedFactory::new(SYNTHETIC_WINDOW, codec_id, UnbridgedCommands);
     let host = V4Host::new(
         factory,
         V4HostConfig {
@@ -258,6 +265,7 @@ async fn run_v4(args: Args) -> Result<()> {
             width: 1920,
             height: 1080,
             fps: 60,
+            codec_id,
         },
     );
 

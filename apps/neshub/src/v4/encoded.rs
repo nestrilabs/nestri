@@ -185,6 +185,15 @@ impl PreEncodedFactory {
         }
     }
 
+    /// The codec id the layer's IPC frames carry.
+    ///
+    /// The host pins the same id in its config; a mismatch would mean every
+    /// frame is dropped, so it is checked at construction rather than after the
+    /// first capture.
+    pub fn codec_id(&self) -> u16 {
+        self.codec_id
+    }
+
     /// The slot the capture loop publishes this window's frames into.
     ///
     /// `None` for a window this factory does not capture, so the caller cannot

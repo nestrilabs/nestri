@@ -18,6 +18,8 @@
 //! call, with no await between them. There is therefore no window in which a
 //! newer publish can be packetised under an older capture event's timestamp.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use nesprotocol::v4::control::{
@@ -26,7 +28,8 @@ use nesprotocol::v4::control::{
 };
 use nesprotocol::v4::ids::{ClientId, WindowId};
 use nesprotocol::v4::wire::{
-    ENVELOPE_HEADER_LEN, MAX_CONTROL_BODY, decode_envelope, encode_envelope,
+    CONTROL_FRAME_PREFIX_LEN, control_frame_len, decode_envelope, encode_control_frame,
+    encode_envelope,
 };
 use nessession::{CapturedFrame, EncodedFrame, HostInput, HostOutput, HostSession};
 use tokio::sync::mpsc;
@@ -46,6 +49,16 @@ pub use nesprotocol::v4::ALPN_V4;
 /// non-zero id keeps the session layer's statements about clients true.
 pub const V4_CLIENT: ClientId = 1;
 
+/// How long the control stream may fail to make progress before the session
+/// ends.
+///
+/// Control is a reliable stream sitting in the same sequential loop as media.
+/// An unbounded `write_all` to a client that stopped reading would hold that
+/// loop and every datagram behind it, so each control write and the initial
+/// stream accept are bounded. Five seconds is far longer than a healthy write
+/// and far shorter than a client would wait before deciding the host is dead.
+const CONTROL_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// What the synthetic window claims about itself.
 ///
 /// The layer IPC has no window identity, so the host advertises the one surface
@@ -61,6 +74,13 @@ pub struct V4HostConfig {
     pub height: u32,
     /// The frame rate capture is configured to produce.
     pub fps: u16,
+    /// The v4 codec id the layer encodes with.
+    ///
+    /// The layer's IPC carries a codec per frame, and `nescapture` defaults to
+    /// AV1. A host that advertises one codec while consuming another hands the
+    /// client bytes for a decoder it did not negotiate, so this is pinned at
+    /// construction and every frame is checked against it.
+    pub codec_id: u16,
 }
 
 impl V4HostConfig {
@@ -104,6 +124,12 @@ pub enum V4Event {
         captured: CapturedFrame,
         /// What the layer encoded for it.
         encoded: EncodedFrame,
+        /// The v4 codec id the IPC frame named.
+        ///
+        /// Carried per frame rather than inferred from the host: the layer is
+        /// the authority on what it encoded, and a mismatch must be dropped
+        /// before it reaches a client that negotiated a different codec.
+        codec_id: u16,
     },
     /// One client's connection is gone.
     ClientGone(ClientId),
@@ -140,12 +166,20 @@ impl V4Host {
     ///
     /// # Panics
     ///
-    /// When `factory` does not capture `config.window`, or when the config
-    /// names no window, picture or frame rate. Those are construction bugs:
-    /// there would be no slot to publish into, or a catalog entry describing a
-    /// window that cannot exist, and both would look like a capture gap later.
+    /// When `factory` does not capture `config.window`, when the config names
+    /// no window, codec, picture or frame rate, or when the config's codec is
+    /// not the codec the factory's layer encodes. Those are construction bugs:
+    /// there would be no slot to publish into, a catalog entry describing a
+    /// window that cannot exist, or every frame would be dropped as a codec
+    /// mismatch, and all would look like a capture gap later.
     pub fn new(factory: PreEncodedFactory, config: V4HostConfig) -> Self {
         assert_ne!(config.window, 0, "window id 0 names no window");
+        assert_ne!(config.codec_id, 0, "codec id 0 names no codec");
+        assert_eq!(
+            factory.codec_id(),
+            config.codec_id,
+            "the host must pin the codec the factory's layer actually encodes"
+        );
         assert!(
             config.width > 0 && config.height > 0 && config.fps > 0,
             "the synthetic window must name a picture and a frame rate"
@@ -174,7 +208,11 @@ impl V4Host {
     pub fn handle(&mut self, event: V4Event) -> Vec<V4Output> {
         match event {
             V4Event::Control { client, bytes } => self.on_control(client, &bytes),
-            V4Event::Frame { captured, encoded } => self.on_frame(captured, encoded),
+            V4Event::Frame {
+                captured,
+                encoded,
+                codec_id,
+            } => self.on_frame(captured, encoded, codec_id),
             V4Event::ClientGone(client) => self
                 .host
                 .handle(HostInput::ClientGone(client))
@@ -230,16 +268,33 @@ impl V4Host {
 
     /// One capture event and the bytes it was encoded into.
     ///
+    /// A frame for another window or another codec is dropped before the slot
+    /// is touched: publishing it would let the next matching event packetise
+    /// bytes from a different picture or decoder.
+    ///
     /// The publish and the session's frame call are deliberately adjacent and
     /// synchronous: an await between them would let the capture loop publish a
     /// newer frame into the same slot and the session would packetise it under
     /// this event's timestamp.
-    fn on_frame(&mut self, captured: CapturedFrame, encoded: EncodedFrame) -> Vec<V4Output> {
+    fn on_frame(
+        &mut self,
+        captured: CapturedFrame,
+        encoded: EncodedFrame,
+        codec_id: u16,
+    ) -> Vec<V4Output> {
         if captured.window != self.config.window {
             tracing::warn!(
                 window = captured.window,
                 expected = self.config.window,
                 "ignoring a frame for a window this host does not advertise"
+            );
+            return Vec::new();
+        }
+        if codec_id != self.config.codec_id {
+            tracing::warn!(
+                codec_id,
+                expected = self.config.codec_id,
+                "ignoring a frame encoded with a codec this host did not pin"
             );
             return Vec::new();
         }
@@ -283,33 +338,26 @@ fn encode_output(output: HostOutput) -> Option<V4Output> {
     }
 }
 
-/// One control stream frame: `[length u32 LE][envelope]`.
+/// Write one `[length u32 LE][envelope]` frame.
 ///
-/// The envelope's own header also carries a body length, so this prefix is
-/// framing for the stream reader rather than for the message. It lets a reader
-/// take a whole message with one length check instead of trusting a header
-/// before it has read the body.
+/// The framing is defined once in [`nesprotocol::v4::wire`] so the client and
+/// host cannot drift. The whole frame is built first and written with one call,
+/// keeping a prefix and its body adjacent even if a later writer is interleaved.
 async fn write_control(send: &mut SendStream, bytes: &[u8]) -> anyhow::Result<()> {
-    let len = u32::try_from(bytes.len()).map_err(|_| {
-        anyhow::anyhow!("control frame of {} bytes does not fit a u32", bytes.len())
-    })?;
-    send.write_all(&len.to_le_bytes()).await?;
-    send.write_all(bytes).await?;
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    encode_control_frame(&mut frame, bytes)?;
+    send.write_all(&frame).await?;
     Ok(())
 }
 
 /// Read one `[length u32 LE][envelope]` frame.
 ///
-/// Bounded before allocating: a peer must not be able to name a 4 GiB frame and
-/// make the host allocate it. The bound is the wire's own ceiling plus the
-/// envelope header the body length excludes.
+/// The length is bounded by [`control_frame_len`] before the body is allocated:
+/// a peer must not be able to name a 4 GiB frame and make the host reserve it.
 async fn read_control(recv: &mut RecvStream) -> anyhow::Result<Vec<u8>> {
-    let mut len = [0u8; 4];
-    recv.read_exact(&mut len).await?;
-    let len = u32::from_le_bytes(len) as usize;
-    if len == 0 || len > MAX_CONTROL_BODY + ENVELOPE_HEADER_LEN {
-        anyhow::bail!("control frame of {len} bytes is outside the wire limit");
-    }
+    let mut prefix = [0u8; CONTROL_FRAME_PREFIX_LEN];
+    recv.read_exact(&mut prefix).await?;
+    let len = control_frame_len(&prefix)?;
     let mut bytes = vec![0u8; len];
     recv.read_exact(&mut bytes).await?;
     Ok(bytes)
@@ -317,6 +365,11 @@ async fn read_control(recv: &mut RecvStream) -> anyhow::Result<Vec<u8>> {
 
 /// Write every output to the connection. `false` means the control stream is
 /// gone and the session should end.
+///
+/// Control and media share this loop, so a control write is bounded: a client
+/// that stops reading its stream must not hold every later datagram behind an
+/// `await` that never completes. On timeout the session ends instead of
+/// pretending the write will finish.
 async fn write_outputs(
     connection: &Connection,
     send: &mut SendStream,
@@ -325,9 +378,21 @@ async fn write_outputs(
     for output in outputs {
         match output {
             V4Output::Control { bytes, .. } => {
-                if let Err(error) = write_control(send, &bytes).await {
-                    tracing::debug!("v4 control stream write failed: {error}");
-                    return false;
+                match tokio::time::timeout(CONTROL_STREAM_TIMEOUT, write_control(send, &bytes))
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!("v4 control stream write failed: {error}");
+                        return false;
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            timeout_ms = CONTROL_STREAM_TIMEOUT.as_millis(),
+                            "v4 control write made no progress; ending the session so media does not queue behind it"
+                        );
+                        return false;
+                    }
                 }
             }
             V4Output::Video { datagram, .. } => {
@@ -390,7 +455,18 @@ impl V4Server {
         let remote = connection.remote_id();
         tracing::info!(remote = %remote.fmt_short(), "v4 client connected");
 
-        let (mut send, mut recv) = connection.accept_bi().await?;
+        let (mut send, mut recv) =
+            match tokio::time::timeout(CONTROL_STREAM_TIMEOUT, connection.accept_bi()).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => {
+                    connection.close(0u32.into(), b"no control stream");
+                    anyhow::bail!(
+                        "client opened no control stream within {} ms",
+                        CONTROL_STREAM_TIMEOUT.as_millis()
+                    );
+                }
+            };
         let (control_tx, mut control_rx) = mpsc::channel::<Vec<u8>>(64);
         let reader = tokio::spawn(async move {
             loop {
@@ -401,7 +477,7 @@ impl V4Server {
                         }
                     }
                     Err(error) => {
-                        tracing::debug!("v4 control stream ended: {error}");
+                        tracing::warn!("v4 control stream read failed: {error}");
                         break;
                     }
                 }
@@ -421,7 +497,17 @@ impl V4Server {
                         break;
                     }
                 }
-                Some(bytes) = control_rx.recv() => {
+                message = control_rx.recv() => {
+                    let Some(bytes) = message else {
+                        // The reader ended: EOF, a framing refusal, or a
+                        // connection that closed. Whatever the cause, this
+                        // session can no longer receive control, and a stream
+                        // session without its control half is stuck, not
+                        // degraded. End it instead of silently serving media to
+                        // a client that cannot ask for anything.
+                        tracing::warn!("v4 control stream ended; ending the session");
+                        break;
+                    };
                     let outputs = host.handle(V4Event::Control { client, bytes });
                     if !write_outputs(&connection, &mut send, outputs).await {
                         break;
@@ -445,7 +531,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use nesprotocol::v4::codec::CODEC_ID_H264;
+    use nesprotocol::v4::codec::{CODEC_ID_H264, CODEC_ID_H265};
     use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile, ControlMessage};
     use nesprotocol::v4::ids::WIRE_VERSION;
     use nesprotocol::v4::media::{MediaKind, StreamDescriptor, decode_media_datagram};
@@ -505,6 +591,7 @@ mod tests {
             width: 1920,
             height: 1080,
             fps: 60,
+            codec_id: CODEC_ID_H264,
         }
     }
 
@@ -713,6 +800,7 @@ mod tests {
         let outputs = host.handle(V4Event::Frame {
             captured: captured(SEQ),
             encoded: frame.clone(),
+            codec_id: CODEC_ID_H264,
         });
 
         assert_eq!(
@@ -743,6 +831,84 @@ mod tests {
                 "the datagram carries the encoded bytes, not a control body"
             );
         }
+    }
+
+    /// A frame encoded with a codec the host did not pin is dropped before the
+    /// slot is touched. `nescapture` defaults to AV1; an H.264 host must never
+    /// publish those bytes under its H.264 session.
+    #[test]
+    fn a_frame_with_the_wrong_codec_produces_no_output() {
+        let (mut host, _seen) = host();
+        host.handle(control(envelope(&hello())));
+        host.handle(control(envelope(&subscribe())));
+
+        let wrong = host.handle(V4Event::Frame {
+            captured: captured(SEQ),
+            encoded: encoded(true),
+            codec_id: CODEC_ID_H265,
+        });
+        assert!(
+            wrong.is_empty(),
+            "a frame from a different codec is not published or sent"
+        );
+
+        // The slot was not poisoned: a matching frame for the same sequence
+        // still produces the session's packets.
+        let right = host.handle(V4Event::Frame {
+            captured: captured(SEQ),
+            encoded: encoded(true),
+            codec_id: CODEC_ID_H264,
+        });
+        assert_eq!(
+            right.len(),
+            encoded(true).data.len(),
+            "the next matching frame still reaches the client"
+        );
+    }
+
+    /// A frame for a window the catalog does not hold is dropped, not published
+    /// into the one slot the host owns.
+    #[test]
+    fn a_frame_for_an_unadvertised_window_produces_no_output() {
+        let (mut host, _seen) = host();
+        host.handle(control(envelope(&hello())));
+        host.handle(control(envelope(&subscribe())));
+
+        let mut other = captured(SEQ);
+        other.window = WINDOW + 1;
+        let outputs = host.handle(V4Event::Frame {
+            captured: other,
+            encoded: encoded(true),
+            codec_id: CODEC_ID_H264,
+        });
+
+        assert!(
+            outputs.is_empty(),
+            "a frame for a window the host does not advertise emits nothing"
+        );
+    }
+
+    /// A control frame that is not an envelope is ignored, and the connection
+    /// remains usable: the handshake after it must still be answered.
+    #[test]
+    fn a_truncated_envelope_is_ignored_and_hello_is_still_answered() {
+        let (mut host, _seen) = host();
+
+        let outputs = host.handle(control(vec![0x01, 0x02, 0x00]));
+        assert!(
+            outputs.is_empty(),
+            "a truncated envelope changes nothing and answers nothing"
+        );
+
+        let outputs = host.handle(control(envelope(&hello())));
+        assert!(
+            outputs.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(decode(bytes), ControlMessage::WindowOpened(_))
+            )),
+            "the host still answers a valid handshake"
+        );
     }
 
     /// The host side for real: one iroh connection, one control stream, one
@@ -825,6 +991,7 @@ mod tests {
                 .send(V4Event::Frame {
                     captured: captured(SEQ),
                     encoded: frame.clone(),
+                    codec_id: CODEC_ID_H264,
                 })
                 .await
                 .expect("the host event loop is alive");
@@ -877,6 +1044,73 @@ mod tests {
 
         let (server_result, ()) = tokio::join!(server.run(), client);
         server_result.expect("the server serves one connection cleanly");
+    }
+
+    /// Clearing the control stream's send half is enough to end the session.
+    /// Before this was handled, the `Some(bytes)` select pattern silently
+    /// disabled the control branch and the server would keep "serving" a client
+    /// that could no longer send anything.
+    #[tokio::test]
+    async fn a_closed_control_stream_ends_the_session() {
+        use iroh::endpoint::{RelayMode, presets};
+
+        let server_endpoint = iroh::Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN_V4.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .expect("server endpoint");
+        let client_endpoint = iroh::Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await
+            .expect("client endpoint");
+
+        let (commands, _seen) = RecordingCommands::new();
+        let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, commands);
+        // Held for the whole test: a closed event channel is a separate reason
+        // for the server to end, and this test must exercise control EOF only.
+        let (_events, events_rx) = mpsc::channel(8);
+        let host = V4Host::new(factory, config());
+        let server_addr = server_endpoint.addr();
+        let server = V4Server::new(server_endpoint, host, events_rx);
+
+        let client = async {
+            let timeout = Duration::from_secs(10);
+            let connection =
+                tokio::time::timeout(timeout, client_endpoint.connect(server_addr, ALPN_V4))
+                    .await
+                    .expect("the client connects")
+                    .expect("a v4 connection");
+            let (mut send, mut recv) = tokio::time::timeout(timeout, connection.open_bi())
+                .await
+                .expect("the client opens its control stream")
+                .expect("a control stream");
+
+            write_control(&mut send, &envelope(&hello()))
+                .await
+                .expect("hello is written");
+            let bytes = tokio::time::timeout(timeout, read_control(&mut recv))
+                .await
+                .expect("the catalog replay arrives")
+                .expect("one envelope");
+            assert!(matches!(decode(&bytes), ControlMessage::WindowOpened(_)));
+
+            send.finish().expect("close the control stream's send half");
+            // Keep the connection alive until the server has ended: dropping it
+            // would also close the connection, which would make this test pass
+            // through the `connection.closed()` branch instead of the control
+            // EOF branch it is meant to exercise.
+            connection
+        };
+
+        let (server_result, connection) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server.run(), client)
+        })
+        .await
+        .expect("the server ends the session when control EOF arrives");
+        drop(connection);
+        server_result.expect("the server ends the session instead of hanging");
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {

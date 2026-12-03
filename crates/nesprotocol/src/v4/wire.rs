@@ -43,6 +43,18 @@ pub const ENVELOPE_HEADER_LEN: usize = 8;
 /// a single body byte.
 pub const MAX_CONTROL_BODY: usize = 64 * 1024;
 
+/// Width of the control stream's frame prefix: `u32` little-endian.
+///
+/// The control stream is a byte stream, not a datagram stream: it needs a
+/// boundary before the envelope's own header can be trusted. This is that
+/// boundary, and it is deliberately the same number on both sides of the
+/// connection.
+pub const CONTROL_FRAME_PREFIX_LEN: usize = 4;
+
+/// The largest control frame this wire carries: one envelope at the body
+/// ceiling, header included.
+pub const MAX_CONTROL_FRAME_LEN: usize = MAX_CONTROL_BODY + ENVELOPE_HEADER_LEN;
+
 /// Envelope flags. A request and its response carry the same `kind`, so a
 /// receiver can answer without a second message type per question.
 pub const FLAG_REQUEST: u16 = 0x0001;
@@ -335,6 +347,96 @@ pub fn encode_envelope(out: &mut Vec<u8>, message: &Envelope) -> Result<(), Wire
     out.extend_from_slice(&(message.body.len() as u32).to_le_bytes());
     out.extend_from_slice(&message.body);
     Ok(())
+}
+
+/// Append one control-stream frame: `[length u32 LE][envelope]`.
+///
+/// The length is the envelope's own length, not the body's. This is the
+/// boundary a stream reader uses before it trusts any byte of the envelope, so
+/// both sides must frame identically: the host and the client call these two
+/// functions rather than spelling the prefix twice.
+///
+/// # Errors
+///
+/// [`WireError::EmptyControlFrame`] for no bytes at all, and
+/// [`WireError::ControlFrameTooLarge`] when the envelope is past
+/// [`MAX_CONTROL_FRAME_LEN`]. Nothing is appended in either case.
+pub fn encode_control_frame(out: &mut Vec<u8>, envelope: &[u8]) -> Result<(), WireError> {
+    if envelope.is_empty() {
+        return Err(WireError::EmptyControlFrame {
+            len: 0,
+            need: ENVELOPE_HEADER_LEN,
+        });
+    }
+    if envelope.len() > MAX_CONTROL_FRAME_LEN {
+        return Err(WireError::ControlFrameTooLarge {
+            len: envelope.len(),
+            max: MAX_CONTROL_FRAME_LEN,
+        });
+    }
+    // `MAX_CONTROL_FRAME_LEN` is far below `u32::MAX`, so this cast is exact.
+    out.reserve(CONTROL_FRAME_PREFIX_LEN + envelope.len());
+    out.extend_from_slice(&(envelope.len() as u32).to_le_bytes());
+    out.extend_from_slice(envelope);
+    Ok(())
+}
+
+/// The frame length named by a prefix, validated before any allocation.
+///
+/// A stream reader has only the four prefix bytes at this point. It must be
+/// able to refuse a zero or oversized frame without believing the number.
+///
+/// # Errors
+///
+/// [`WireError::TruncatedControlFramePrefix`] for fewer than
+/// [`CONTROL_FRAME_PREFIX_LEN`] bytes, [`WireError::EmptyControlFrame`] for
+/// zero, and [`WireError::ControlFrameTooLarge`] past
+/// [`MAX_CONTROL_FRAME_LEN`].
+pub fn control_frame_len(prefix: &[u8]) -> Result<usize, WireError> {
+    if prefix.len() < CONTROL_FRAME_PREFIX_LEN {
+        return Err(WireError::TruncatedControlFramePrefix {
+            need: CONTROL_FRAME_PREFIX_LEN,
+            got: prefix.len(),
+        });
+    }
+    let len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
+    if len == 0 {
+        return Err(WireError::EmptyControlFrame {
+            len,
+            need: ENVELOPE_HEADER_LEN,
+        });
+    }
+    if len > MAX_CONTROL_FRAME_LEN {
+        return Err(WireError::ControlFrameTooLarge {
+            len,
+            max: MAX_CONTROL_FRAME_LEN,
+        });
+    }
+    Ok(len)
+}
+
+/// Read one control-stream frame from the front of `buf`.
+///
+/// Returns the envelope bytes and how many bytes the frame occupied, so a
+/// reader holding several frames can drain them without copying. Bytes after
+/// the first frame are left to the caller.
+///
+/// # Errors
+///
+/// [`WireError::TruncatedControlFramePrefix`], [`WireError::EmptyControlFrame`],
+/// [`WireError::ControlFrameTooLarge`] from [`control_frame_len`], and
+/// [`WireError::TruncatedControlFrame`] when the buffer ends before the named
+/// length arrives.
+pub fn decode_control_frame(buf: &[u8]) -> Result<(&[u8], usize), WireError> {
+    let len = control_frame_len(buf)?;
+    let end = CONTROL_FRAME_PREFIX_LEN + len;
+    if buf.len() < end {
+        return Err(WireError::TruncatedControlFrame {
+            len,
+            got: buf.len() - CONTROL_FRAME_PREFIX_LEN,
+        });
+    }
+    Ok((&buf[CONTROL_FRAME_PREFIX_LEN..end], end))
 }
 
 /// Read exactly one envelope from the front of `buf`.
@@ -930,5 +1032,139 @@ mod tests {
     #[should_panic(expected = "exceeds the 65535-byte limit")]
     fn a_tlv_value_past_a_u16_is_a_programming_error() {
         put_tlv(&mut Vec::new(), 1, &vec![0u8; u16::MAX as usize + 1]);
+    }
+
+    fn frame_prefix(len: usize) -> Vec<u8> {
+        (len as u32).to_le_bytes().to_vec()
+    }
+
+    /// The stream frame is the envelope plus a four-byte little-endian length.
+    /// A reader that consumed the wrong number of bytes would misplace every
+    /// later frame.
+    #[test]
+    fn a_control_frame_round_trips_and_reports_its_length() {
+        let message = Envelope {
+            kind: 0x0201,
+            flags: FLAG_REQUEST,
+            body: body_of(&[(0x0200, b"a body")]),
+        };
+        let envelope = encoded(&message);
+
+        let mut frame = Vec::new();
+        encode_control_frame(&mut frame, &envelope).expect("frames");
+        assert_eq!(
+            &frame[..CONTROL_FRAME_PREFIX_LEN],
+            &frame_prefix(envelope.len())[..],
+            "the prefix is the envelope length, little-endian"
+        );
+        assert_eq!(&frame[CONTROL_FRAME_PREFIX_LEN..], &envelope[..]);
+
+        let (got, consumed) = decode_control_frame(&frame).expect("reads one frame");
+        assert_eq!(got, envelope, "the envelope survives byte for byte");
+        assert_eq!(consumed, frame.len());
+
+        // A reader holding the next frame keeps it: only the first is consumed.
+        let mut two = frame.clone();
+        two.extend_from_slice(&frame);
+        let (first, first_len) = decode_control_frame(&two).expect("the first frame");
+        assert_eq!(first, envelope);
+        assert_eq!(first_len, frame.len());
+        let (second, second_len) =
+            decode_control_frame(&two[first_len..]).expect("the second frame");
+        assert_eq!(second, envelope);
+        assert_eq!(first_len + second_len, two.len());
+    }
+
+    /// A zero-length frame names no envelope; accepting it would let a peer
+    /// send an unbounded sequence of no-ops that a reader has to count.
+    #[test]
+    fn a_zero_length_control_frame_is_refused() {
+        let zero = frame_prefix(0);
+        assert_eq!(
+            control_frame_len(&zero),
+            Err(WireError::EmptyControlFrame {
+                len: 0,
+                need: ENVELOPE_HEADER_LEN
+            })
+        );
+        assert_eq!(
+            decode_control_frame(&zero),
+            Err(WireError::EmptyControlFrame {
+                len: 0,
+                need: ENVELOPE_HEADER_LEN
+            })
+        );
+        assert_eq!(
+            encode_control_frame(&mut Vec::new(), &[]),
+            Err(WireError::EmptyControlFrame {
+                len: 0,
+                need: ENVELOPE_HEADER_LEN
+            }),
+            "the sender side refuses it too"
+        );
+    }
+
+    /// The frame ceiling is the envelope body ceiling plus the envelope header.
+    /// One byte more must be refused before the reader allocates it.
+    #[test]
+    fn a_control_frame_over_the_limit_is_refused() {
+        let over = MAX_CONTROL_FRAME_LEN + 1;
+        let prefix = frame_prefix(over);
+        assert_eq!(
+            control_frame_len(&prefix),
+            Err(WireError::ControlFrameTooLarge {
+                len: over,
+                max: MAX_CONTROL_FRAME_LEN
+            })
+        );
+        assert_eq!(
+            decode_control_frame(&prefix),
+            Err(WireError::ControlFrameTooLarge {
+                len: over,
+                max: MAX_CONTROL_FRAME_LEN
+            })
+        );
+        assert_eq!(
+            encode_control_frame(&mut Vec::new(), &vec![0u8; over]),
+            Err(WireError::ControlFrameTooLarge {
+                len: over,
+                max: MAX_CONTROL_FRAME_LEN
+            }),
+            "the sender cannot emit a frame the reader refuses"
+        );
+    }
+
+    /// Exactly the ceiling is legal: the bound is inclusive, and an off-by-one
+    /// would refuse the largest message the envelope allows.
+    #[test]
+    fn the_largest_control_frame_is_accepted() {
+        let mut frame = frame_prefix(MAX_CONTROL_FRAME_LEN);
+        frame.extend(std::iter::repeat_n(0u8, MAX_CONTROL_FRAME_LEN));
+        let (payload, consumed) = decode_control_frame(&frame).expect("the ceiling is legal");
+        assert_eq!(payload.len(), MAX_CONTROL_FRAME_LEN);
+        assert_eq!(consumed, frame.len());
+        assert_eq!(
+            control_frame_len(&frame[..CONTROL_FRAME_PREFIX_LEN]),
+            Ok(MAX_CONTROL_FRAME_LEN)
+        );
+    }
+
+    /// A frame whose body has not arrived is a short read, not a frame that
+    /// happens to be shorter.
+    #[test]
+    fn a_truncated_control_frame_is_refused() {
+        let mut frame = frame_prefix(16);
+        frame.extend_from_slice(&[0xAA; 4]);
+        assert_eq!(
+            decode_control_frame(&frame),
+            Err(WireError::TruncatedControlFrame { len: 16, got: 4 })
+        );
+        assert_eq!(
+            decode_control_frame(&[0u8; CONTROL_FRAME_PREFIX_LEN - 1]),
+            Err(WireError::TruncatedControlFramePrefix {
+                need: CONTROL_FRAME_PREFIX_LEN,
+                got: CONTROL_FRAME_PREFIX_LEN - 1
+            })
+        );
     }
 }

@@ -32,10 +32,11 @@ pub use ids::{ClientId, SessionId, StreamId, WIRE_VERSION, WindowId};
 /// rather than repeating the bytes.
 pub const ALPN_V4: &[u8] = b"/nestri/v4/1";
 pub use wire::{
-    ENVELOPE_HEADER_LEN, Envelope, FLAG_REQUEST, FLAG_RESPONSE, FeatureSet, KNOWN_FEATURES,
-    MAX_CONTROL_BODY, TAG_REQUIRED_FEATURES, Tlv, check_required_features,
-    check_required_features_against, check_required_features_for, decode_envelope,
-    decode_envelope_prefix, encode_envelope, find_tlv, missing_features, put_tlv, read_tlvs,
+    CONTROL_FRAME_PREFIX_LEN, ENVELOPE_HEADER_LEN, Envelope, FLAG_REQUEST, FLAG_RESPONSE,
+    FeatureSet, KNOWN_FEATURES, MAX_CONTROL_BODY, MAX_CONTROL_FRAME_LEN, TAG_REQUIRED_FEATURES,
+    Tlv, check_required_features, check_required_features_against, check_required_features_for,
+    control_frame_len, decode_control_frame, decode_envelope, decode_envelope_prefix,
+    encode_control_frame, encode_envelope, find_tlv, missing_features, put_tlv, read_tlvs,
     validate_tlvs,
 };
 
@@ -61,6 +62,23 @@ pub enum WireError {
     /// Fewer bytes than the fixed part of an envelope.
     #[error("message is {got} bytes, shorter than the {need}-byte envelope header")]
     TruncatedEnvelope { need: usize, got: usize },
+
+    /// Fewer bytes than the control stream's length prefix.
+    #[error("control frame prefix is {got} bytes, shorter than the {need}-byte prefix")]
+    TruncatedControlFramePrefix { need: usize, got: usize },
+
+    /// A control frame that names no envelope at all.
+    #[error("control frame is {len} bytes; it must hold at least the {need}-byte envelope header")]
+    EmptyControlFrame { len: usize, need: usize },
+
+    /// A control frame past the ceiling. Checked before allocating or waiting
+    /// for bytes a sender could use to make the receiver reserve gigabytes.
+    #[error("control frame of {len} bytes is over the {max}-byte limit")]
+    ControlFrameTooLarge { len: usize, max: usize },
+
+    /// The frame prefix named more bytes than arrived.
+    #[error("control frame declares {len} bytes but only {got} are present")]
+    TruncatedControlFrame { len: usize, got: usize },
 
     /// The length field named more body than arrived.
     #[error("envelope declares a {len}-byte body but only {got} bytes are present")]
