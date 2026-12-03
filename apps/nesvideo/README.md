@@ -7,6 +7,21 @@ cargo run -p nesvideo -- --ticket <ticket>
 cargo run -p nesvideo
 ```
 
+## v4 mode (Plan 2A)
+
+`--v4` bypasses the v2 receiver and displays one v4 stream:
+
+```bash
+DISABLE_NESCAPTURE=1 cargo run -p nesvideo -- --v4 --codec h264 --bitrate-kbps 10000
+```
+
+It needs a ticket from `neshub --v4`. It has no audio, input, overlay, lobby or
+multi-window UI, and it refuses v2-only flags (`--depth`, `--chroma`,
+`--dump-frames`). The client must not run its own capture layer on a machine
+that also hosts the stream; `DISABLE_NESCAPTURE=1` prevents the self-capture and
+the layer's global command-socket collision. See
+[docs/v4-plan2a.md](../../docs/v4-plan2a.md).
+
 Without a ticket it opens a list of hosts on this network -- agents started
 with `neslet agent --lan` -- to pick a user, a game and stream it. A session
 started that way is left back to the list with Ctrl+Shift+L, the button at the

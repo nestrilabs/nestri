@@ -48,3 +48,16 @@ cargo run --bin neshub                    # every socket at its default
 cargo run --bin neshub -- --relay none    # direct connections only
 RUST_LOG=neshub=debug cargo run --bin neshub
 ```
+
+### v4 mode (Plan 2A)
+
+`--v4` is a separate, opt-in slice: one client, one synthetic window, video on
+v4 datagrams and control on `ALPN_V4`. It reads the same `nescapture` IPC and
+does not speak the v2 wire. It serves one connection and exits.
+
+```bash
+cargo run --bin neshub -- --v4 --relay none
+```
+
+See [docs/v4-plan2a.md](../../docs/v4-plan2a.md) for the boundary and the
+acceptance run.

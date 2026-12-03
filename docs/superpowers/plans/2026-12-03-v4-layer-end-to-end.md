@@ -70,7 +70,7 @@ pub struct EncodedCapture {
 pub fn parse_capture(datagram: &[u8]) -> Option<EncodedCapture>;
 ```
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 #[test]
@@ -85,21 +85,21 @@ fn a_short_or_non_ipc_datagram_is_refused()
 
 Parse test values: `timestamp_ms = 1234`, width `1920`, height `1080`, `.data` exactly the IPC payload; `sent_us == 1_234_000`; `seq == 1234`.
 
-- [ ] **Step 2: Run the tests**
+- [x] **Step 2: Run the tests**
 
 Run: `cargo test -p nesprotocol v4::codec` and `cargo test -p neshub v4::capture`
 Expected: FAIL because the modules do not exist.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Map v2 IPC codec constants to nonzero v4 ids, including `CODEC_PYROWAVE` to `CODEC_ID_PYROWAVE = 4`; reject unknown codecs. Parse only `stream_type == STREAM_VIDEO`; use `FLAG_KEYFRAME` for `keyframe`; ignore `FLAG_RECONFIG` for the boolean. Use `window = 1` and `seq = timestamp_ms` (the IPC has no separate sequence). `sent_us` is `timestamp_ms * 1000`; document that it is the encoder's monotonic timestamp, not wall-clock epoch. The parser accepts PyroWave, but 2A's pre-encoded factory refuses a PyroWave profile until the v4 PyroWave framing/decoder exists.
 
-- [ ] **Step 4: Run the tests**
+- [x] **Step 4: Run the tests**
 
 Run: `cargo test -p nesprotocol v4::codec` and `cargo test -p neshub v4::capture`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/nesprotocol/src/v4/codec.rs crates/nesprotocol/src/v4/mod.rs apps/neshub/src/v4
@@ -142,7 +142,7 @@ pub trait CaptureCommands: Send {
 
 `PreEncodedFactory::create` refuses a profile whose `codec_id` does not match the capture codec, and always refuses PyroWave in 2A. The factory stores the capture codec and command sink at construction. `EncodedSlotEncoder` holds an `awaiting_keyframe` flag: it returns no packets until the first keyframe after creation or a keyframe request.
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 #[test]
@@ -163,21 +163,21 @@ fn a_keyframe_request_reaches_only_the_command_sink()
 fn a_dropped_command_is_reported_not_swallowed()
 ```
 
-- [ ] **Step 2: Run the tests**
+- [x] **Step 2: Run the tests**
 
 Run: `cargo test -p neshub v4::encoded`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 `EncodedSlotEncoder::encode` clones the slot's `(seq, EncodedFrame)` only when `frame.seq` matches; on a mismatch it returns `Ok(Vec::new())` rather than the wrong frame. An empty/cleared slot also returns `Ok(Vec::new())` so a capture gap does not retire the session. `awaiting_keyframe` starts true; a non-keyframe returns `Ok(Vec::new())` until a keyframe arrives; `request_keyframe` sets it true. `set_bitrate_kbps` calls the sink and does not mutate the frame. `request_keyframe` calls the sink. Do not block the host loop on the command socket; the sink is a `std::sync::mpsc::Sender` or a non-blocking Unix datagram sender, and a rejected send returns `EncodeError::Failed`. Before this adapter consumes `parse_capture`, tighten the parser: require `datagram.len() == IPC_HEADER_LEN + payload_len`, reject an empty payload and zero width/height, use checked arithmetic, and add tests for a trailing byte, a header-only frame, and a near-`u32::MAX` declared length.
 
-- [ ] **Step 4: Run the tests**
+- [x] **Step 4: Run the tests**
 
 Run: `cargo test -p neshub v4::encoded`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add apps/neshub/src/v4/encoded.rs apps/neshub/src/v4/mod.rs
@@ -234,7 +234,7 @@ impl V4Server {
 
 `ALPN_V4` is declared once in `crates/nesprotocol/src/v4/mod.rs`; `apps/neshub` re-exports it for the host and client crates use it directly.
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 #[test]
@@ -247,23 +247,23 @@ fn an_unknown_control_kind_is_ignored()
 fn a_video_output_is_a_media_datagram_not_a_control_envelope()
 ```
 
-- [ ] **Step 2: Run the tests**
+- [x] **Step 2: Run the tests**
 
 Run: `cargo test -p neshub v4::host`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 `V4Host::new` stores `config.codec_id`, opens the synthetic `WindowInfo` in `HostSession`, obtains the window's `EncodedSlot`, and stores the catalog. `Control` decodes an `Envelope`, calls `decode_control_message`, ignores `DecodedControl::Unknown`, and feeds `HostInput::Control`. Encode every `HostOutput::Control` with `encode_control_message` then `encode_envelope`; encode `HostOutput::Video` as the already-built datagram. `Frame { captured, encoded, codec_id }` ignores the frame when `codec_id != config.codec_id` (the layer default is AV1, so a mismatched capture must never reach a client asking for H.264); otherwise it publishes `encoded` into the slot with `captured.seq` and immediately calls `HostInput::Frame(captured)` in the same task, so the slot cannot be overwritten between event and encode. `ClientGone` calls `HostInput::ClientGone`. Never put media bytes in a control output.
 
 The control stream is **client-opened**: the client opens one bidi stream and sends Hello immediately. The host accepts that stream; a host-opened idle stream is not visible to the peer. The frame format is `[u32 LE length][envelope]`, with `length <= MAX_CONTROL_BODY + ENVELOPE_HEADER_LEN`; implement `encode_control_frame`/`decode_control_frame` once in `crates/nesprotocol/src/v4/wire.rs` and use them from both host and client. A control-read EOF or framing error ends the session (do not silently drop the control branch). Bound each control write with a short timeout so a client that stops reading cannot freeze media; timeout ends the session. Bound `accept_bi` with a short timeout and close the connection on expiry. `V4Server::run` accepts one `ALPN_V4` connection, forwards incoming envelopes to the event loop as `V4Event::Control`, and writes `V4Output::Control`/`Video` back on the same connection.
 
-- [ ] **Step 4: Run the tests**
+- [x] **Step 4: Run the tests**
 
 Run: `cargo test -p neshub v4::host`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add apps/neshub/src/v4/host.rs apps/neshub/src/v4/mod.rs apps/neshub/src/main.rs crates/nesprotocol/src/v4/mod.rs
@@ -295,7 +295,7 @@ pub struct DatagramCommands { /* command socket path */ }
 impl CaptureCommands for DatagramCommands { /* send v2 commands */ }
 ```
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 #[test]
@@ -310,21 +310,21 @@ fn a_keyframe_command_encodes_the_idr_request()
 fn a_malformed_capture_datagram_is_dropped_not_sent()
 ```
 
-- [ ] **Step 2: Run the tests**
+- [x] **Step 2: Run the tests**
 
 Run: `cargo test -p neshub v4::capture_loop`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Read Unix datagrams from `NESCAPTURE_IPC_PATH` (default `/tmp/nestri-video.sock`). `CaptureLoop::new` takes the expected `codec_id`; drop and count any frame whose parsed `codec_id` differs, and fail startup if the configured capture codec (`NESCAPTURE_CODEC`) is known to differ. `nescapture` defaults to AV1 when unpinned, so a fixed H.264 factory must not silently consume AV1 bytes. Keep a `u32` frame counter starting at 0; use it as `CapturedFrame.seq`, not the IPC millisecond timestamp, so two frames in the same millisecond cannot collide in the pre-encoded slot. For each valid frame, split `capture.data` into chunks of `MAX_MEDIA_PAYLOAD = 1150 - nesprotocol::v4::media::MEDIA_HEADER_LEN` bytes (1126), build `EncodedFrame { data: chunks, keyframe: capture.keyframe }`, and send `V4Event::Frame { captured: CapturedFrame { window: 1, seq: next_frame_seq, width, height, sent_us, bytes: Vec::new() }, encoded, codec_id: capture.codec_id }` to the host task; the host also rejects a codec mismatch. 1150 is a conservative media-datagram budget: QUIC's 1200-byte initial path MTU carries only about 1162 bytes of datagram payload, so a 24-byte header plus 1176 bytes would be refused before PMTUD. Do not use 1200 as the budget. `DatagramCommands` binds/connects to `/tmp/nescapture-cmd.sock` and sends `[MSG_IDR_REQUEST]` or a `MSG_ENCODE_SETTINGS` bitrate command. Keyframe requests must not sleep on the host loop: `DatagramCommands` owns a small background command worker fed by a channel; `request_keyframe` enqueues and returns immediately, and the worker retries a keyframe up to 3 times over ~250 ms when the layer socket is not bound yet. A full/closed queue is reported as `EncodeError::Failed`; a final worker failure is logged with the socket path. Bitrate stays a single attempt. Drop malformed datagrams and increment a counter; do not emit media.
 
-- [ ] **Step 4: Run the tests**
+- [x] **Step 4: Run the tests**
 
 Run: `cargo test -p neshub v4::capture_loop`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add apps/neshub/src/v4/capture_loop.rs apps/neshub/src/v4/host.rs apps/neshub/src/v4/mod.rs
@@ -365,7 +365,7 @@ impl V4Client {
 }
 ```
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 #[test]
@@ -376,21 +376,21 @@ fn a_two_message_control_buffer_is_drained_with_prefix_decode()
 fn a_media_datagram_is_handed_to_the_session_with_header_and_extensions()
 ```
 
-- [ ] **Step 2: Run the tests**
+- [x] **Step 2: Run the tests**
 
 Run: `cargo test -p nesclient v4::transport`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Connect with `Endpoint::connect(ticket.endpoint_addr, ALPN_V4)`, open one bidirectional control stream and send Hello immediately (the host accepts that stream). `connect` builds `ClientSession::new(profile)` and sends `hello()` before returning. Control writes are owned by a dedicated writer task fed by an `mpsc` of whole frames, so a cancelled `send`/`next` can never tear a frame and `next` never awaits a control write. `send` maps `ClientOutput::{Hello, Subscribe, Unsubscribe, BitrateUpdate, RequestKeyframe, Feedback, ClockProbe}` to `ControlMessage`, encodes with `encode_control_message` + `encode_envelope`, then enqueues one `encode_control_frame` (`[u32 LE length][envelope]`). `next` selects between control items and `recv_datagram`: control items are `Frame(bytes)`, `Eof`, or `Failed(error)`; complete bytes go through `decode_control_frame`; control output goes through `ClientInput::ControlBytes`; datagrams through `ClientInput::MediaDatagram`. Return only `Frame`/`Audio` outputs. `Ok(Closed)` only for EOF or a clean application close; a reset, framing violation or control/write failure is `Err`. Never conflate the two.
 
-- [ ] **Step 4: Run the tests**
+- [x] **Step 4: Run the tests**
 
 Run: `cargo test -p nesclient v4::transport`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/nesclient/src/v4/transport.rs crates/nesclient/src/v4/mod.rs
@@ -422,7 +422,7 @@ pub fn codec_from_v4_id(codec_id: u16) -> Option<VideoCodec>;
 pub fn spawn_v4_session(config: V4SessionConfig, app: &mut App) -> anyhow::Result<()>;
 ```
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 #[test]
@@ -433,21 +433,21 @@ fn a_frame_output_carries_the_expected_codec()
 fn a_keyframe_request_is_emitted_when_the_decoder_has_no_keyframe()
 ```
 
-- [ ] **Step 2: Run the tests**
+- [x] **Step 2: Run the tests**
 
 Run: `cargo test -p nesvideo v4`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 `--v4` bypasses the v2 `spawn_receiver` path. Connect `V4Client`, call `select(1)`, and feed `Frame.data` to `nesrecon::spawn_video_decode` with the descriptor's codec. Media datagrams arrive out of order, so a small per-stream reassembler is required: slot by `packet_index`, track the newest accepted `frame_seq` and the last delivered unit, ignore datagrams and completed units older than those (wrapping comparison), and deliver only a complete unit. 2A has no repair packets; reject or drop a frame whose `packet_count` includes repair rather than filling K slots forever. `codec_from_v4_id` maps id 4 to `VideoCodec::PyroWave` for registry completeness, but 2A does not select it because the host refuses a PyroWave profile until v4 PyroWave framing exists; an unknown descriptor codec is logged and the stream skipped, never decoded under a guessed fallback. Poll `ClientSession::last_status()` after `send`/`next`; a refusal for the selected window closes the window with the status message instead of waiting for frames that will never come. Use the existing winit window and `PresentSurface`; no audio, overlay or lobby in this slice. On decoder `idr_tx`, call `V4Client::send(vec![ClientOutput::RequestKeyframe { window: 1, stream }])`. On `V4Event::Closed`, close the window cleanly. Reject v4-incompatible CLI flags (depth/chroma/dump) instead of silently ignoring them. Keep the v2 path untouched when `--v4` is absent.
 
-- [ ] **Step 4: Run the tests**
+- [x] **Step 4: Run the tests**
 
 Run: `cargo test -p nesvideo v4`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add apps/nesvideo/src/v4.rs apps/nesvideo/src/main.rs apps/nesvideo/src/lib.rs
@@ -467,7 +467,7 @@ git commit -m "feat(nesvideo): v4 one-window client mode"
 - Consumes: `V4Host`, `V4Client`, `PreEncodedFactory`, `EncodedSlot`, `DatagramCommands`.
 - Produces: a repeatable host/client test and a manual baseline record.
 
-- [ ] **Step 1: Write the failing end-to-end test**
+- [x] **Step 1: Write the failing end-to-end test**
 
 ```rust
 #[tokio::test]
@@ -476,16 +476,16 @@ async fn one_client_receives_one_window_over_v4_iroh()
 
 Start a host endpoint and a client endpoint in-process. Send Hello, receive the synthetic window, select 1, receive StreamAssigned, send `V4Event::Frame` with one H.264 keyframe (the host, not the test, publishes the slot), assert the client receives exactly one frame with the same bytes and header fields and the catalog has exactly one window. Then request a bitrate update and assert only the host's command sink receives it. Assert no control envelope contains the media payload and the media datagram does not decode as a control envelope. A one-window slice cannot observe wrong-window routing at the client; assert an injected unknown-stream datagram is ignored instead of claiming frame.window proves routing.
 
-- [ ] **Step 2: Run the test**
+- [x] **Step 2: Run the test**
 
 Run: `cargo test -p neshub v4::e2e_tests`
 Expected: FAIL until the host and client tasks are wired.
 
-- [ ] **Step 3: Implement the in-process host/client tasks**
+- [x] **Step 3: Implement the in-process host/client tasks**
 
 Use real iroh endpoints bound to local addresses, the v4 control stream and datagrams. The test host uses a `TestCaptureSink` instead of a Unix socket so it can publish bytes directly; the test must send the event, not publish the slot itself. The test must fail if the client receives a payload different from the published one, if the host stops publishing the slot, if the catalog advertises more than one window, or if an unknown-stream datagram is not ignored. One synthetic window means wrong-window routing is not observable at the client; state that limitation rather than asserting frame.window as proof.
 
-- [ ] **Step 4: Run the test and the workspace**
+- [x] **Step 4: Run the test and the workspace**
 
 Run: `cargo test -p neshub v4::e2e_tests`
 Expected: PASS.
@@ -493,7 +493,7 @@ Expected: PASS.
 Run: `cargo test --workspace`
 Expected: PASS.
 
-- [ ] **Step 5: Run the manual 1080p60 baseline**
+- [x] **Step 5: Run the manual 1080p60 baseline**
 
 ```bash
 cargo build --release -p neshub -p nesvideo -p nescapture
@@ -507,7 +507,7 @@ The client must not run its own capture layer: with the layer enabled it capture
 
 Record in `docs/v4-plan2a-acceptance.md`: host/client commit, GPU and driver, capture resolution/FPS, encoded frames/s, received frames/s, decode FPS, end-to-end latency if the existing overlay provides it, and any dropped/malformed datagrams. A run is not accepted on "connected"; it must show frames reaching the client at the target rate.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add apps/neshub/src/v4/e2e_tests.rs apps/neshub/src/v4/mod.rs docs/v4-plan2a-acceptance.md
@@ -523,21 +523,21 @@ git commit -m "test(v4): one-window layer-capture end-to-end"
 - Modify: `apps/neshub/README.md`
 - Modify: `apps/nesvideo/README.md`
 
-- [ ] **Step 1: Document the slice**
+- [x] **Step 1: Document the slice**
 
 State exactly what `--v4` does: layer capture only, synthetic window 1, H.264/H.265/AV1 only if the GPU encodes it, one client, no FEC, no audio, no compositor. State the v2 path is unchanged and the two modes do not interoperate.
 
-- [ ] **Step 2: Document the known boundary**
+- [x] **Step 2: Document the known boundary**
 
 List: no overlay capture, no window catalog, no multiple windows, no per-client encoder, no dynamic FEC, no audio, no input. Each item names its follow-on (Plan 2B or Plan 3).
 
-- [ ] **Step 3: Verify commands**
+- [x] **Step 3: Verify commands**
 
 Run: `cargo test --workspace`
 Run: `cargo check --workspace`
 Expected: PASS; warnings are the pre-existing `nesrecon`/`nesdoctor` warnings.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add docs/v4-plan2a.md apps/neshub/README.md apps/nesvideo/README.md
