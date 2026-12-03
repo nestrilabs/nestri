@@ -10,3 +10,7 @@ publish.workspace = true
 [dependencies]
 nesprotocol.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# The loopback harness drives a real v4 client core against this host.
+nesclient = { path = "../nesclient" }

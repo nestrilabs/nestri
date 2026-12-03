@@ -3132,6 +3132,7 @@ dependencies = [
 name = "nessession"
 version = "0.1.0"
 dependencies = [
+ "nesclient",
  "nesprotocol",
  "thiserror 2.0.21",
 ]
