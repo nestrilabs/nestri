@@ -29,7 +29,7 @@ use nesclient::NestriTicket;
 use nesclient::v4::{ClientInput, ClientOutput, ClientSession, HostRefusal, V4Client, V4Event};
 use nesprotocol::v4::codec::{CODEC_ID_AV1, CODEC_ID_H264, CODEC_ID_H265, CODEC_ID_PYROWAVE};
 use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile, ControlMessage, WindowInfo};
-use nesprotocol::v4::errors::CAPTURE_UNAVAILABLE;
+use nesprotocol::v4::errors::{CAPTURE_UNAVAILABLE, PROFILE_LOCKED};
 use nesprotocol::v4::ids::{StreamId, WindowId};
 use nesprotocol::v4::media::{FEC_EXT_TAG, MediaHeader, StreamDescriptor};
 use nesprotocol::v4::wire::{encode_envelope, find_tlv, read_tlvs};
@@ -56,15 +56,24 @@ const V4_FPS: u16 = 60;
 /// How long the catalog may stay quiet before it is treated as complete.
 ///
 /// The host writes every catalog entry in one burst after the hello, so the
-/// first gap after a catalog message is the end of the snapshot. A quiet gap is
-/// what makes an empty catalog distinguishable from one that has not started.
-const CATALOG_QUIET: Duration = Duration::from_millis(250);
+/// first gap after a catalog message is the end of the snapshot. A host with no
+/// windows sends nothing at all; a quiet gap after the hello is the only
+/// observable signal that its catalog is empty, so an open, quiet connection is
+/// `Complete(empty)` while a link that is still producing entries is not.
+const CATALOG_QUIET: Duration = Duration::from_secs(1);
 
-/// How long to wait for the first catalog message at all.
+/// How long a catalog that keeps producing entries may take before it is
+/// considered truncated.
 ///
-/// A host with no windows sends nothing after the hello; without this bound
-/// `--list-windows` would wait forever for an entry that does not exist.
+/// This is the total budget, not the gap: a catalog still arriving at this
+/// point is `Deadline`, never a silently short list.
 const CATALOG_WAIT: Duration = Duration::from_secs(3);
+
+/// How many times a discovery or streaming dial is retried.
+const DIAL_ATTEMPTS: usize = 3;
+
+/// The backoff before the next dial. It grows by one step per attempt.
+const DIAL_BACKOFF: Duration = Duration::from_millis(200);
 
 /// The encoder default the v2 client offers when no bitrate is named.
 pub const V4_DEFAULT_BITRATE_KBPS: u32 = 10_000;
@@ -244,6 +253,113 @@ pub async fn select_window(client: &mut V4Client, window: WindowId) -> anyhow::R
     client.send(outputs).await
 }
 
+/// How a catalog read ended.
+///
+/// The wire has no "catalog complete" marker, so the end is observed: a quiet
+/// gap after the replay, a close, a refusal, or the total deadline. Keeping the
+/// outcome distinct is what stops an early close or a typed `Error` being
+/// mistaken for a valid empty catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogSettle {
+    /// A quiet gap ended the snapshot. `entries` may be empty.
+    Complete,
+    /// The connection closed before the snapshot had a quiet gap.
+    ClosedEarly,
+    /// Entries were still arriving when the total budget expired.
+    Deadline,
+    /// The control stream failed or the host sent a typed `Error`.
+    Error,
+}
+
+/// The catalog one connection produced and how it ended.
+#[derive(Debug, Clone)]
+pub struct CatalogSnapshot {
+    /// How the read ended.
+    pub settle: CatalogSettle,
+    /// The catalog entries the client accepted, in id order.
+    pub entries: Vec<WindowInfo>,
+    /// The last typed refusal the host sent, if any.
+    pub last_status: Option<HostRefusal>,
+}
+
+/// The entries of a catalog that actually settled.
+///
+/// Only `Complete` with no typed refusal is a valid snapshot; an early close, a
+/// deadline, a stream failure or a host `Error` is returned with the reason so
+/// `--list-windows` cannot exit 0 on an empty list that was never observed.
+pub fn catalog_entries(snapshot: &CatalogSnapshot) -> anyhow::Result<&[WindowInfo]> {
+    match (snapshot.settle, snapshot.last_status.as_ref()) {
+        (CatalogSettle::Complete, None) => Ok(&snapshot.entries),
+        (_, Some(status)) => bail!(
+            "the v4 host refused the catalog request ({}): {}",
+            status.refusal.code(),
+            status.message
+        ),
+        (CatalogSettle::ClosedEarly, None) => {
+            bail!("the v4 host closed the catalog connection before its catalog settled")
+        }
+        (CatalogSettle::Deadline, None) => bail!(
+            "the v4 host's catalog did not settle within {} seconds; the list would be truncated",
+            CATALOG_WAIT.as_secs()
+        ),
+        (CatalogSettle::Error, None) => {
+            bail!("the v4 catalog control stream failed before the catalog settled")
+        }
+    }
+}
+
+/// Whether a dial should be retried instead of treated as a real refusal.
+///
+/// The host refuses a second client with `CLOSE_BUSY`, which reaches this client
+/// as an early close before any catalog event and no typed status. A streaming
+/// connection can also be closed by the same one-client-at-a-time rule. Those
+/// are transient; a typed Error or a settled catalog is not.
+fn should_retry_dial(snapshot: &CatalogSnapshot, attempt: usize) -> bool {
+    attempt < DIAL_ATTEMPTS
+        && snapshot.settle == CatalogSettle::ClosedEarly
+        && snapshot.entries.is_empty()
+        && snapshot.last_status.is_none()
+}
+
+/// Choose the window the streaming connection should present.
+fn chosen_from_streaming_catalog(
+    snapshot: &CatalogSnapshot,
+    requested: Option<WindowId>,
+) -> anyhow::Result<Option<WindowId>> {
+    let entries = catalog_entries(snapshot)?;
+    let chosen = choose_window(entries, requested);
+    if let Some(window) = requested
+        && chosen.is_none()
+    {
+        bail!(
+            "window {window} is not in the streaming connection's catalog; \
+             {} window(s) are present",
+            entries.len()
+        );
+    }
+    Ok(chosen)
+}
+
+/// Report a fatal selection failure and exit the process.
+///
+/// This runs after the window is open, so the app loop cannot return a non-zero
+/// status itself. An explicit window that vanished, or a streaming catalog that
+/// never settled, is a startup error: exit with the reason instead of leaving a
+/// black window waiting for a subscribe that cannot come.
+fn exit_selection_error(error: anyhow::Error) -> ! {
+    tracing::error!("v4 window selection: {error:#}");
+    std::process::exit(1);
+}
+
+/// The primary this client would follow, or nothing when the choice is explicit.
+fn followed_selection(catalog: &[WindowInfo], explicit: bool) -> Option<WindowId> {
+    if explicit {
+        None
+    } else {
+        choose_window(catalog, None)
+    }
+}
+
 /// Read the host's catalog and leave the connection.
 ///
 /// This is the discovery half of a selection, and the whole of
@@ -252,11 +368,53 @@ pub async fn select_window(client: &mut V4Client, window: WindowId) -> anyhow::R
 /// separate connection is deliberate — a v4 profile is fixed at the handshake,
 /// and the streaming connection must greet the host with the chosen window's
 /// committed buffer size.
+///
+/// A `CLOSE_BUSY` host or a connection that closes before any catalog event is
+/// retried with a short backoff; the returned snapshot still says how the final
+/// attempt ended, so the caller never mistakes it for an empty catalog.
 pub async fn fetch_catalog(
     ticket: &NestriTicket,
     codec: VideoCodec,
     bitrate_kbps: u32,
-) -> anyhow::Result<Vec<WindowInfo>> {
+) -> anyhow::Result<CatalogSnapshot> {
+    let mut last_snapshot = None;
+    let mut last_error = None;
+    for attempt in 1..=DIAL_ATTEMPTS {
+        match fetch_catalog_once(ticket, codec, bitrate_kbps).await {
+            Ok(snapshot) => {
+                if should_retry_dial(&snapshot, attempt) {
+                    tracing::warn!(
+                        attempt,
+                        "the v4 catalog connection closed before any catalog event; retrying"
+                    );
+                    last_snapshot = Some(snapshot);
+                    tokio::time::sleep(DIAL_BACKOFF * attempt as u32).await;
+                    continue;
+                }
+                return Ok(snapshot);
+            }
+            Err(error) => {
+                if attempt == DIAL_ATTEMPTS {
+                    return Err(error);
+                }
+                tracing::warn!(attempt, "the v4 catalog dial failed; retrying: {error:#}");
+                last_error = Some(error);
+                tokio::time::sleep(DIAL_BACKOFF * attempt as u32).await;
+            }
+        }
+    }
+    if let Some(snapshot) = last_snapshot {
+        return Ok(snapshot);
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("the v4 catalog dial never ran")))
+}
+
+/// One discovery dial and its settle outcome.
+async fn fetch_catalog_once(
+    ticket: &NestriTicket,
+    codec: VideoCodec,
+    bitrate_kbps: u32,
+) -> anyhow::Result<CatalogSnapshot> {
     let config = V4SessionConfig {
         ticket: ticket.clone(),
         codec,
@@ -269,46 +427,106 @@ pub async fn fetch_catalog(
     let mut client = V4Client::connect(ticket, profile)
         .await
         .context("could not read the v4 host's window catalog")?;
-    let settled = settle_catalog(&mut client).await;
-    let entries = client.session.catalog().iter().cloned();
-    let mut entries: Vec<WindowInfo> = entries.collect();
-    entries.sort_by_key(|info| info.id);
+    let snapshot = settle_catalog(&mut client).await;
     client.close().await;
-    settled?;
-    Ok(entries)
+    Ok(snapshot)
+}
+
+/// Dial the streaming connection and read its catalog replay.
+///
+/// A busy host closes the connection before replaying anything; that is retried
+/// the same way discovery is. The returned snapshot is the streaming catalog,
+/// which is the authority for whether an explicit window still exists.
+async fn dial_streaming(
+    ticket: &NestriTicket,
+    profile: ClientProfile,
+) -> anyhow::Result<(V4Client, CatalogSnapshot)> {
+    let mut last_error = None;
+    for attempt in 1..=DIAL_ATTEMPTS {
+        let mut client = match V4Client::connect(ticket, profile.clone()).await {
+            Ok(client) => client,
+            Err(error) => {
+                if attempt == DIAL_ATTEMPTS {
+                    return Err(error);
+                }
+                tracing::warn!(attempt, "the v4 streaming dial failed; retrying: {error:#}");
+                last_error = Some(error);
+                tokio::time::sleep(DIAL_BACKOFF * attempt as u32).await;
+                continue;
+            }
+        };
+        let snapshot = settle_catalog(&mut client).await;
+        if should_retry_dial(&snapshot, attempt) {
+            tracing::warn!(
+                attempt,
+                "the v4 host closed the streaming connection before its catalog; retrying"
+            );
+            client.close().await;
+            tokio::time::sleep(DIAL_BACKOFF * attempt as u32).await;
+            continue;
+        }
+        return Ok((client, snapshot));
+    }
+    Err(last_error.unwrap_or_else(|| {
+        anyhow::anyhow!(
+            "the v4 host closed the streaming connection before its catalog \
+             after {DIAL_ATTEMPTS} attempts"
+        )
+    }))
 }
 
 /// Wait for the host's catalog snapshot to finish arriving.
 ///
 /// The host replays every open window immediately after the accepted hello and
-/// sends nothing to mark the end, so the end is a quiet gap after the first
-/// catalog message. A host with no windows never starts a burst; [`CATALOG_WAIT`]
-/// bounds that case so listing an empty catalog still exits.
-async fn settle_catalog(client: &mut V4Client) -> anyhow::Result<()> {
+/// sends nothing to mark the end, so the end is a quiet gap. A connection that
+/// is open and quiet with no catalog is `Complete(empty)`; a connection that
+/// closes is `ClosedEarly`; a typed `Error` is `Error`; a catalog still arriving
+/// at [`CATALOG_WAIT`] is `Deadline`, never a short `Complete`.
+async fn settle_catalog(client: &mut V4Client) -> CatalogSnapshot {
     let deadline = tokio::time::Instant::now() + CATALOG_WAIT;
-    let mut saw_catalog = false;
     loop {
+        if client.session.last_status().is_some() {
+            return catalog_snapshot(client, CatalogSettle::Error);
+        }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            return Ok(());
+            return catalog_snapshot(client, CatalogSettle::Deadline);
         }
-        let wait = if saw_catalog {
-            CATALOG_QUIET.min(deadline - now)
-        } else {
-            deadline - now
-        };
+        let wait = CATALOG_QUIET.min(deadline - now);
         match tokio::time::timeout(wait, client.next()).await {
-            Ok(Ok(V4Event::Catalog(_))) => saw_catalog = true,
-            // The host closed while the catalog was being read. What arrived is
-            // the catalog; the caller can report an empty one honestly.
-            Ok(Ok(V4Event::Closed)) => return Ok(()),
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => return Err(error),
-            // Quiet after a catalog message, or no catalog at all by the
-            // deadline: either way the snapshot this connection will give us is
-            // what the session already holds.
-            Err(_) => return Ok(()),
+            Ok(Ok(V4Event::Catalog(_))) => {
+                if client.session.last_status().is_some() {
+                    return catalog_snapshot(client, CatalogSettle::Error);
+                }
+            }
+            Ok(Ok(V4Event::Closed)) => {
+                return catalog_snapshot(client, CatalogSettle::ClosedEarly);
+            }
+            Ok(Ok(_)) => {
+                if client.session.last_status().is_some() {
+                    return catalog_snapshot(client, CatalogSettle::Error);
+                }
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the v4 catalog control stream failed");
+                return catalog_snapshot(client, CatalogSettle::Error);
+            }
+            // A quiet connection is a settled one. With no catalog event that is
+            // a genuinely empty catalog; after events it is the end of the
+            // burst. Total `Deadline` covers the case where events keep arriving.
+            Err(_) => return catalog_snapshot(client, CatalogSettle::Complete),
         }
+    }
+}
+
+/// The catalog and refusal currently held by the session, in id order.
+fn catalog_snapshot(client: &V4Client, settle: CatalogSettle) -> CatalogSnapshot {
+    let mut entries: Vec<WindowInfo> = client.session.catalog().iter().cloned().collect();
+    entries.sort_by_key(|info| info.id);
+    CatalogSnapshot {
+        settle,
+        entries,
+        last_status: client.session.last_status().cloned(),
     }
 }
 
@@ -402,10 +620,15 @@ fn refusal_closes_window(status: Option<&HostRefusal>, selected: Option<WindowId
     let Some(status) = status else {
         return false;
     };
+    // A re-subscribe refused with `PROFILE_LOCKED` means the host still holds
+    // the profile of the session it was supposed to retire. Waiting cannot fix
+    // that: no later frame can be negotiated on this connection.
+    if status.refusal.code() == PROFILE_LOCKED {
+        return true;
+    }
     // A catalogued window the compositor has no complete buffer for is a
-    // retryable state, not the end of the presentation: the window stays open
-    // and can be subscribed again when a buffer appears. Closing here would
-    // turn an unmap or an import failure into a dead client.
+    // retryable state, not the end of the presentation: the subscription is
+    // dropped by [`notice_refusal`], and a later catalog change re-subscribes.
     if status.refusal.code() == CAPTURE_UNAVAILABLE {
         return false;
     }
@@ -433,23 +656,43 @@ fn refusal_close_message(
 /// it as the reason; a refusal that leaves the route alone is logged here and
 /// `None` is returned. `seen` is the previous value, so an unchanged status is
 /// not reported again on every poll.
+///
+/// `CAPTURE_UNAVAILABLE` is special: the host has already retired its session,
+/// so the local subscription is dropped while selection intent survives. The
+/// next `WindowChanged` or `WindowOpened` for that id asks for it again.
 fn notice_refusal(
-    session: &ClientSession,
+    session: &mut ClientSession,
     seen: &mut Option<HostRefusal>,
     selected: Option<WindowId>,
 ) -> Option<String> {
-    let status = session.last_status()?;
-    if seen.as_ref().is_some_and(|previous| previous == status) {
+    let status = session.last_status().cloned()?;
+    let unchanged = seen.as_ref().is_some_and(|previous| previous == &status);
+    if status.refusal.code() == CAPTURE_UNAVAILABLE {
+        if let Some(window) = selected
+            && session.suspend_subscription(window)
+        {
+            tracing::warn!(
+                window,
+                message = %status.message,
+                "the host has no source for the selected window; subscription dropped \
+                 until the next catalog change"
+            );
+        }
+        if !unchanged {
+            *seen = Some(status);
+        }
         return None;
     }
-    *seen = Some(status.clone());
-    let message = refusal_close_message(Some(status), selected);
-    if message.is_none() {
-        tracing::warn!(
-            code = status.refusal.code(),
-            message = %status.message,
-            "the v4 host refused a request; the stream is unaffected"
-        );
+    let message = refusal_close_message(Some(&status), selected);
+    if !unchanged {
+        *seen = Some(status.clone());
+        if message.is_none() {
+            tracing::warn!(
+                code = status.refusal.code(),
+                message = %status.message,
+                "the v4 host refused a request; the stream is unaffected"
+            );
+        }
     }
     message
 }
@@ -772,6 +1015,40 @@ impl Counters {
     }
 }
 
+/// Forget everything keyed by the previous stream when a new subscription
+/// replaces the old one.
+fn reset_stream_state(
+    assembler: &mut FrameAssembler,
+    announced_stream: &mut Option<StreamId>,
+    fec_shaped_streams: &mut HashSet<StreamId>,
+    skipped_streams: &mut HashSet<StreamId>,
+) {
+    *assembler = FrameAssembler::default();
+    *announced_stream = None;
+    fec_shaped_streams.clear();
+    skipped_streams.clear();
+}
+
+/// Re-subscribe a window at the picture size its catalog entry names.
+///
+/// The profile is fixed per session and per handshake, so a selected window's
+/// new size, or a later primary after a close, is a fresh `ClientSession` with
+/// the same catalog and a different profile. The returned outputs include the
+/// one `Subscribe`.
+fn activate_window(
+    session: &mut ClientSession,
+    catalog: &[WindowInfo],
+    config: &V4SessionConfig,
+    window: WindowId,
+) -> anyhow::Result<Vec<ClientOutput>> {
+    let info = catalog
+        .iter()
+        .find(|info| info.id == window)
+        .with_context(|| format!("window {window} is not in the catalog"))?;
+    let profile = profile_at(config, info.width, info.height)?;
+    reselect_at(session, catalog, profile, window)
+}
+
 /// Drive one v4 connection until it closes or the app stops.
 ///
 /// Control flows one way and media the other: the transport owns the wire, the
@@ -788,8 +1065,8 @@ async fn run_session(
     window: Arc<Window>,
     decode_counts: Arc<nesrecon::FrameCounts>,
 ) {
-    let mut client = match V4Client::connect(&ticket, profile).await {
-        Ok(client) => client,
+    let (mut client, snapshot) = match dial_streaming(&ticket, profile).await {
+        Ok(dialed) => dialed,
         Err(error) => {
             tracing::error!("v4 session could not connect: {error:#}");
             app_stop.store(true, Ordering::SeqCst);
@@ -799,13 +1076,20 @@ async fn run_session(
     };
 
     let explicit = config.window_explicit;
-    let mut selected = config.window;
+    // The discovery snapshot chose the window; the streaming connection's own
+    // replay is the authority. An explicit id that disappeared between the two
+    // connections is an error, not a silent wait for a subscribe that cannot
+    // come.
+    let requested = if explicit { config.window } else { None };
+    let mut selected = match chosen_from_streaming_catalog(&snapshot, requested) {
+        Ok(selected) => selected,
+        Err(error) => exit_selection_error(error),
+    };
     let mut last_status: Option<HostRefusal> = None;
 
-    // Selection is intent, not a round trip: if the catalog has not arrived yet
-    // the core emits the subscribe when the window opens, and the transport
-    // writes it. The hello went out inside `connect`, at the size the discovery
-    // connection found for this window.
+    // Selection is intent, not a round trip: the streaming catalog has already
+    // been read, so the core emits the subscribe immediately. Log success only
+    // once the subscription really exists.
     match selected {
         Some(selected_window) => {
             if let Err(error) = select_window(&mut client, selected_window).await {
@@ -814,16 +1098,23 @@ async fn run_session(
                 window.request_redraw();
                 return;
             }
-            tracing::info!(window = selected_window, "v4 window selected");
+            if client.session.subscription(selected_window).is_some() {
+                tracing::info!(window = selected_window, "v4 window selected");
+            } else {
+                tracing::error!(
+                    window = selected_window,
+                    "the streaming catalog has the window but no Subscribe was emitted"
+                );
+                app_stop.store(true, Ordering::SeqCst);
+                window.request_redraw();
+                return;
+            }
         }
-        // The brief's no-primary case: the window stays open, and nothing is
-        // subscribed. A later catalog change is reported but cannot invent a
-        // selection the user did not make.
         None => tracing::warn!(
             "the host's catalog has no primary window; leaving the window open without a subscription"
         ),
     }
-    if let Some(message) = notice_refusal(&client.session, &mut last_status, selected) {
+    if let Some(message) = notice_refusal(&mut client.session, &mut last_status, selected) {
         tracing::error!(
             message = %message,
             "the v4 host refused the subscription; closing the window"
@@ -864,7 +1155,7 @@ async fn run_session(
         }
         tokio::select! {
             _ = status_tick.tick() => {
-                if let Some(message) = notice_refusal(&client.session, &mut last_status, selected) {
+                if let Some(message) = notice_refusal(&mut client.session, &mut last_status, selected) {
                     tracing::error!(
                         message = %message,
                         "the v4 host refused the window; closing"
@@ -890,7 +1181,7 @@ async fn run_session(
                     tracing::warn!("v4 keyframe request: {error:#}");
                     break 'session;
                 }
-                if let Some(message) = notice_refusal(&client.session, &mut last_status, selected) {
+                if let Some(message) = notice_refusal(&mut client.session, &mut last_status, selected) {
                     tracing::error!(
                         message = %message,
                         "the v4 host refused the window; closing"
@@ -899,7 +1190,7 @@ async fn run_session(
                 }
             }
             event = client.next() => {
-                if let Some(message) = notice_refusal(&client.session, &mut last_status, selected) {
+                if let Some(message) = notice_refusal(&mut client.session, &mut last_status, selected) {
                     tracing::error!(
                         message = %message,
                         "the v4 host refused the window; closing"
@@ -975,18 +1266,16 @@ async fn run_session(
                         // old session; re-subscribe at the new size so the next
                         // assignment matches the buffer that produced the change.
                         ControlMessage::WindowChanged(info) if selected == Some(info.id) => {
+                            let catalog: Vec<WindowInfo> =
+                                client.session.catalog().iter().cloned().collect();
                             let current = client.session.profile().clone();
                             if current.width != info.width || current.height != info.height {
-                                let resized = match profile_at(&config, info.width, info.height) {
-                                    Ok(profile) => profile,
-                                    Err(error) => {
-                                        tracing::error!(window = info.id, "v4 resize: {error:#}");
-                                        break 'session;
-                                    }
-                                };
-                                let catalog: Vec<WindowInfo> =
-                                    client.session.catalog().iter().cloned().collect();
-                                match reselect_at(&mut client.session, &catalog, resized, info.id) {
+                                match activate_window(
+                                    &mut client.session,
+                                    &catalog,
+                                    &config,
+                                    info.id,
+                                ) {
                                     Ok(outputs) => {
                                         if let Err(error) = client.send(outputs).await {
                                             tracing::error!("v4 resize subscribe: {error:#}");
@@ -998,10 +1287,12 @@ async fn run_session(
                                             height = info.height,
                                             "the selected window resized; re-subscribed at the new buffer size"
                                         );
-                                        assembler = FrameAssembler::default();
-                                        announced_stream = None;
-                                        fec_shaped_streams.clear();
-                                        skipped_streams.clear();
+                                        reset_stream_state(
+                                            &mut assembler,
+                                            &mut announced_stream,
+                                            &mut fec_shaped_streams,
+                                            &mut skipped_streams,
+                                        );
                                         last_status = None;
                                     }
                                     Err(error) => {
@@ -1010,69 +1301,124 @@ async fn run_session(
                                     }
                                 }
                             } else {
-                                tracing::debug!(
-                                    window = info.id,
-                                    "the selected window's metadata changed; its picture size did not"
-                                );
+                                // The subscription may have been suspended by a
+                                // CAPTURE_UNAVAILABLE refusal. A catalog change
+                                // for the same id, even at the same size, is the
+                                // source-return signal.
+                                let outputs = client.session.resubscribe(info.id);
+                                if outputs.is_empty() {
+                                    tracing::debug!(
+                                        window = info.id,
+                                        "the selected window's metadata changed; nothing to re-subscribe"
+                                    );
+                                } else if let Err(error) = client.send(outputs).await {
+                                    tracing::error!("v4 re-subscribe: {error:#}");
+                                    break 'session;
+                                } else {
+                                    tracing::info!(
+                                        window = info.id,
+                                        "the selected window's source returned; re-subscribed at the same size"
+                                    );
+                                }
                             }
                         }
                         // A closed selected window ends this stream. With an
                         // explicit `--window`, the user asked for that window
                         // and only that window, so the run exits. Without one,
-                        // follow the host's new primary hint if it has one.
+                        // clear the selection, keep the window open, and wait for
+                        // a later primary.
                         ControlMessage::WindowClosed(id) if selected == Some(id) => {
                             tracing::warn!(window = id, "the selected window closed");
                             if explicit {
                                 break 'session;
                             }
+                            let outputs = client.session.deselect(id);
+                            if !outputs.is_empty()
+                                && let Err(error) = client.send(outputs).await
+                            {
+                                tracing::error!("v4 unsubscribe: {error:#}");
+                                break 'session;
+                            }
+                            selected = None;
+                            tracing::warn!(
+                                "no primary window remains; staying open for a later primary"
+                            );
+                        }
+                        // A followed primary can move after the selected window
+                        // closed. Only a client without `--window` follows it.
+                        ControlMessage::PrimaryChanged(Some(primary))
+                            if !explicit && selected.is_none() =>
+                        {
                             let catalog: Vec<WindowInfo> =
                                 client.session.catalog().iter().cloned().collect();
-                            match choose_window(&catalog, None) {
-                                Some(next) => {
-                                    let Some(next_info) =
-                                        catalog.iter().find(|info| info.id == next)
-                                    else {
-                                        tracing::error!(
-                                            window = next,
-                                            "the new primary window is not in the catalog"
-                                        );
+                            let next = followed_selection(&catalog, explicit);
+                            if next != Some(primary) {
+                                tracing::debug!(
+                                    window = primary,
+                                    "a primary hint named a window the catalog does not hold"
+                                );
+                                continue 'session;
+                            }
+                            match activate_window(&mut client.session, &catalog, &config, primary) {
+                                Ok(outputs) => {
+                                    if let Err(error) = client.send(outputs).await {
+                                        tracing::error!("v4 primary subscribe: {error:#}");
                                         break 'session;
-                                    };
-                                    let resized =
-                                        match profile_at(&config, next_info.width, next_info.height) {
-                                            Ok(profile) => profile,
-                                            Err(error) => {
-                                                tracing::error!("v4 re-select: {error:#}");
-                                                break 'session;
-                                            }
-                                        };
-                                    match reselect_at(&mut client.session, &catalog, resized, next) {
-                                        Ok(outputs) => {
-                                            if let Err(error) = client.send(outputs).await {
-                                                tracing::error!(
-                                                    "v4 re-select subscribe: {error:#}"
-                                                );
-                                                break 'session;
-                                            }
-                                            selected = Some(next);
-                                            tracing::info!(
-                                                window = next,
-                                                "re-selected the host's primary window"
-                                            );
-                                            assembler = FrameAssembler::default();
-                                            announced_stream = None;
-                                            fec_shaped_streams.clear();
-                                            skipped_streams.clear();
-                                            last_status = None;
-                                        }
-                                        Err(error) => {
-                                            tracing::error!("v4 re-select: {error:#}");
-                                            break 'session;
-                                        }
                                     }
+                                    selected = Some(primary);
+                                    tracing::info!(
+                                        window = primary,
+                                        "selected the host's later primary window"
+                                    );
+                                    reset_stream_state(
+                                        &mut assembler,
+                                        &mut announced_stream,
+                                        &mut fec_shaped_streams,
+                                        &mut skipped_streams,
+                                    );
+                                    last_status = None;
                                 }
-                                None => {
-                                    tracing::warn!("no primary window remains; closing");
+                                Err(error) => {
+                                    tracing::error!("v4 primary selection: {error:#}");
+                                    break 'session;
+                                }
+                            }
+                        }
+                        // A window that opens as the primary after the first one
+                        // closed is selected the same way.
+                        ControlMessage::WindowOpened(info)
+                            if !explicit && selected.is_none() && info.primary =>
+                        {
+                            let catalog: Vec<WindowInfo> =
+                                client.session.catalog().iter().cloned().collect();
+                            let Some(next) = followed_selection(&catalog, false) else {
+                                tracing::debug!(
+                                    window = info.id,
+                                    "an opened window did not become a followed primary"
+                                );
+                                continue 'session;
+                            };
+                            match activate_window(&mut client.session, &catalog, &config, next) {
+                                Ok(outputs) => {
+                                    if let Err(error) = client.send(outputs).await {
+                                        tracing::error!("v4 primary subscribe: {error:#}");
+                                        break 'session;
+                                    }
+                                    selected = Some(next);
+                                    tracing::info!(
+                                        window = next,
+                                        "selected the host's later primary window"
+                                    );
+                                    reset_stream_state(
+                                        &mut assembler,
+                                        &mut announced_stream,
+                                        &mut fec_shaped_streams,
+                                        &mut skipped_streams,
+                                    );
+                                    last_status = None;
+                                }
+                                Err(error) => {
+                                    tracing::error!("v4 primary selection: {error:#}");
                                     break 'session;
                                 }
                             }
@@ -1165,6 +1511,214 @@ mod tests {
             sources: nesprotocol::v4::control::CaptureSources::COMPOSITOR,
             has_overlays: false,
         }
+    }
+
+    fn test_profile() -> ClientProfile {
+        ClientProfile {
+            codec_id: CODEC_ID_H264,
+            bit_depth: 8,
+            chroma: 0,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            initial_bitrate_kbps: 10_000,
+            audio_layouts: AUDIO_LAYOUT_STEREO,
+        }
+    }
+
+    fn session_control(session: &mut ClientSession, message: ControlMessage) -> Vec<ClientOutput> {
+        let envelope = message.encode().expect("control message encodes");
+        let mut bytes = Vec::new();
+        encode_envelope(&mut bytes, &envelope).expect("envelope encodes");
+        session
+            .handle(ClientInput::ControlBytes(bytes))
+            .expect("a known control message is accepted")
+            .outputs
+    }
+
+    /// A source that disappears and returns at the same picture size must be
+    /// subscribed again exactly once. The host retires its session on
+    /// CAPTURE_UNAVAILABLE; the client keeps the selection but drops the local
+    /// subscription, and a WindowChanged for the same id is the return signal.
+    #[test]
+    fn capture_unavailable_then_source_return_resubscribes_at_the_same_size() {
+        let mut session = ClientSession::new(test_profile());
+        assert!(
+            session_control(
+                &mut session,
+                ControlMessage::WindowOpened(catalog_window(7, true))
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            session.select(7),
+            vec![ClientOutput::Subscribe {
+                window: 7,
+                profile: test_profile(),
+            }]
+        );
+
+        // A real Error control message, not a hand-made HostRefusal: the body
+        // names no window, which is exactly what the host sends.
+        let refused = session_control(
+            &mut session,
+            ControlMessage::Error {
+                code: CAPTURE_UNAVAILABLE,
+                message: "the window has no committed buffer".to_owned(),
+            },
+        );
+        assert!(refused.is_empty());
+        let status = session.last_status().expect("the refusal is recorded");
+        assert_eq!(status.window, None, "an Error body names no window");
+        assert_eq!(status.refusal.code(), CAPTURE_UNAVAILABLE);
+
+        let mut seen = None;
+        assert!(
+            notice_refusal(&mut session, &mut seen, Some(7)).is_none(),
+            "CAPTURE_UNAVAILABLE is not fatal"
+        );
+        assert!(
+            session.subscription(7).is_none(),
+            "the local subscription is dropped"
+        );
+        assert!(session.is_selected(7), "selection intent survives");
+
+        // Same size, same id: the catalog change is the source-return signal.
+        let resubscribed = session_control(
+            &mut session,
+            ControlMessage::WindowChanged(catalog_window(7, true)),
+        );
+        assert_eq!(
+            resubscribed,
+            vec![ClientOutput::Subscribe {
+                window: 7,
+                profile: test_profile(),
+            }],
+            "the next WindowChanged subscribes exactly once at the same size"
+        );
+        assert!(
+            session_control(
+                &mut session,
+                ControlMessage::WindowChanged(catalog_window(7, true))
+            )
+            .is_empty(),
+            "a second change does not duplicate the subscribe"
+        );
+    }
+
+    /// A discovery connection that closed early is not a host with no windows.
+    #[test]
+    fn a_closed_discovery_connection_is_not_an_empty_catalog() {
+        let closed = CatalogSnapshot {
+            settle: CatalogSettle::ClosedEarly,
+            entries: Vec::new(),
+            last_status: None,
+        };
+        assert!(
+            catalog_entries(&closed).is_err(),
+            "an early close is not a valid empty list"
+        );
+
+        let deadline = CatalogSnapshot {
+            settle: CatalogSettle::Deadline,
+            entries: Vec::new(),
+            last_status: None,
+        };
+        assert!(
+            catalog_entries(&deadline).is_err(),
+            "a deadline is not a valid empty list"
+        );
+
+        let empty = CatalogSnapshot {
+            settle: CatalogSettle::Complete,
+            entries: Vec::new(),
+            last_status: None,
+        };
+        assert!(
+            catalog_entries(&empty)
+                .expect("a quiet settle is complete")
+                .is_empty(),
+            "only Complete(empty) is a valid empty catalog"
+        );
+    }
+
+    /// A busy host closes before replaying anything; discovery and streaming
+    /// dials both retry that, but not a settled or typed outcome.
+    #[test]
+    fn a_busy_host_is_retried_before_the_streaming_dial() {
+        let busy = CatalogSnapshot {
+            settle: CatalogSettle::ClosedEarly,
+            entries: Vec::new(),
+            last_status: None,
+        };
+        assert!(should_retry_dial(&busy, 1));
+        assert!(should_retry_dial(&busy, DIAL_ATTEMPTS - 1));
+        assert!(
+            !should_retry_dial(&busy, DIAL_ATTEMPTS),
+            "the last attempt reports rather than loops"
+        );
+
+        let settled = CatalogSnapshot {
+            settle: CatalogSettle::Complete,
+            entries: Vec::new(),
+            last_status: None,
+        };
+        assert!(
+            !should_retry_dial(&settled, 1),
+            "a settled catalog is not retried"
+        );
+    }
+
+    /// The streaming connection's catalog is the authority for an explicit id.
+    #[test]
+    fn an_explicit_window_missing_from_the_streaming_catalog_errors() {
+        let snapshot = CatalogSnapshot {
+            settle: CatalogSettle::Complete,
+            entries: vec![catalog_window(10, true)],
+            last_status: None,
+        };
+        let error = chosen_from_streaming_catalog(&snapshot, Some(9))
+            .expect_err("an absent explicit window is an error");
+        assert!(
+            error.to_string().contains("window 9"),
+            "the error names the requested id: {error}"
+        );
+        assert_eq!(
+            chosen_from_streaming_catalog(&snapshot, Some(10)).expect("the id is present"),
+            Some(10)
+        );
+    }
+
+    /// A followed primary that disappears does not end the app; a later primary
+    /// is selected, and only an explicit `--window` would opt out of following.
+    #[test]
+    fn a_later_primary_can_be_selected_after_the_first_closes() {
+        let mut catalog = vec![catalog_window(1, true)];
+        assert_eq!(followed_selection(&catalog, false), Some(1));
+
+        catalog.clear();
+        assert_eq!(
+            followed_selection(&catalog, false),
+            None,
+            "no primary remains"
+        );
+
+        catalog.push(catalog_window(2, true));
+        let next = followed_selection(&catalog, false).expect("the later primary");
+        assert_eq!(next, 2);
+        assert_eq!(followed_selection(&catalog, true), None);
+
+        let mut session = ClientSession::new(test_profile());
+        let outputs = reselect_at(&mut session, &catalog, test_profile(), next)
+            .expect("the later primary subscribes");
+        assert_eq!(
+            outputs,
+            vec![ClientOutput::Subscribe {
+                window: 2,
+                profile: test_profile(),
+            }]
+        );
+        assert!(session.is_selected(2));
     }
 
     /// An explicit choice is the caller's, even when another window carries the
@@ -1382,6 +1936,19 @@ mod tests {
         assert!(
             !refusal_closes_window(Some(&refused), None),
             "nothing selected means no window refusal can close it"
+        );
+
+        // A re-subscribe refused because the host still holds the old profile
+        // cannot recover on this connection, even though the Error names no
+        // window.
+        let profile_locked = HostRefusal {
+            refusal: nesclient::v4::Refusal::ProfileLocked,
+            message: "the profile was already negotiated".to_owned(),
+            window: None,
+        };
+        assert!(
+            refusal_closes_window(Some(&profile_locked), Some(V4_WINDOW)),
+            "PROFILE_LOCKED is fatal for a re-subscribe"
         );
 
         // A window with no complete compositor buffer is not a dead session:

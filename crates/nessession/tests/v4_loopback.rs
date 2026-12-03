@@ -445,7 +445,8 @@ impl Loopback {
                         .get_mut(&client)
                         .expect("addressed client is connected")
                         .handle(ClientInput::ControlBytes(bytes))
-                        .expect("a control envelope decodes");
+                        .expect("a control envelope decodes")
+                        .outputs;
                     by_client.entry(client).or_default().extend(decoded);
                 }
                 HostOutput::Video { .. } | HostOutput::Audio { .. } => {
@@ -478,7 +479,8 @@ impl Loopback {
                         .get_mut(&client)
                         .expect("addressed client is connected")
                         .handle(ClientInput::MediaDatagram(datagram))
-                        .expect("a media datagram never fails the session");
+                        .expect("a media datagram never fails the session")
+                        .outputs;
                     by_client.entry(client).or_default().extend(decoded);
                 }
                 HostOutput::Control { .. } | HostOutput::Audio { .. } => {
@@ -497,7 +499,8 @@ impl Loopback {
             outputs.extend(
                 self.client(client)
                     .handle(ClientInput::MediaDatagram(datagram))
-                    .expect("a protected datagram is media"),
+                    .expect("a protected datagram is media")
+                    .outputs,
             );
         }
         sorted_frames(received_frames(outputs))

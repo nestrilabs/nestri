@@ -623,7 +623,8 @@ async fn one_client_receives_one_window_over_v4_iroh() {
         let produced = client
             .session
             .handle(ClientInput::MediaDatagram(stray))
-            .expect("a well-formed datagram for an unknown stream is not an error");
+            .expect("a well-formed datagram for an unknown stream is not an error")
+            .outputs;
         assert!(
             produced.is_empty(),
             "an unassigned stream produces no output, control or media"

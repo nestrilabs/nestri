@@ -307,6 +307,23 @@ struct Feedback {
     last_status: Option<HostRefusal>,
 }
 
+/// One thing the session decided from one input.
+///
+/// `outputs` is what the transport should send or the presentation should show.
+/// `catalog` is the catalog message the session actually applied, if the input
+/// was one of the four catalog kinds. The transport turns that value into a
+/// [`V4Event::Catalog`] without decoding the frame a second time, so the event
+/// can never disagree with the state change.
+///
+/// [`V4Event::Catalog`]: crate::v4::V4Event::Catalog
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionOutcome {
+    /// Messages the transport should send, or media for the presentation.
+    pub outputs: Vec<ClientOutput>,
+    /// The catalog message this input applied, if any.
+    pub catalog: Option<ControlMessage>,
+}
+
 /// The v4 client state machine.
 ///
 /// It owns the catalog, the client's subscriptions, the assigned streams and
@@ -353,6 +370,11 @@ impl ClientSession {
 
     /// Handle one control message or one media datagram.
     ///
+    /// Returns the outputs the transport should send or the presentation should
+    /// show, plus the catalog message this input applied (if it was one). The
+    /// transport uses the applied message directly for [`SessionOutcome`]'s
+    /// caller instead of decoding the frame twice.
+    ///
     /// # Errors
     ///
     /// A known control message whose bytes do not decode. An unknown control
@@ -360,10 +382,13 @@ impl ClientSession {
     /// unassigned stream, a header kind that disagrees with the descriptor, or
     /// a datagram whose header does not decode is dropped and counted in
     /// [`Self::ignored_media_datagrams`].
-    pub fn handle(&mut self, input: ClientInput) -> Result<Vec<ClientOutput>, ClientError> {
+    pub fn handle(&mut self, input: ClientInput) -> Result<SessionOutcome, ClientError> {
         match input {
             ClientInput::ControlBytes(bytes) => self.handle_control(&bytes),
-            ClientInput::MediaDatagram(bytes) => self.handle_media(&bytes),
+            ClientInput::MediaDatagram(bytes) => Ok(SessionOutcome {
+                outputs: self.handle_media(&bytes)?,
+                catalog: None,
+            }),
         }
     }
 
@@ -423,6 +448,32 @@ impl ClientSession {
         self.selected.contains(&window)
     }
 
+    /// Drop a window's subscription but keep the caller's selection intent.
+    ///
+    /// Used when the host reports `CAPTURE_UNAVAILABLE`: its session is gone,
+    /// so a local subscription would wait for frames that cannot arrive, but the
+    /// caller still wants this window. The next `WindowChanged` or
+    /// `WindowOpened` for the id re-subscribes because the selection survived.
+    pub fn suspend_subscription(&mut self, window: WindowId) -> bool {
+        let existed = self.subscriptions.remove(&window).is_some();
+        self.streams.retain(|_, state| state.window != Some(window));
+        existed
+    }
+
+    /// Ask for a selected window again if it is open and unsubscribed.
+    ///
+    /// This is the explicit form of the rule the `WindowChanged` branch applies:
+    /// a catalog change for a selected window whose subscription was suspended
+    /// is the signal that its source may be back. It emits nothing when the
+    /// window is already subscribed, so a caller can invoke it on every catalog
+    /// change without sending duplicates.
+    pub fn resubscribe(&mut self, window: WindowId) -> Vec<ClientOutput> {
+        if !self.selected.contains(&window) {
+            return Vec::new();
+        }
+        self.subscribe_if_open(window)
+    }
+
     /// Create the subscription for an open window and emit its subscribe.
     ///
     /// The caller has already established that the window is open, selected
@@ -444,7 +495,7 @@ impl ClientSession {
         vec![ClientOutput::Subscribe { window, profile }]
     }
 
-    fn handle_control(&mut self, bytes: &[u8]) -> Result<Vec<ClientOutput>, ClientError> {
+    fn handle_control(&mut self, bytes: &[u8]) -> Result<SessionOutcome, ClientError> {
         let envelope = decode_envelope(bytes)?;
         // The whole message decodes before any state changes, so a known
         // message with a malformed body leaves the session untouched.
@@ -454,7 +505,7 @@ impl ClientSession {
             // answers a request this build made. This core makes no requests
             // that an unknown kind could answer, so there is nothing to fail
             // and nothing to change.
-            DecodedControl::Unknown { .. } => return Ok(Vec::new()),
+            DecodedControl::Unknown { .. } => return Ok(SessionOutcome::default()),
         };
         Ok(self.apply(message))
     }
@@ -466,13 +517,15 @@ impl ClientSession {
     /// already decoded, and the session's invariants (a stream belongs to at
     /// most one window, an assignment only for a selected window) are enforced
     /// by ignoring the contradictory message and counting it.
-    fn apply(&mut self, message: ControlMessage) -> Vec<ClientOutput> {
+    fn apply(&mut self, message: ControlMessage) -> SessionOutcome {
         let mut outputs = Vec::new();
+        let mut catalog = None;
 
         match message {
             ControlMessage::WindowOpened(info) => {
                 let window = info.id;
-                self.catalog.open(info);
+                self.catalog.open(info.clone());
+                catalog = Some(ControlMessage::WindowOpened(info));
                 // The catalog is metadata only. A subscribe is emitted here
                 // only because the caller already selected this window, and
                 // only if the close that preceded the reopen retired its
@@ -482,10 +535,21 @@ impl ClientSession {
                 }
             }
             ControlMessage::WindowChanged(info) => {
-                self.catalog.changed(info);
+                let window = info.id;
+                self.catalog.changed(info.clone());
+                catalog = Some(ControlMessage::WindowChanged(info));
+                // A selected window with no subscription is waiting for its
+                // source to return: a CAPTURE_UNAVAILABLE refusal, or a host
+                // retirement, leaves the selection in place but drops the
+                // subscription. The next catalog change for that id is the
+                // signal to ask for it again, even at the same picture size.
+                if self.selected.contains(&window) && !self.subscriptions.contains_key(&window) {
+                    outputs.extend(self.subscribe_if_open(window));
+                }
             }
             ControlMessage::WindowClosed(window) => {
                 self.catalog.close(window);
+                catalog = Some(ControlMessage::WindowClosed(window));
                 // The host closed the window; it already knows. Retire the
                 // subscription and route without inventing an Unsubscribe.
                 // Selection intent remains, so a reopening window is subscribed
@@ -495,6 +559,7 @@ impl ClientSession {
             }
             ControlMessage::PrimaryChanged(primary) => {
                 self.catalog.set_primary(primary);
+                catalog = Some(ControlMessage::PrimaryChanged(primary));
             }
             ControlMessage::StreamAssigned {
                 window,
@@ -544,7 +609,7 @@ impl ClientSession {
             | ControlMessage::RequestKeyframe { .. } => {}
         }
 
-        outputs
+        SessionOutcome { outputs, catalog }
     }
 
     /// Bind a host assignment to its subscription, retiring an older route.
@@ -1069,12 +1134,14 @@ mod tests {
         session
             .handle(ClientInput::ControlBytes(control_bytes(&message)))
             .expect("control message is accepted")
+            .outputs
     }
 
     fn media(session: &mut ClientSession, bytes: Vec<u8>) -> Vec<ClientOutput> {
         session
             .handle(ClientInput::MediaDatagram(bytes))
             .expect("a media datagram never ends the session")
+            .outputs
     }
 
     fn open(session: &mut ClientSession, window_id: WindowId) {
@@ -1319,7 +1386,8 @@ mod tests {
         assert_eq!(
             session
                 .handle(ClientInput::ControlBytes(bytes))
-                .expect("an unknown kind is ignored, not refused"),
+                .expect("an unknown kind is ignored, not refused")
+                .outputs,
             Vec::<ClientOutput>::new()
         );
         assert!(session.catalog().contains(7), "the catalog is unchanged");

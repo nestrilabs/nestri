@@ -228,23 +228,27 @@ fn main() -> Result<()> {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let catalog =
+        let snapshot =
             discovery.block_on(nesvideo::v4::fetch_catalog(&ticket, codec, bitrate_kbps))?;
         // The streaming connection must not compete with discovery's worker
         // threads or the host's one-client-at-a-time accept loop.
         drop(discovery);
 
+        // Only a settled catalog with no typed refusal is a list. An early
+        // close or a deadline must not look like a host with no windows.
+        let catalog = nesvideo::v4::catalog_entries(&snapshot)?;
+
         if args.list_windows {
             if catalog.is_empty() {
                 tracing::warn!("the v4 host's window catalog is empty");
             }
-            for info in &catalog {
+            for info in catalog {
                 println!("{}", nesvideo::v4::window_line(info));
             }
             return Ok(());
         }
 
-        let chosen = nesvideo::v4::choose_window(&catalog, args.window);
+        let chosen = nesvideo::v4::choose_window(catalog, args.window);
         if let Some(requested) = args.window
             && chosen.is_none()
         {

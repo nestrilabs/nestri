@@ -20,17 +20,16 @@ use std::collections::VecDeque;
 use anyhow::Context;
 use iroh::Endpoint;
 use iroh::endpoint::{Connection, ConnectionError, ReadError, RecvStream, SendStream, presets};
-use nesprotocol::v4::control::{ClientProfile, ControlMessage, DecodedControl};
+use nesprotocol::v4::control::{ClientProfile, ControlMessage};
 use nesprotocol::v4::ids::{StreamId, WindowId};
 use nesprotocol::v4::media::MediaHeader;
 use nesprotocol::v4::wire::{
-    MAX_CONTROL_FRAME_LEN, decode_control_frame, decode_envelope, encode_control_frame,
-    encode_envelope,
+    MAX_CONTROL_FRAME_LEN, decode_control_frame, encode_control_frame, encode_envelope,
 };
 use nesprotocol::v4::{ALPN_V4, WireError};
 use tokio::sync::mpsc;
 
-use super::session::{ClientError, ClientInput, ClientOutput, ClientSession};
+use super::session::{ClientError, ClientInput, ClientOutput, ClientSession, SessionOutcome};
 use crate::ticket::NestriTicket;
 
 /// How many whole control frames may wait for the writer before a caller's
@@ -312,9 +311,9 @@ impl V4Client {
                 datagram = connection.read_datagram() => {
                     match datagram {
                         Ok(datagram) => {
-                            let outputs =
+                            let outcome =
                                 session.handle(ClientInput::MediaDatagram(datagram.to_vec()))?;
-                            let (_, media) = partition_outputs(outputs);
+                            let (_, media) = partition_outputs(outcome.outputs);
                             debug_assert!(
                                 media.len() <= 1,
                                 "one datagram carries at most one media output"
@@ -393,38 +392,16 @@ fn frame_for(message: &ControlMessage) -> Result<Vec<u8>, WireError> {
 /// prefix still on (the session would read it as envelope bytes) or with it
 /// already stripped (the decoder would read envelope bytes as a length).
 ///
-/// The second return value is the catalog change the frame carried, if it
-/// carried one. It is decoded after the session accepted the frame, so a
-/// malformed message is an error rather than an event; a non-catalog message
-/// returns `None`.
+/// The session returns the catalog message it actually applied, so the event
+/// `next` hands back is exactly the state change that happened: there is no
+/// second decode that could disagree with it.
 fn accept_control_frame(
     session: &mut ClientSession,
     frame: &[u8],
-) -> Result<(Vec<ClientOutput>, Option<ControlMessage>), ClientError> {
+) -> Result<SessionOutcome, ClientError> {
     let (envelope, consumed) = decode_control_frame(frame)?;
     debug_assert_eq!(consumed, frame.len(), "a whole frame was handed over");
-    let outputs = session.handle(ClientInput::ControlBytes(envelope.to_vec()))?;
-    let catalog = catalog_message(envelope);
-    Ok((outputs, catalog))
-}
-
-/// The catalog message in one envelope, if it is a catalog message at all.
-///
-/// The four window-catalog kinds are the only control the presentation needs to
-/// see as an event. Decoding here repeats what the session does, but it happens
-/// once per control frame and gives `next` a value it can hand back without
-/// changing the session's `ClientOutput` contract.
-fn catalog_message(envelope: &[u8]) -> Option<ControlMessage> {
-    let envelope = decode_envelope(envelope).ok()?;
-    match ControlMessage::decode(&envelope).ok()? {
-        DecodedControl::Message(
-            message @ (ControlMessage::WindowOpened(_)
-            | ControlMessage::WindowChanged(_)
-            | ControlMessage::WindowClosed(_)
-            | ControlMessage::PrimaryChanged(_)),
-        ) => Some(message),
-        _ => None,
-    }
+    session.handle(ClientInput::ControlBytes(envelope.to_vec()))
 }
 
 /// Drain every complete control frame from `buffer`, leaving a partial tail.
@@ -539,10 +516,10 @@ async fn step_control(
 ) -> anyhow::Result<Option<V4Event>> {
     match item {
         ControlItem::Frame(frame) => {
-            let (outputs, catalog) = accept_control_frame(session, &frame)?;
-            let (control, media) = partition_outputs(outputs);
+            let outcome = accept_control_frame(session, &frame)?;
+            let (control, media) = partition_outputs(outcome.outputs);
             pending.extend(media);
-            if let Some(message) = catalog {
+            if let Some(message) = outcome.catalog {
                 pending.push_back(V4Event::Catalog(message));
             }
             enqueue_control(control_tx, control).await?;
@@ -596,8 +573,8 @@ async fn finish_clean_close(
     loop {
         match control_rx.recv().await {
             Some(ControlItem::Frame(frame)) => {
-                let (outputs, catalog) = accept_control_frame(session, &frame)?;
-                let (control, media) = partition_outputs(outputs);
+                let outcome = accept_control_frame(session, &frame)?;
+                let (control, media) = partition_outputs(outcome.outputs);
                 if !control.is_empty() {
                     tracing::debug!(
                         messages = control.len(),
@@ -605,7 +582,7 @@ async fn finish_clean_close(
                     );
                 }
                 pending.extend(media);
-                if let Some(message) = catalog {
+                if let Some(message) = outcome.catalog {
                     pending.push_back(V4Event::Catalog(message));
                 }
             }
@@ -834,6 +811,7 @@ mod tests {
         session
             .handle(ClientInput::ControlBytes(bytes))
             .expect("a known control message is accepted")
+            .outputs
     }
 
     /// Feed one host control message and insist it is metadata only.
@@ -849,7 +827,8 @@ mod tests {
     fn media_events(session: &mut ClientSession, datagram: Vec<u8>) -> Vec<V4Event> {
         let outputs = session
             .handle(ClientInput::MediaDatagram(datagram))
-            .expect("a well-formed datagram never ends the session");
+            .expect("a well-formed datagram never ends the session")
+            .outputs;
         partition_outputs(outputs).1
     }
 
@@ -1121,7 +1100,7 @@ mod tests {
         assert!(
             accept_control_frame(&mut unselected, &frame)
                 .expect("a whole frame is accepted")
-                .0
+                .outputs
                 .is_empty(),
             "catalog metadata alone emits no control"
         );
@@ -1135,7 +1114,7 @@ mod tests {
         assert_eq!(
             accept_control_frame(&mut selected, &frame)
                 .expect("a whole frame is accepted")
-                .0,
+                .outputs,
             vec![ClientOutput::Subscribe {
                 window: 7,
                 profile: profile(),
