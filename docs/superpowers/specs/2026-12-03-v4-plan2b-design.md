@@ -89,8 +89,10 @@ catalog is the authority for:
 - role (`Regular`/`Dialog`/`Popup`), logical size, focused, fullscreen.
 - `primary`: focus-derived hint; the host may change it without reconnecting.
 - `sources`: `COMPOSITOR` in 2B1; `COMPOSITOR | LAYER` only in 2B2.
-- `has_overlays`: true when the window has subsurfaces, popups or a separate
-  GUI surface tree. Such a window is not eligible for layer fallback.
+- `has_overlays`: true when the window has mapped subsurfaces in 2B1. Popup
+  tracking is 2B2; nescope does not register a `PopupManager` yet, so 2B1 must
+  not claim popup overlay detection. X11 override-redirect windows are separate
+  uncatalogued windows in 2B1.
 
 The host must not auto-subscribe catalog entries. Opening `nesvideo --v4`
 without `--window` selects the primary hint; an explicit `--window <id>` wins.
