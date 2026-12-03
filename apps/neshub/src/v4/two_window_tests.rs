@@ -485,18 +485,34 @@ async fn measure_window(ticket: &NestriTicket, info: &WindowInfo) -> Measured {
 // The live compositor
 // ---------------------------------------------------------------------------
 
-/// Two GPU clients, so both windows commit DMA-BUFs.
+/// The two GPU clients, so both windows commit DMA-BUFs.
 ///
 /// `vkcube` twice rather than `foot`: foot presents through `wl_shm`, and 2B1
 /// exports compositor DMA-BUFs only, so a foot window is catalogued but has no
 /// `COMPOSITOR` source. The acceptance doc records that finding; the streaming
 /// proof needs two real buffers.
-const TWO_CUBES: &str = "vkcube --wsi wayland --width 800 --height 600 & \
-                         vkcube --wsi wayland --width 640 --height 480 & wait";
+///
+/// The test launches them itself, after nescope's socket exists, rather than as
+/// nescope's `-- command`: nescope puts its command in a *new* process group of
+/// its own (`game_pgid = child pid`), so a group signal aimed at nescope does
+/// not reach the clients. Each client gets its own group here and is signalled
+/// and reaped by pid.
+const CLIENTS: [(&str, [&str; 6]); 2] = [
+    (
+        "vkcube-a",
+        ["--wsi", "wayland", "--width", "800", "--height", "600"],
+    ),
+    (
+        "vkcube-b",
+        ["--wsi", "wayland", "--width", "640", "--height", "480"],
+    ),
+];
 
-/// A real `nescope` process with two real Wayland clients under it.
+/// A real `nescope` compositor and the two real Wayland clients on its socket.
 struct LiveCompositor {
-    child: Child,
+    compositor: Child,
+    /// One `(name, child)` per client, each started in its own process group.
+    clients: Vec<(&'static str, Child)>,
     runtime_dir: PathBuf,
     socket_name: String,
     log: PathBuf,
@@ -526,6 +542,8 @@ impl LiveCompositor {
         let log_path = scratch.join("nescope.log");
         let log = std::fs::File::create(&log_path)?;
 
+        // A plain compositor: no `-- command`. The test starts the clients
+        // itself once the Wayland socket exists, so cleanup owns them.
         let mut command = Command::new(nescope);
         command
             .arg("--socket")
@@ -541,18 +559,43 @@ impl LiveCompositor {
         if Path::new("/dev/dri/renderD128").exists() {
             command.args(["--render-device", "/dev/dri/renderD128"]);
         }
-        command.arg("--").arg("sh").arg("-c").arg(TWO_CUBES);
-        // Its own process group, so the Drop below can signal the compositor
-        // and every client it started even if the direct child is already gone.
+        // Its own group, so Drop can signal the compositor even if the direct
+        // child has already been reaped.
         command.process_group(0);
 
-        let child = command.spawn()?;
+        let compositor = command.spawn()?;
         Ok(Self {
-            child,
+            compositor,
+            clients: Vec::new(),
             runtime_dir,
             socket_name,
             log: log_path,
         })
+    }
+
+    /// Start the two clients against the compositor's Wayland socket.
+    ///
+    /// Must run after [`Self::wait_ready`]: a client that beats the socket
+    /// would fail its own connect and exit before the catalog sees it.
+    fn start_clients(&mut self) -> io::Result<()> {
+        for (name, args) in CLIENTS {
+            let client_log = self.log.with_file_name(format!("{name}.log"));
+            let log = std::fs::File::create(&client_log)?;
+            let mut command = Command::new("vkcube");
+            command
+                .args(args)
+                .env("XDG_RUNTIME_DIR", &self.runtime_dir)
+                .env("WAYLAND_DISPLAY", &self.socket_name)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log.try_clone()?))
+                .stderr(Stdio::from(log));
+            // Each client in its own group: nescope's group is not the
+            // clients' group, so this is the only signal that reaches them.
+            command.process_group(0);
+            let child = command.spawn()?;
+            self.clients.push((name, child));
+        }
+        Ok(())
     }
 
     fn socket_path(&self) -> PathBuf {
@@ -569,7 +612,7 @@ impl LiveCompositor {
             if self.socket_path().exists() {
                 return Ok(());
             }
-            if let Some(status) = self.child.try_wait()? {
+            if let Some(status) = self.compositor.try_wait()? {
                 return Err(io::Error::other(format!(
                     "nescope exited before creating its socket ({status}); log:\n{}",
                     self.log()
@@ -585,31 +628,92 @@ impl LiveCompositor {
     }
 }
 
-impl Drop for LiveCompositor {
-    fn drop(&mut self) {
-        // The process group is the compositor's own (`process_group(0)`), so a
-        // group signal reaches nescope and every client it started. Signalling
-        // only the child would leave `vkcube` alive when the compositor has
-        // already exited.
-        let group = -(self.child.id() as libc::pid_t);
-        // SAFETY: `group` is the process group this test created.
-        unsafe {
-            libc::kill(group, libc::SIGTERM);
-        }
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            match self.child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(_) => break,
+impl LiveCompositor {
+    /// Signal every process group, reap every child, then SIGKILL what is left.
+    ///
+    /// Idempotent: `Drop` calls it after `shutdown` already did, and the
+    /// children have been reaped by then.
+    fn terminate(&mut self) {
+        let mut groups: Vec<libc::pid_t> = self
+            .clients
+            .iter()
+            .map(|(_, client)| -(client.id() as libc::pid_t))
+            .collect();
+        groups.push(-(self.compositor.id() as libc::pid_t));
+
+        for group in &groups {
+            // SAFETY: each `group` is a process group this test created with
+            // `process_group(0)`.
+            unsafe {
+                libc::kill(*group, libc::SIGTERM);
             }
         }
-        // SAFETY: same group; SIGKILL is the fallback for a stuck compositor.
-        unsafe {
-            libc::kill(group, libc::SIGKILL);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let clients_done = self
+                .clients
+                .iter_mut()
+                .all(|(_, client)| matches!(client.try_wait(), Ok(Some(_))));
+            let compositor_done = matches!(self.compositor.try_wait(), Ok(Some(_)));
+            if (clients_done && compositor_done) || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        for group in &groups {
+            // SAFETY: same groups; SIGKILL is the fallback for a stuck process.
+            unsafe {
+                libc::kill(*group, libc::SIGKILL);
+            }
+        }
+        for (_, client) in &mut self.clients {
+            let _ = client.kill();
+            let _ = client.wait();
+        }
+        let _ = self.compositor.kill();
+        let _ = self.compositor.wait();
+    }
+
+    /// Process groups that still exist after [`Self::terminate`].
+    ///
+    /// `kill(-pid, 0)` tests the group, not just the reaped leader, so a
+    /// grandchild left behind is reported too.
+    fn survivors(&self) -> Vec<String> {
+        let mut alive = Vec::new();
+        for (name, client) in &self.clients {
+            if group_alive(client.id() as libc::pid_t) {
+                alive.push(format!("{name} ({})", client.id()));
+            }
+        }
+        if group_alive(self.compositor.id() as libc::pid_t) {
+            alive.push(format!("nescope ({})", self.compositor.id()));
+        }
+        alive
+    }
+
+    /// Terminate and consume, returning anything that survived `Drop`.
+    fn shutdown(mut self) -> Vec<String> {
+        self.terminate();
+        let survivors = self.survivors();
+        drop(self);
+        survivors
+    }
+}
+
+/// Whether the process group led by `pid` still has a member.
+fn group_alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only checks existence and permission; it sends nothing.
+    let result = unsafe { libc::kill(-pid, 0) };
+    if result == 0 {
+        return true;
+    }
+    // EPERM means the group exists but is not ours to signal.
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+impl Drop for LiveCompositor {
+    fn drop(&mut self) {
+        self.terminate();
         let _ = std::fs::remove_dir_all(&self.runtime_dir);
     }
 }
@@ -890,7 +994,12 @@ async fn two_windows_are_catalogued_and_one_is_subscribed() {
     let host = spawn_host(endpoint, Arc::clone(&server), Some(tap_tx), importer);
 
     let mut live = LiveCompositor::start(&scratch.path).expect("nescope starts");
-    live.wait_ready().await.expect("nescope creates its socket");
+    live.wait_ready()
+        .await
+        .expect("nescope creates its Wayland socket");
+    // The clients start only against a live socket, in their own process
+    // groups, so this test - not nescope's `-- command` - owns their cleanup.
+    live.start_clients().expect("the vkcube clients start");
 
     let catalog = two_capturable_windows(&ticket).await;
     assert!(
@@ -1055,7 +1164,11 @@ async fn two_windows_are_catalogued_and_one_is_subscribed() {
     );
 
     host.shutdown().await;
-    drop(live);
+    let survivors = live.shutdown();
+    assert!(
+        survivors.is_empty(),
+        "process group(s) survived Drop: {survivors:?}"
+    );
 }
 
 /// An unsignalled fence holds the frame out of the encoder until it signals.

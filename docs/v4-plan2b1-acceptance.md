@@ -239,16 +239,25 @@ cargo test -p neshub v4::two_window_tests -- --ignored --nocapture --test-thread
 
 ```
 two-window acceptance: nescope binary /.../target/debug/nescope
-two-window acceptance: ids 1 (1280x720), 2 (1280x720); frames [1, 2, 3, 4, 5, 6] / [1, 2, 3, 4, 5, 6]; fence_passed 14
+two-window acceptance: ids 1 (1280x720), 2 (1280x720); frames [1, 2, 3, 4, 5, 6] / [1, 2, 3, 4, 5, 6]; fence_passed 13
 test v4::two_window_tests::two_windows_are_catalogued_and_one_is_subscribed ... ok
-test v4::two_window_tests::an_unsignalled_fence_delays_the_frame_until_it_signals ... ok
-test result: ok. 2 passed; 0 failed
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 183 filtered out; finished in 2.26s
 ```
+
+`--ignored` selects the live test only; the always-runnable fence ordering
+smoke test runs in the default `cargo test -p neshub` (179 passed, 5 ignored).
 
 The live test is `#[ignore]` because it spawns a compositor and GPU clients;
 once selected it does not skip — a missing `nescope`, `vkcube` or render node
 fails it. It logs the exact `nescope` binary it runs and refuses one older than
 `apps/nescope/src`.
+
+The two `vkcube` clients are launched by the test itself, after nescope's
+Wayland socket exists, each in its own process group. They are not nescope's
+`-- command`: nescope places that command in a separate group of its own
+(`game_pgid`), where a signal aimed at nescope's group cannot reach it. On
+shutdown the test SIGTERMs, then SIGKILLs, each client group and nescope's,
+reaps every child, and asserts no process group survives.
 
 ### Test seams
 
@@ -279,7 +288,9 @@ It:
 - asserts that the compositor exported **no** buffer for the second window
   before it was subscribed, and none for the first after that cancel;
 - asserts that each window's sequence advanced past its first frame, which is
-  only possible if every `BufferAck` released nescope's held `wl_buffer`.
+  only possible if every `BufferAck` released nescope's held `wl_buffer`;
+- asserts that no nescope or `vkcube` process group survives the test's
+  shutdown.
 
 ## What is not covered
 

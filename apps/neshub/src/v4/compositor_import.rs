@@ -322,9 +322,9 @@ fn check_descriptors(frame: &BufferFrame, descriptors: usize) -> Result<(), Impo
 /// ack, not the host loop. `POLLERR`/`POLLNVAL`/`POLLHUP` are refusals too: a
 /// fence that cannot be polled says nothing about the buffer being complete.
 ///
-/// Public because the acceptance test proves the ordering with a real pipe
-/// fence: the same function the production importer calls, with a bound the
-/// test can hold unsignalled long enough to observe.
+/// Crate-visible because the ordering tests prove the wait with a real pipe
+/// fence: the same function the production importer calls, with a bound a test
+/// can hold unsignalled long enough to observe.
 pub(crate) fn wait_for_fence(
     fd: &OwnedFd,
     timeout: std::time::Duration,
@@ -669,9 +669,6 @@ fn create_imported_image(
 ) -> Result<ImportedWindow, ImportError> {
     let device = context.device();
 
-    #[cfg(test)]
-    IMAGE_CREATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
     let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
         .drm_format_modifier(plan.modifier)
         .plane_layouts(&plan.layouts);
@@ -711,6 +708,12 @@ fn create_imported_image(
     {
         info = info.push(&mut profile_list);
     }
+
+    // Counted immediately before the call, not at function entry: the counter
+    // answers "was vkCreateImage attempted", which is the claim the fence tests
+    // make. A refusal that returns before this line must not move it.
+    #[cfg(test)]
+    IMAGE_CREATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     // SAFETY: every `pNext` struct above is alive until `create_image` returns.
     let image =
@@ -831,8 +834,8 @@ fn bind_imported_memory(
     Ok(memory)
 }
 
-/// Counts image creations so the refusal test can prove that an unsupported
-/// modifier never reaches `vkCreateImage`.
+/// Counts `vkCreateImage` attempts so the refusal and fence tests can prove
+/// that a refused frame never reaches the creation call.
 #[cfg(test)]
 static IMAGE_CREATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1100,6 +1103,11 @@ mod tests {
 
     #[test]
     fn an_unsupported_modifier_is_refused_before_image_creation() {
+        // The counter is process-global; hold the same lock the GPU tests use
+        // so `--include-ignored` cannot see another test's creation.
+        let _images = IMAGE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let modifier = 0x00FF_0000_0000_0001;
         let frame = frame(drm_format::ARGB8888, modifier, 1);
         let linear = ImportSupport {
