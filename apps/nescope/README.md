@@ -79,7 +79,7 @@ Options:
   --hdr                    Enable HDR protocols
   --socket <NAME>          Wayland socket name [default: nescope-0]
   --input-ipc <PATH>       neshub's input socket [default: /tmp/nestri-input.sock]
-  --window-ipc <PATH>      neshub's window catalog socket [default: /tmp/nestri-window.sock]
+  --window-ipc <PATH>      neshub's window catalog socket [default: $XDG_RUNTIME_DIR/nestri-window.sock, /tmp fallback]
   --screenshot-ipc <PATH>  Serve screenshots here [default: off]
   --render-device <PATH>   GPU to pin the workload to, e.g. /dev/dri/renderD128
   --x-display <N>          XWayland display number [default: 1]
@@ -132,7 +132,7 @@ nescope --screenshot-ipc /tmp/nestri-screenshot.sock -- <program>
 ## Window catalog and compositor buffers (v4 Plan 2B1)
 
 nescope can publish what it is showing to `neshub` over a Unix
-`SOCK_SEQPACKET` socket (`--window-ipc`, default `/tmp/nestri-window.sock`).
+`SOCK_SEQPACKET` socket (`--window-ipc`, default `$XDG_RUNTIME_DIR/nestri-window.sock`; `/tmp/nestri-window.sock` only when the runtime directory is unset).
 nescope dials the hub; a hub that is not listening logs one warning and turns
 catalog publishing off without affecting the compositor.
 

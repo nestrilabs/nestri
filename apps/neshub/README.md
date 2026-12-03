@@ -61,12 +61,12 @@ The default `--v4` host is Plan 2B1: it mirrors `nescope`'s window catalog and
 captures each subscribed window's committed DMA-BUF.
 
 ```bash
-cargo run --bin neshub -- --v4 --relay none --window-ipc /tmp/nestri-window.sock
+cargo run --bin neshub -- --v4 --relay none --window-ipc "$XDG_RUNTIME_DIR/nestri-window.sock"
 ```
 
 | flag | default | meaning |
 | --- | --- | --- |
-| `--window-ipc` | `/tmp/nestri-window.sock` | where nescope dials in to publish its catalog and export buffers |
+| `--window-ipc` | `$XDG_RUNTIME_DIR/nestri-window.sock` (`/tmp` fallback) | where nescope dials in to publish its catalog and export buffers |
 | `--max-encoders` | 8 | pixelforge encoders the process may hold at once; `0` is refused |
 | `--max-bitrate` (`--max-bitrate-kbps`) | 4000 | the stream peak; a profile above it is refused at create, `0` is refused |
 | `--layer-capture` | off | serve the Plan 2A synthetic layer window instead of the compositor catalog |

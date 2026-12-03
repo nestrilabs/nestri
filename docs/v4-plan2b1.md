@@ -17,7 +17,7 @@ The acceptance run and the exact numbers are in
   a window the hub asked for — `BufferFrame` with one fd per plane plus a
   mandatory sync-file fd. It holds the renderer `Buffer` until the hub's
   `BufferAck`, so the compositor cannot reuse pixels an encoder is reading.
-  `--window-ipc` defaults to `/tmp/nestri-window.sock`. A missing hub disables
+  `--window-ipc` defaults to `$XDG_RUNTIME_DIR/nestri-window.sock` (falling back to `/tmp/nestri-window.sock` only when `XDG_RUNTIME_DIR` is unset). A missing hub disables
   catalog publishing and leaves the compositor usable.
 - **neshub** mirrors the catalog into `HostSession`, requests buffers only for
   subscribed windows, imports each frame with
@@ -48,9 +48,9 @@ The acceptance run and the exact numbers are in
 
 ```sh
 cargo build -p nescope -p neshub -p nesvideo
-./target/debug/neshub --v4 --relay none --window-ipc /tmp/nestri-window.sock
+./target/debug/neshub --v4 --relay none --window-ipc "$XDG_RUNTIME_DIR/nestri-window.sock"
 ./target/debug/nescope --socket nescope-0 --width 1920 --height 1080 \
-  --window-ipc /tmp/nestri-window.sock --render-device /dev/dri/renderD128
+  --window-ipc "$XDG_RUNTIME_DIR/nestri-window.sock" --render-device /dev/dri/renderD128
 # start the game/desktop clients against WAYLAND_DISPLAY=nescope-0
 ./target/debug/nesvideo --v4 --ticket "$TICKET" --list-windows
 ./target/debug/nesvideo --v4 --ticket "$TICKET" --window <id> \
