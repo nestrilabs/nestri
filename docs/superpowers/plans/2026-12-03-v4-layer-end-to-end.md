@@ -120,33 +120,37 @@ git commit -m "feat(v4): map layer capture into v4 codec ids"
 - Produces:
 
 ```rust
-pub struct EncodedSlot(/* Arc<Mutex<Option<EncodedFrame>>> */);
+pub struct EncodedSlot(/* Arc<Mutex<Option<(u32, EncodedFrame)>>> */);
 impl EncodedSlot {
     pub fn new() -> Self;
-    pub fn publish(&self, frame: EncodedFrame);
+    pub fn publish(&self, seq: u32, frame: EncodedFrame);
     pub fn clear(&self);
 }
 
-pub struct PreEncodedFactory { /* slots, command sink */ }
+pub struct PreEncodedFactory { /* slots, command sink, capture codec */ }
 impl PreEncodedFactory {
-    pub fn new(window: WindowId, commands: CaptureCommands) -> Self;
+    pub fn new(window: WindowId, codec_id: u16, commands: impl CaptureCommands + 'static) -> Self;
     pub fn slot(&self, window: WindowId) -> Option<EncodedSlot>;
 }
 impl EncoderFactory for PreEncodedFactory { /* create */ }
 
 pub trait CaptureCommands: Send {
-    fn request_keyframe(&self);
-    fn set_bitrate_kbps(&self, kbps: u32);
+    fn request_keyframe(&self) -> Result<(), EncodeError>;
+    fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError>;
 }
 ```
 
-`PreEncodedFactory::create` refuses a profile whose `codec_id` does not match the capture codec; the factory stores the capture codec at construction.
+`PreEncodedFactory::create` refuses a profile whose `codec_id` does not match the capture codec, and always refuses PyroWave in 2A. The factory stores the capture codec and command sink at construction. `EncodedSlotEncoder` holds an `awaiting_keyframe` flag: it returns no packets until the first keyframe after creation or a keyframe request.
 
 - [ ] **Step 1: Write failing tests**
 
 ```rust
 #[test]
 fn a_published_frame_is_returned_by_the_session_encoder()
+#[test]
+fn a_stale_slot_frame_is_not_returned_for_a_newer_capture_event()
+#[test]
+fn a_delta_is_not_returned_before_a_keyframe()
 #[test]
 fn a_profile_with_the_wrong_codec_is_refused()
 #[test]
@@ -155,6 +159,8 @@ fn a_pyrowave_profile_is_refused_until_v4_pyrowave_exists()
 fn a_bitrate_change_reaches_only_the_command_sink()
 #[test]
 fn a_keyframe_request_reaches_only_the_command_sink()
+#[test]
+fn a_dropped_command_is_reported_not_swallowed()
 ```
 
 - [ ] **Step 2: Run the tests**
@@ -164,7 +170,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-`EncodedSlotEncoder::encode` clones the slot's `EncodedFrame` and returns it; if empty, return `EncodeError::Failed`. `set_bitrate_kbps` calls the sink and does not mutate the frame. `request_keyframe` calls the sink. Do not block the host loop on the command socket; the sink is a `std::sync::mpsc::Sender` or a non-blocking Unix datagram sender. Before this adapter consumes `parse_capture`, tighten the parser: require `datagram.len() == IPC_HEADER_LEN + payload_len`, reject an empty payload and zero width/height, and add tests for a trailing byte and a header-only frame.
+`EncodedSlotEncoder::encode` clones the slot's `(seq, EncodedFrame)` only when `frame.seq` matches; on a mismatch it returns `Ok(Vec::new())` rather than the wrong frame. An empty/cleared slot also returns `Ok(Vec::new())` so a capture gap does not retire the session. `awaiting_keyframe` starts true; a non-keyframe returns `Ok(Vec::new())` until a keyframe arrives; `request_keyframe` sets it true. `set_bitrate_kbps` calls the sink and does not mutate the frame. `request_keyframe` calls the sink. Do not block the host loop on the command socket; the sink is a `std::sync::mpsc::Sender` or a non-blocking Unix datagram sender, and a rejected send returns `EncodeError::Failed`. Before this adapter consumes `parse_capture`, tighten the parser: require `datagram.len() == IPC_HEADER_LEN + payload_len`, reject an empty payload and zero width/height, use checked arithmetic, and add tests for a trailing byte, a header-only frame, and a near-`u32::MAX` declared length.
 
 - [ ] **Step 4: Run the tests**
 
@@ -210,7 +216,7 @@ impl V4Host {
 }
 pub enum V4Event {
     Control { client: ClientId, bytes: Vec<u8> },
-    Frame(CapturedFrame),
+    Frame { captured: CapturedFrame, encoded: EncodedFrame },
     ClientGone(ClientId),
 }
 pub enum V4Output {
@@ -247,7 +253,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-`V4Host::new` opens the synthetic `WindowInfo` in `HostSession` and stores the catalog. `Control` decodes an `Envelope`, calls `decode_control_message`, ignores `DecodedControl::Unknown`, and feeds `HostInput::Control`. Encode every `HostOutput::Control` with `encode_control_message` then `encode_envelope`; encode `HostOutput::Video` as the already-built datagram. `Frame` calls `HostInput::Frame`. `ClientGone` calls `HostInput::ClientGone`. Never put media bytes in a control output. `V4Server::run` accepts one `ALPN_V4` connection, opens its bidi control stream, forwards incoming envelopes to the event loop as `V4Event::Control`, and writes `V4Output::Control`/`Video` back on the same connection.
+`V4Host::new` opens the synthetic `WindowInfo` in `HostSession`, obtains the window's `EncodedSlot`, and stores the catalog. `Control` decodes an `Envelope`, calls `decode_control_message`, ignores `DecodedControl::Unknown`, and feeds `HostInput::Control`. Encode every `HostOutput::Control` with `encode_control_message` then `encode_envelope`; encode `HostOutput::Video` as the already-built datagram. `Frame { captured, encoded }` publishes `encoded` into the slot with `captured.seq` and immediately calls `HostInput::Frame(captured)` in the same task, so the slot cannot be overwritten between event and encode. `ClientGone` calls `HostInput::ClientGone`. Never put media bytes in a control output. `V4Server::run` accepts one `ALPN_V4` connection, opens its bidi control stream, forwards incoming envelopes to the event loop as `V4Event::Control`, and writes `V4Output::Control`/`Video` back on the same connection.
 
 - [ ] **Step 4: Run the tests**
 
@@ -276,9 +282,9 @@ git commit -m "feat(v4): host control and synthetic window catalog"
 - Produces:
 
 ```rust
-pub struct CaptureLoop { /* socket, slot, host event sender */ }
+pub struct CaptureLoop { /* socket, host event sender */ }
 impl CaptureLoop {
-    pub fn new(video_ipc: PathBuf, slot: EncodedSlot, events: mpsc::Sender<V4Event>) -> Self;
+    pub fn new(video_ipc: PathBuf, events: mpsc::Sender<V4Event>) -> Self;
     pub async fn run(self) -> anyhow::Result<()>;
 }
 
@@ -291,6 +297,8 @@ impl CaptureCommands for DatagramCommands { /* send v2 commands */ }
 ```rust
 #[test]
 fn a_capture_datagram_publishes_a_keyframe_to_the_slot()
+#[test]
+fn a_multi_mtu_capture_is_split_into_bounded_payloads()
 #[test]
 fn a_bitrate_command_encodes_the_v2_settings_datagram()
 #[test]
@@ -306,7 +314,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-Read Unix datagrams from `NESCAPTURE_IPC_PATH` (default `/tmp/nestri-video.sock`). For each valid frame, publish `EncodedFrame { data: vec![capture.data], keyframe: capture.keyframe }` into the window slot, then send `V4Event::Frame(CapturedFrame { window: 1, seq: capture.seq, width, height, sent_us, bytes: Vec::new() })` to the host task. `DatagramCommands` binds/connects to `/tmp/nescapture-cmd.sock` and sends `[MSG_IDR_REQUEST]` or a `MSG_ENCODE_SETTINGS` bitrate command. Drop malformed datagrams and increment a counter; do not emit media.
+Read Unix datagrams from `NESCAPTURE_IPC_PATH` (default `/tmp/nestri-video.sock`). For each valid frame, split `capture.data` into chunks of `1200 - nesprotocol::v4::media::MEDIA_HEADER_LEN` bytes (1176), build `EncodedFrame { data: chunks, keyframe: capture.keyframe }`, and send `V4Event::Frame { captured: CapturedFrame { window: 1, seq: capture.seq, width, height, sent_us, bytes: Vec::new() }, encoded }` to the host task. The host publishes and encodes in one task, so there is no slot race. `DatagramCommands` binds/connects to `/tmp/nescapture-cmd.sock` and sends `[MSG_IDR_REQUEST]` or a `MSG_ENCODE_SETTINGS` bitrate command. Drop malformed datagrams and increment a counter; do not emit media.
 
 - [ ] **Step 4: Run the tests**
 
