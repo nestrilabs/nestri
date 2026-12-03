@@ -12,9 +12,11 @@
 //! where a message starts and ends.
 
 pub mod audio;
+pub mod clock;
 pub mod fec;
 pub mod ids;
 pub mod media;
+pub mod report;
 pub mod wire;
 
 pub use ids::{ClientId, SessionId, StreamId, WIRE_VERSION, WindowId};
@@ -159,6 +161,30 @@ pub enum WireError {
         len: usize,
         expected: usize,
     },
+
+    /// A receiver report with no samples. A report is evidence, and one with
+    /// no measurements is not evidence of anything; acting on it would be
+    /// acting on nothing.
+    #[error("a receiver report must carry at least one stream sample")]
+    EmptyReceiverReport,
+
+    /// A required receiver-report field did not arrive.
+    #[error("receiver report is missing the {field} field")]
+    MissingReportField { field: &'static str },
+
+    /// A fixed-width receiver-report field arrived with the wrong width.
+    #[error("receiver report {field} is {len} bytes; expected {expected}")]
+    BadReportFieldLength {
+        field: &'static str,
+        len: usize,
+        expected: usize,
+    },
+
+    /// A clock probe that is not the fixed 40-byte value. A probe is four
+    /// timestamps and a nonce with no length field of its own: a short one is
+    /// a different message, not a probe with fewer timestamps.
+    #[error("clock probe is {len} bytes; the value is {expected}")]
+    BadClockProbeLength { len: usize, expected: usize },
 
     /// A nested audio descriptor body is longer than one TLV can carry.
     #[error("nested audio descriptor is {len} bytes; a TLV value holds at most {max}")]
