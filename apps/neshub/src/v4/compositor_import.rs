@@ -16,9 +16,9 @@
 //!
 //! # The sync fd is not imported
 //!
-//! A sync_file is a readiness fence, not memory. It travels with the frame so
-//! the encoder worker can wait on it before reading the image; it is not part
-//! of the Vulkan import and this module does not consume it. Every frame on the
+//! A sync_file is a readiness fence, not memory. It travels with the frame and
+//! this module polls it, with a bounded timeout, before creating any image; it
+//! is not part of the Vulkan import and is not consumed. Every frame on the
 //! wire has one (see the window IPC's descriptor rule), and a short descriptor
 //! list is refused here rather than silently imported unfenced.
 //!
@@ -215,28 +215,53 @@ pub enum ImportError {
     #[error("no memory type can be both imported from the DMA-BUF and used by the image")]
     NoMemoryType,
 
+    /// The frame's sync fd did not signal within the bounded wait.
+    ///
+    /// The buffer may still be in flight, so importing it would let an encoder
+    /// read pixels the compositor is writing. Refused before any image exists;
+    /// the frame is dropped and its buffer acknowledged.
+    #[error("the frame's sync fence did not signal within {timeout_ms} ms")]
+    FenceTimeout {
+        /// How long the importer waited, in milliseconds.
+        timeout_ms: u64,
+    },
+
     /// A Vulkan call failed. The string names the call, not a window: the
     /// caller logs it once per window and modifier.
     #[error("{call} failed: {error}")]
     Vulkan { call: &'static str, error: String },
 }
 
+/// How long a frame's sync fence may take to signal before the frame is
+/// refused.
+///
+/// The compositor exports the fence for a committed buffer, so a healthy one
+/// signals almost immediately; 100 ms is long enough for a GPU to finish the
+/// preceding frame and short enough that a stuck fence does not stall the host
+/// loop behind it. A frame that misses this is dropped (and acked), never
+/// imported unfenced.
+pub const FENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Import a compositor window's DMA-BUF as an image an encoder can read.
 ///
 /// `fds` is the wire's descriptor list: one descriptor per plane, in the
 /// frame's plane order, then exactly one sync fd. The sync fd is a fence, not
-/// memory, so it is counted and left for the caller to wait on; it is neither
-/// imported nor closed here.
+/// memory: it is waited on here, with [`FENCE_TIMEOUT`], before a single
+/// Vulkan object is created, and it is neither imported nor closed.
 ///
-/// The image is created only after the device has confirmed that this exact
-/// fourcc, modifier and usage are importable. A device that says no gets a
-/// typed [`ImportError`], never a half-created image.
+/// The image is created only after the fence has signalled and the device has
+/// confirmed that this exact fourcc, modifier and usage are importable. A
+/// fence that does not signal, or a device that says no, gets a typed
+/// [`ImportError`], never a half-created image.
 pub fn import_window_frame(
     context: &VideoContext,
     frame: &BufferFrame,
     fds: &[OwnedFd],
 ) -> Result<ImportedWindow, ImportError> {
     check_descriptors(frame, fds.len())?;
+    // The fence comes before everything else: a buffer the compositor may
+    // still be writing is not a source, and no image may be made for it.
+    wait_for_fence(fds.last().expect("checked descriptors"), FENCE_TIMEOUT)?;
     let format = format_for_fourcc(frame.fourcc).ok_or(ImportError::UnknownFourcc {
         fourcc: frame.fourcc,
     })?;
@@ -284,6 +309,46 @@ fn check_descriptors(frame: &BufferFrame, descriptors: usize) -> Result<(), Impo
         return Err(ImportError::ExtraDescriptors {
             planes,
             fds: descriptors,
+        });
+    }
+    Ok(())
+}
+
+/// Wait for one frame's sync fence to signal, or refuse the frame.
+///
+/// A sync_file becomes readable when the work that produced the buffer has
+/// finished; polling it is the only read-side synchronization 2B1 has. The wait
+/// is bounded so a fence that is never signalled costs one dropped frame and an
+/// ack, not the host loop. `POLLERR`/`POLLNVAL`/`POLLHUP` are refusals too: a
+/// fence that cannot be polled says nothing about the buffer being complete.
+fn wait_for_fence(fd: &OwnedFd, timeout: std::time::Duration) -> Result<(), ImportError> {
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+    // SAFETY: one valid `pollfd` for the duration of the call; `poll` does not
+    // retain the pointer.
+    let result = unsafe { libc::poll(&mut poll, 1, millis) };
+    if result == 0 {
+        return Err(ImportError::FenceTimeout {
+            timeout_ms: timeout.as_millis() as u64,
+        });
+    }
+    if result < 0 {
+        return Err(ImportError::Vulkan {
+            call: "poll(sync fd)",
+            error: std::io::Error::last_os_error().to_string(),
+        });
+    }
+    // A sync_file is readable once it has signalled. `POLLIN` is that signal;
+    // `POLLHUP` alone (a closed pipe with no data) says nothing about the
+    // buffer being complete, and is a refusal.
+    if poll.revents & libc::POLLIN == 0 {
+        return Err(ImportError::Vulkan {
+            call: "poll(sync fd)",
+            error: format!("the fence reported revents {:#x}", poll.revents),
         });
     }
     Ok(())
@@ -818,6 +883,66 @@ mod tests {
             check_descriptors(&frame, 2),
             Ok(()),
             "one plane fd and one sync fd"
+        );
+    }
+
+    #[test]
+    fn an_unsignalled_fence_refuses_before_the_image_is_used() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let (reader, mut writer) = std::io::pipe().expect("a pipe stands in for a sync fd");
+        let fence = OwnedFd::from(reader);
+
+        // Nothing has signalled it: the wait times out with a typed refusal.
+        assert_eq!(
+            wait_for_fence(&fence, Duration::from_millis(20)),
+            Err(ImportError::FenceTimeout { timeout_ms: 20 }),
+            "an unsignalled fence must not be treated as complete"
+        );
+
+        // A write is the pipe's signal; the wait then succeeds. A delayed
+        // signal must also succeed (the timeout is on the wait, not the pipe).
+        writer.write_all(&[1]).expect("signal the fence");
+        assert_eq!(wait_for_fence(&fence, Duration::from_secs(1)), Ok(()));
+
+        let (reader, mut writer) = std::io::pipe().expect("a second pipe");
+        let delayed = OwnedFd::from(reader);
+        let started = Instant::now();
+        let signal = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            writer.write_all(&[1]).expect("signal the delayed fence");
+        });
+        assert_eq!(wait_for_fence(&delayed, Duration::from_secs(1)), Ok(()));
+        assert!(
+            started.elapsed() >= Duration::from_millis(20),
+            "the wait followed the fence instead of accepting it immediately"
+        );
+        signal.join().expect("the signaller ran");
+    }
+
+    /// The production entry point refuses an unsignalled fence before it looks
+    /// at the plane or the device: a real `VideoContext` is present, but the
+    /// frame's plane fd is not even a DMA-BUF, so reaching Vulkan would fail
+    /// differently. The fence timeout is the only possible answer.
+    #[test]
+    #[ignore = "needs the host GPU for a VideoContext"]
+    fn an_unsignalled_fence_refuses_the_import_before_vulkan() {
+        let context = pixelforge::VideoContextBuilder::new()
+            .app_name("neshub-fence-test")
+            .build()
+            .expect("a Vulkan device");
+        let frame = frame(drm_format::ARGB8888, DRM_FORMAT_MOD_LINEAR, 1);
+        let plane = OwnedFd::from(std::fs::File::open("/dev/null").expect("a descriptor"));
+        let (reader, _writer) = std::io::pipe().expect("a pipe stands in for a sync fd");
+        let fds = vec![plane, OwnedFd::from(reader)];
+
+        assert_eq!(
+            import_window_frame(&context, &frame, &fds).err(),
+            Some(ImportError::FenceTimeout {
+                timeout_ms: FENCE_TIMEOUT.as_millis() as u64
+            }),
+            "an unsignalled fence refuses before any plane or device work"
         );
     }
 

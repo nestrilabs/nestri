@@ -879,8 +879,10 @@ mod tests {
         assert_eq!(host.requested_windows(), vec![7, 8]);
 
         // A subscribed window that loses its compositor source stops being
-        // requested; nescope would export nothing for it anyway.
-        host.handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
+        // requested; nescope would export nothing for it anyway. The plan
+        // change is explicit: a source that disappears retires the watching
+        // session rather than leaving it frameless.
+        let outputs = host.handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
             sources: CaptureSources::NONE,
             ..window(8)
         })));
@@ -889,13 +891,23 @@ mod tests {
             vec![7],
             "the source-less window's request is cancelled"
         );
+        assert_eq!(
+            error_codes(&outputs),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "the watching client is told its stream has no source"
+        );
 
-        // Regaining the source requests it again; the subscription never went
-        // away, so the frames resume without a new subscribe.
+        // Regaining the source does not revive the retired subscription: the
+        // client subscribes again, and that request is the one nescope receives.
         let outputs = host.handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
             sources: CaptureSources::COMPOSITOR,
             ..window(8)
         })));
+        assert!(
+            window_messages(&outputs).is_empty(),
+            "no session remains, so regaining the source requests nothing yet"
+        );
+        let outputs = host.handle(control(CLIENT, &subscribe(8)));
         assert_eq!(window_messages(&outputs), vec![WindowIpc::BufferRequest(8)]);
         assert_eq!(host.requested_windows(), vec![7, 8]);
     }

@@ -29,7 +29,7 @@
 //! subscriber — acknowledges; withholding one stalls that window's export
 //! forever.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Duration;
@@ -98,6 +98,15 @@ const WINDOW_IPC_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The application close code for a second client while one is already active.
 const CLOSE_BUSY: u32 = 0x11;
+
+/// How many consecutive compositor frame imports may fail before the window's
+/// sessions are retired.
+///
+/// One failure can be a transient fence or a buffer the device cannot import
+/// yet; three in a row is a window whose source this host cannot encode. The
+/// sessions are retired with `CAPTURE_UNAVAILABLE` and every frame is still
+/// acked, so the compositor is not stalled and the client is told why.
+const IMPORT_FAILURE_LIMIT: u32 = 3;
 
 /// The application close code for a connection that did not speak [`ALPN_V4`].
 ///
@@ -302,6 +311,25 @@ pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     /// would bury the first and only actionable line. The count above keeps the
     /// rate visible.
     import_warned: BTreeSet<(WindowId, u64)>,
+    /// Consecutive import failures per window.
+    ///
+    /// Reset by a successful import. A window whose buffers never import is
+    /// retired after [`IMPORT_FAILURE_LIMIT`], so an unsupported modifier
+    /// cannot leave a session holding an encoder slot over a frozen stream.
+    import_streaks: BTreeMap<WindowId, u32>,
+    /// The last logical size the compositor reported for each window.
+    ///
+    /// nescope's catalog geometry is logical; the catalog this host publishes
+    /// is the committed buffer's pixel size. Keeping the logical size separately
+    /// is what lets a title/focus change update metadata without dragging a
+    /// scaled window's catalog back to its logical size.
+    logical_sizes: BTreeMap<WindowId, (u32, u32)>,
+    /// The last committed buffer size per window, once one has arrived.
+    ///
+    /// This is the pixel size the catalog promises and encoders are made for.
+    /// It is cleared when the logical size changes (the next buffer re-
+    /// establishes it) and when the window closes or the compositor leaves.
+    buffer_sizes: BTreeMap<WindowId, (u32, u32)>,
 }
 
 impl V4Host<ImportedWindow> {
@@ -368,6 +396,9 @@ impl V4Host<ImportedWindow> {
             importer: None,
             import_failures: 0,
             import_warned: BTreeSet::new(),
+            import_streaks: BTreeMap::new(),
+            logical_sizes: BTreeMap::new(),
+            buffer_sizes: BTreeMap::new(),
         }
     }
 }
@@ -421,6 +452,9 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             importer: Some(importer),
             import_failures: 0,
             import_warned: BTreeSet::new(),
+            import_streaks: BTreeMap::new(),
+            logical_sizes: BTreeMap::new(),
+            buffer_sizes: BTreeMap::new(),
         }
     }
 
@@ -550,39 +584,38 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         // wrong one. The record is updated before the frame is handed to any
         // session, so a client that reacts to `WindowChanged` subscribes at the
         // size the next frame will be.
-        //
-        // The store is part of the same authority: an encoder was made for the
-        // picture the store held, so a buffer of another size retires it for
-        // the same reason. The stale frame is dropped too — leaving it would
-        // make the next subscription's profile check refuse against a picture
-        // no session will ever encode.
-        let stored = self
-            .frame_store
-            .as_ref()
-            .and_then(|store| store.picture(window));
-        let size_changed = info.width != frame.width
-            || info.height != frame.height
-            || stored.is_some_and(|picture| {
+        self.buffer_sizes
+            .insert(window, (frame.width, frame.height));
+        if info.width != frame.width || info.height != frame.height {
+            let resized = WindowInfo {
+                width: frame.width,
+                height: frame.height,
+                ..info
+            };
+            outputs.extend(
+                self.host
+                    .window_changed(resized)
+                    .into_iter()
+                    .filter_map(encode_output),
+            );
+        }
+        // A stored picture of another size would make the next subscription's
+        // profile check refuse against a picture no session will encode.
+        if let Some(store) = &self.frame_store
+            && store.picture(window).is_some_and(|picture| {
                 picture.width != frame.width || picture.height != frame.height
-            });
-        if size_changed {
-            if info.width != frame.width || info.height != frame.height {
-                let resized = WindowInfo {
-                    width: frame.width,
-                    height: frame.height,
-                    ..info
-                };
-                outputs.extend(
-                    self.host
-                        .window_changed(resized)
-                        .into_iter()
-                        .filter_map(encode_output),
-                );
-            }
-            if let Some(store) = &self.frame_store {
-                store.remove(window);
-            }
-            let retired = self.host.retire_window(window);
+            })
+        {
+            store.remove(window);
+        }
+        // Sessions are retired by their *negotiated profile* against the buffer,
+        // not by a catalog or store value a prior retire may already have
+        // cleared: a client that re-subscribed at the new size after an earlier
+        // retire keeps its session and receives this frame.
+        let retired = self
+            .host
+            .retire_window_for_picture(window, frame.width, frame.height);
+        if retired > 0 {
             tracing::info!(
                 window,
                 seq,
@@ -646,14 +679,21 @@ impl<F: StoredFrame + 'static> V4Host<F> {
 
         match importer.import(&frame, &fds) {
             Ok(imported) => {
+                self.import_streaks.remove(&window);
                 store.insert(imported);
                 tracing::debug!(window, seq, "imported a compositor frame");
             }
             Err(error) => {
                 self.import_failures += 1;
+                let streak = {
+                    let streak = self.import_streaks.entry(window).or_insert(0);
+                    *streak += 1;
+                    *streak
+                };
                 // One warning per window and modifier: an unsupported buffer
                 // fails on every frame, and the first line is the one that
-                // says why. The count keeps the rate visible.
+                // says why. The total keeps the rate visible without a line
+                // per frame.
                 if self.import_warned.insert((window, frame.modifier)) {
                     tracing::warn!(
                         window,
@@ -664,6 +704,40 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                     );
                 } else {
                     tracing::debug!(window, seq, "compositor frame import failed again: {error}");
+                }
+                if self.import_failures % 100 == 0 {
+                    tracing::info!(
+                        failures = self.import_failures,
+                        window,
+                        streak,
+                        "compositor import failures so far"
+                    );
+                }
+                // A window whose buffers cannot be imported is not a stream:
+                // after a few consecutive failures, retire what is watching it
+                // instead of leaving an encoder slot on a frozen picture. The
+                // frame is still acked below, so the compositor keeps running.
+                if streak >= IMPORT_FAILURE_LIMIT {
+                    let clients = self.clients_watching(window);
+                    let retired = self.host.retire_window(window);
+                    if let Some(store) = &self.frame_store {
+                        store.remove(window);
+                    }
+                    self.buffer_sizes.remove(&window);
+                    self.import_streaks.remove(&window);
+                    for client in clients {
+                        outputs.extend(encode_output(HostOutput::Control {
+                            client,
+                            message: HostError::CaptureUnavailable.into_message(),
+                        }));
+                    }
+                    outputs.extend(self.reconcile_requests());
+                    tracing::warn!(
+                        window,
+                        streak,
+                        retired,
+                        "retiring sessions for a window whose buffers keep failing to import"
+                    );
                 }
                 outputs.push(ack);
                 return outputs;
@@ -733,7 +807,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         }
 
         let outputs: Vec<HostOutput> = match message {
-            WindowIpc::Opened(info) => {
+            WindowIpc::Opened(mut info) => {
                 // A fresh entry is a fresh request opportunity: the compositor
                 // may have just reconnected and a subscription that predates it
                 // must ask again. A repeated `Opened` for an entry already in
@@ -743,13 +817,47 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 if is_new {
                     self.requested.remove(&info.id);
                 }
+                // The catalog entry is the pixel size when a buffer has already
+                // established one; a repeated open must not replace it with the
+                // compositor's logical geometry unless the logical size moved.
+                if self
+                    .logical_sizes
+                    .insert(info.id, (info.width, info.height))
+                    .is_some_and(|previous| previous != (info.width, info.height))
+                {
+                    self.buffer_sizes.remove(&info.id);
+                    if let Some(store) = &self.frame_store {
+                        store.remove(info.id);
+                    }
+                } else if let Some(&(width, height)) = self.buffer_sizes.get(&info.id) {
+                    info.width = width;
+                    info.height = height;
+                }
                 self.compositor_windows.insert(info.id);
                 self.host.window_opened(info)
             }
-            WindowIpc::Changed(info) => {
+            WindowIpc::Changed(mut info) => {
+                // nescope's `Changed` carries logical geometry. The catalog
+                // this host publishes is the buffer's pixel size, so a metadata
+                // change (title, focus) must preserve the known pixel size.
+                // Only a real logical-size change clears it, and the next buffer
+                // establishes the new one.
+                let previous = self.logical_sizes.get(&info.id).copied();
+                let logical_changed = previous != Some((info.width, info.height));
+                self.logical_sizes
+                    .insert(info.id, (info.width, info.height));
+                if logical_changed {
+                    self.buffer_sizes.remove(&info.id);
+                    if let Some(store) = &self.frame_store {
+                        store.remove(info.id);
+                    }
+                } else if let Some(&(width, height)) = self.buffer_sizes.get(&info.id) {
+                    info.width = width;
+                    info.height = height;
+                }
+
                 // A window that gains its compositor source after a session
-                // exists needs a request; one that loses it is cancelled by
-                // the reconcile below. Other field changes are not requests.
+                // exists needs a request; one that loses it is cancelled below.
                 let was_unavailable = self
                     .host
                     .window(info.id)
@@ -757,7 +865,36 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 if was_unavailable && info.sources.intersects(CaptureSources::COMPOSITOR) {
                     self.requested.remove(&info.id);
                 }
-                self.host.window_changed(info)
+
+                // A source that disappeared is not a stream: retire what was
+                // watching it and tell those clients why, rather than leaving a
+                // frameless session holding an encoder slot.
+                let clients = if info.sources.intersects(CaptureSources::COMPOSITOR) {
+                    Vec::new()
+                } else {
+                    let clients = self.clients_watching(info.id);
+                    let retired = self.host.retire_window(info.id);
+                    if let Some(store) = &self.frame_store {
+                        store.remove(info.id);
+                    }
+                    self.buffer_sizes.remove(&info.id);
+                    tracing::info!(
+                        window = info.id,
+                        retired,
+                        clients = clients.len(),
+                        "window lost its compositor source; its sessions are retired"
+                    );
+                    clients
+                };
+
+                let mut outputs = self.host.window_changed(info);
+                for client in clients {
+                    outputs.push(HostOutput::Control {
+                        client,
+                        message: HostError::CaptureUnavailable.into_message(),
+                    });
+                }
+                outputs
             }
             WindowIpc::Closed(window) => {
                 // The compositor has already dropped this window; asking it to
@@ -765,6 +902,10 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 // longer knows. Forget the request here instead.
                 self.requested.remove(&window);
                 self.compositor_windows.remove(&window);
+                self.logical_sizes.remove(&window);
+                self.buffer_sizes.remove(&window);
+                self.import_streaks.remove(&window);
+                self.import_warned.retain(|(id, _)| *id != window);
                 // A frame left in the store belongs to an image nobody can
                 // subscribe to any more; releasing it with the catalog entry
                 // keeps a later window with the same id from reading it.
@@ -802,6 +943,12 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         if let Some(store) = &self.frame_store {
             store.clear();
         }
+        // The next compositor starts a fresh catalog with fresh window ids and
+        // fresh buffers: nothing keyed by the dead session's ids may survive.
+        self.import_warned.clear();
+        self.import_streaks.clear();
+        self.logical_sizes.clear();
+        self.buffer_sizes.clear();
         let windows: Vec<WindowId> = std::mem::take(&mut self.compositor_windows)
             .into_iter()
             .collect();
@@ -822,6 +969,23 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         // cancels is the one that went away.
         self.requested.clear();
         outputs
+    }
+
+    /// The clients that currently hold a session on `window`.
+    ///
+    /// Sorted and deduplicated so a window's watchers are told once each, in a
+    /// stable order, when its source disappears.
+    fn clients_watching(&self, window: WindowId) -> Vec<ClientId> {
+        let mut clients: Vec<ClientId> = self
+            .host
+            .sessions()
+            .iter()
+            .filter(|session| session.window == window)
+            .map(|session| session.client)
+            .collect();
+        clients.sort_unstable();
+        clients.dedup();
+        clients
     }
 
     /// Bring the compositor's request set in line with the accepted sessions.
@@ -1177,6 +1341,21 @@ async fn send_to_compositor(window: Option<&WindowIpcServer>, message: &WindowIp
     }
 }
 
+/// Put every compositor message before any client-facing output.
+///
+/// The ack is what releases nescope's held buffer, and a client's control
+/// write can fail or time out and end the session. Sending the window IPC
+/// messages first means a stalled client cannot swallow an ack for a window
+/// other clients (or a later session) may depend on. The relative order within
+/// each group is kept.
+fn window_messages_first(outputs: Vec<V4Output>) -> Vec<V4Output> {
+    let (mut window, client): (Vec<V4Output>, Vec<V4Output>) = outputs
+        .into_iter()
+        .partition(|output| matches!(output, V4Output::WindowIpc(_)));
+    window.extend(client);
+    window
+}
+
 /// Write every output to the connection. `Some(end)` means the session is over.
 ///
 /// Control and media share this loop, so a control write is bounded: a client
@@ -1190,7 +1369,7 @@ async fn write_outputs<F: StoredFrame + 'static>(
     host: &mut V4Host<F>,
     outputs: Vec<V4Output>,
 ) -> Option<SessionEnd> {
-    for output in outputs {
+    for output in window_messages_first(outputs) {
         match output {
             V4Output::Control { bytes, .. } => {
                 match tokio::time::timeout(CONTROL_STREAM_TIMEOUT, write_control(send, &bytes))
@@ -2945,6 +3124,301 @@ mod tests {
         let outputs = fixture.host.handle(composer_event(1, 3, 1280, 720));
         assert_eq!(videos(&outputs), 1, "the new picture encodes");
         assert_eq!(outputs.last(), Some(&ack(1, 3)));
+    }
+
+    /// Every refusal code one event produced.
+    fn error_codes(outputs: &[V4Output]) -> Vec<u16> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                V4Output::Control { bytes, .. } => match decode(bytes) {
+                    ControlMessage::Error { code, .. } => Some(code),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A frame for a window the catalog never opened is still the compositor's
+    /// buffer: refuse the media, but release the buffer.
+    #[test]
+    fn a_frame_for_an_unknown_window_is_still_acked_without_media() {
+        let mut fixture = frame_host();
+
+        let outputs = fixture.host.handle(composer_event(9, 1, 1920, 1080));
+
+        assert_eq!(outputs, vec![ack(9, 1)]);
+        assert_eq!(videos(&outputs), 0);
+        assert_eq!(
+            fixture.importer.state.imports.load(Ordering::SeqCst),
+            0,
+            "nothing was imported for a window the catalog does not hold"
+        );
+    }
+
+    /// A capture record that names another frame would encode one picture
+    /// under another's timestamp. The buffer is still released.
+    #[test]
+    fn a_capture_record_mismatch_is_acked_without_media() {
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_client(&mut fixture, 1);
+        let mut event = composer_event(1, 7, 1920, 1080);
+        let V4Event::CompositorFrame { captured, .. } = &mut event else {
+            panic!("the event is a compositor frame");
+        };
+        captured.seq = 8;
+
+        let outputs = fixture.host.handle(event);
+
+        assert_eq!(outputs, vec![ack(1, 7)]);
+        assert_eq!(videos(&outputs), 0);
+        assert_eq!(
+            fixture.importer.state.imports.load(Ordering::SeqCst),
+            0,
+            "a mismatched capture record refuses the frame before import"
+        );
+    }
+
+    /// A failed client write ends the session. The ack for a compositor buffer
+    /// is producer traffic and must already have been sent, not swallowed by
+    /// the client-facing output ahead of it.
+    #[test]
+    fn a_failing_client_write_cannot_swallow_the_buffer_ack() {
+        use crate::v4::host::window_messages_first;
+
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_client(&mut fixture, 1);
+        fixture.host.handle(composer_event(1, 1, 1920, 1080));
+
+        // A resize produces a WindowChanged control and a BufferAck together.
+        let outputs = fixture.host.handle(composer_event(1, 2, 1280, 720));
+        assert!(
+            outputs.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(decode(bytes), ControlMessage::WindowChanged(_))
+            )),
+            "the event has a client-facing control write"
+        );
+        assert!(outputs.contains(&ack(1, 2)));
+
+        let mut delivered = Vec::new();
+        let mut client_write_failed = false;
+        for output in window_messages_first(outputs) {
+            match output {
+                V4Output::WindowIpc(message) => delivered.push(message),
+                _ => {
+                    // The first client-facing write fails and the session ends.
+                    client_write_failed = true;
+                    break;
+                }
+            }
+        }
+        assert!(client_write_failed, "the simulated client write failed");
+        assert!(
+            delivered.contains(&WindowIpc::BufferAck { window: 1, seq: 2 }),
+            "the ack reached the compositor before the failing client write"
+        );
+    }
+
+    /// nescope's `Changed` carries logical geometry. A scaled window whose
+    /// title or focus changes must keep the pixel size its buffer established.
+    #[test]
+    fn a_metadata_changed_does_not_overwrite_the_buffer_pixel_size() {
+        let mut fixture = frame_host();
+        // The compositor described a 1280x720 logical window; the client
+        // negotiated the 1920x1080 buffer the window actually commits.
+        open(&mut fixture, 1, 1280, 720);
+        subscribe_client(&mut fixture, 1);
+        let first = fixture.host.handle(composer_event(1, 1, 1920, 1080));
+        assert_eq!(videos(&first), 1);
+        assert_eq!(
+            fixture.host.session_count(),
+            1,
+            "the session's profile matches the buffer, so it was not retired"
+        );
+        assert_eq!(
+            fixture.host.window(1).map(|info| (info.width, info.height)),
+            Some((1920, 1080))
+        );
+
+        let outputs = fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
+                title: "renamed".to_owned(),
+                focused: true,
+                ..catalog_window(1, 1280, 720)
+            })));
+
+        let changed = outputs
+            .iter()
+            .find_map(|output| match output {
+                V4Output::Control { bytes, .. } => match decode(bytes) {
+                    ControlMessage::WindowChanged(info) => Some(info),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the metadata change is broadcast");
+        assert_eq!(
+            (changed.width, changed.height),
+            (1920, 1080),
+            "the logical size did not change, so the pixel size stays in the catalog"
+        );
+        assert_eq!(
+            fixture.host.window(1).map(|info| (info.width, info.height)),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            fixture.host.session_count(),
+            1,
+            "a metadata change does not churn the session"
+        );
+    }
+
+    /// An unmap takes the source away. The session must be retired and its
+    /// client told why, not left holding an encoder slot over no frames.
+    #[test]
+    fn a_source_that_disappears_retires_the_watching_session() {
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_client(&mut fixture, 1);
+        fixture.host.handle(composer_event(1, 1, 1920, 1080));
+        assert_eq!(fixture.host.session_count(), 1);
+
+        let outputs = fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
+                sources: CaptureSources::NONE,
+                ..catalog_window(1, 1920, 1080)
+            })));
+
+        assert_eq!(
+            fixture.host.session_count(),
+            0,
+            "a window with no source has no session"
+        );
+        assert_eq!(
+            error_codes(&outputs),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "the watching client is told its stream has no source"
+        );
+        assert_eq!(
+            fixture.host.window(1).map(|info| info.sources),
+            Some(CaptureSources::NONE)
+        );
+        assert!(fixture.host.requested_windows().is_empty());
+        assert!(
+            fixture.store.picture(1).is_none(),
+            "the unpublishable picture is released"
+        );
+    }
+
+    /// An unsupported buffer fails every time. After a few consecutive
+    /// failures the session is retired with a refusal, while every frame is
+    /// still acked so the compositor keeps running.
+    #[test]
+    fn repeated_import_failures_retire_the_watching_session() {
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_client(&mut fixture, 1);
+        fixture.importer.state.fail.store(true, Ordering::SeqCst);
+
+        for seq in 1..=3 {
+            let outputs = fixture.host.handle(composer_event(1, seq, 1920, 1080));
+            assert_eq!(
+                outputs.last(),
+                Some(&ack(1, seq)),
+                "every failed frame is still acknowledged"
+            );
+            assert_eq!(videos(&outputs), 0);
+            if seq < 3 {
+                assert_eq!(
+                    fixture.host.session_count(),
+                    1,
+                    "one or two failures do not retire the session"
+                );
+            }
+        }
+
+        assert_eq!(fixture.host.session_count(), 0, "three failures retire it");
+        assert_eq!(fixture.host.import_failures(), 3, "each failure is counted");
+        assert!(fixture.host.requested_windows().is_empty());
+        let outputs = fixture.host.handle(composer_event(1, 4, 1920, 1080));
+        assert_eq!(outputs, vec![ack(1, 4)], "later frames are only acked");
+    }
+
+    /// A logical resize can land after a client re-subscribed and before the
+    /// first buffer of the new size. The session made for the old picture must
+    /// still be retired from its profile, then the re-subscribe must succeed.
+    #[test]
+    fn a_resize_between_resubscribe_and_first_buffer_is_not_missed() {
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_client(&mut fixture, 1);
+        fixture.host.handle(composer_event(1, 1, 1920, 1080));
+
+        // The first resize retires the 1920 session and leaves the store empty.
+        fixture.host.handle(composer_event(1, 2, 1280, 720));
+        assert_eq!(fixture.host.session_count(), 0);
+        assert!(fixture.store.picture(1).is_none());
+
+        // The client re-subscribes at 1280 before any 1280 buffer arrives.
+        let again = fixture
+            .host
+            .handle(control(envelope(&ControlMessage::Subscribe {
+                window: 1,
+                profile: profile_at(1280, 720),
+            })));
+        assert!(again.iter().any(|output| matches!(
+            output,
+            V4Output::Control { bytes, .. }
+                if matches!(decode(bytes), ControlMessage::StreamAssigned { .. })
+        )));
+        assert_eq!(fixture.host.session_count(), 1);
+
+        // A logical resize to 1024 lands before the first 1280 buffer. The
+        // catalog follows it; the 1280 session is not silently kept.
+        fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
+                ..catalog_window(1, 1024, 576)
+            })));
+        assert_eq!(
+            fixture.host.window(1).map(|info| (info.width, info.height)),
+            Some((1024, 576))
+        );
+
+        let outputs = fixture.host.handle(composer_event(1, 3, 1024, 576));
+        assert_eq!(
+            fixture.host.session_count(),
+            0,
+            "the 1280 profile is retired against the 1024 buffer"
+        );
+        assert_eq!(videos(&outputs), 0);
+        assert_eq!(outputs.last(), Some(&ack(1, 3)));
+
+        // The client re-subscribes at the picture the buffer actually has.
+        let again = fixture
+            .host
+            .handle(control(envelope(&ControlMessage::Subscribe {
+                window: 1,
+                profile: profile_at(1024, 576),
+            })));
+        assert!(
+            again.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(decode(bytes), ControlMessage::StreamAssigned { .. })
+            )),
+            "the new profile is accepted after the retirement"
+        );
+        let outputs = fixture.host.handle(composer_event(1, 4, 1024, 576));
+        assert_eq!(videos(&outputs), 1, "the new picture encodes");
+        assert_eq!(outputs.last(), Some(&ack(1, 4)));
     }
 
     #[test]

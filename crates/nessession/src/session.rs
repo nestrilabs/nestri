@@ -460,46 +460,52 @@ impl HostSession {
 
     /// Remove every session encoding `window`, without closing the window.
     ///
-    /// Used when the picture a window commits changes size under sessions
-    /// negotiated for the old picture: their encoders were made for that
-    /// picture and cannot silently encode another. The catalog entry stays
-    /// (with its new size), and the `WindowChanged` that reported the size is
-    /// the client's signal to subscribe again.
-    ///
-    /// A client left with no session has its negotiated profile released: the
-    /// profile named the old picture, and the whole point of retiring these
-    /// sessions is that the client subscribes again at the new size. Without
-    /// this, the profile lock in `on_subscribe` would refuse the very
-    /// subscription the retirement asks for.
+    /// Used when a window's source disappears: the catalog entry stays (with
+    /// `sources = NONE`), the clients that were watching are told
+    /// `CAPTURE_UNAVAILABLE` by the caller, and the next subscription is
+    /// refused by the source check until a compositor buffer returns.
     ///
     /// Returns how many sessions were retired.
     pub fn retire_window(&mut self, window: WindowId) -> usize {
-        let dropped: Vec<(SessionId, ClientId)> = self
+        let dropped: Vec<SessionId> = self
             .sessions
             .values()
             .filter(|session| session.window == window)
-            .map(|session| (session.id, session.client))
+            .map(|session| session.id)
             .collect();
         let count = dropped.len();
-        let mut clients: Vec<ClientId> = dropped.iter().map(|(_, client)| *client).collect();
-        clients.sort_unstable();
-        clients.dedup();
-        for (id, _) in dropped {
+        for id in dropped {
             self.remove_session(id);
         }
-        for client in clients {
-            // A client still encoding another window keeps the profile that
-            // session was made under; only a fully idle client may renegotiate.
-            if self
-                .sessions
-                .values()
-                .any(|session| session.client == client)
-            {
-                continue;
-            }
-            if let Some(state) = self.clients.get_mut(&client) {
-                state.profile = None;
-            }
+        count
+    }
+
+    /// Retire the sessions on `window` that were negotiated for another picture.
+    ///
+    /// The decision is each session's own profile against the buffer, not a
+    /// catalog or store value: a session that already re-subscribed at the new
+    /// size must keep receiving frames when the first buffer of that size
+    /// arrives, even if a previous retire left the store empty.
+    ///
+    /// Returns how many sessions were retired.
+    pub fn retire_window_for_picture(
+        &mut self,
+        window: WindowId,
+        width: u32,
+        height: u32,
+    ) -> usize {
+        let dropped: Vec<SessionId> = self
+            .sessions
+            .values()
+            .filter(|session| {
+                session.window == window
+                    && (session.profile.width != width || session.profile.height != height)
+            })
+            .map(|session| session.id)
+            .collect();
+        let count = dropped.len();
+        for id in dropped {
+            self.remove_session(id);
         }
         count
     }
@@ -1040,8 +1046,20 @@ impl HostSession {
 
     fn forget_session(&mut self, client: ClientId, window: WindowId, profile: &ClientProfile) {
         self.keyed.remove(&SessionKey::new(client, window, profile));
-        if let Some(state) = self.clients.get_mut(&client) {
-            state.windows.remove(&window);
+        let Some(state) = self.clients.get_mut(&client) else {
+            return;
+        };
+        state.windows.remove(&window);
+        // A client with no session left has no picture to be locked to. The
+        // profile it negotiated may name a window that has since resized, or an
+        // encode that has since failed; refusing the next subscription with
+        // `PROFILE_LOCKED` would leave the connection permanently unusable.
+        if !self
+            .sessions
+            .values()
+            .any(|session| session.client == client)
+        {
+            state.profile = None;
         }
     }
 
