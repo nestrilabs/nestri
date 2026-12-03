@@ -55,7 +55,7 @@ those, with a new wire and a controller built only from measured data.
     implementation without changing the envelope.
 11. **Scope:** streaming core only. No accounts, fleet management, billing or
     control plane.
-12. **Dependency:** iroh 1.5.0.
+12. **Dependency:** iroh 1.6.0.
 
 ## Goals
 

@@ -58,7 +58,7 @@ png = "0.18"
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 pollster = "1.0"
 base64 = "0.22"
-iroh = "=1.5.0"
+iroh = "=1.6.0"
 reed-solomon-erasure = "6"
 mdns-sd = "0.21"
 cpal = "0.18"

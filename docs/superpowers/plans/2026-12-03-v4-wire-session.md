@@ -6,7 +6,7 @@
 
 **Architecture:** A new `nesprotocol::v4` module owns IDs, the TLV envelope, control messages, media headers, audio descriptors, Reed-Solomon FEC, reports and clock probes. A new `nessession` crate owns the host-side window catalog, subscriptions and one encode session per `(client, window, codec, profile)`. `nesclient::v4` owns the matching client state. The loopback test drives both through encoded bytes.
 
-**Tech Stack:** Rust 2024, tokio, iroh 1.5.0, `reed-solomon-erasure`, `bytes`.
+**Tech Stack:** Rust 2024, tokio, iroh 1.6.0, `reed-solomon-erasure`, `bytes`.
 
 **Spec:** `docs/superpowers/specs/2026-12-03-v4-streaming-core-design.md`
 
@@ -42,18 +42,18 @@
 - Test: existing workspace tests
 
 **Interfaces:**
-- Produces: workspace `iroh = "=1.5.0"`, `reed-solomon-erasure = "6"`.
+- Produces: workspace `iroh = "=1.6.0"`, `reed-solomon-erasure = "6"`.
 
 - [x] **Step 1: Change the pins**
 
-`Cargo.toml`: set `iroh = "=1.5.0"`, add `reed-solomon-erasure = "6"`.
+`Cargo.toml`: set `iroh = "=1.6.0"`, add `reed-solomon-erasure = "6"`.
 `apps/neshub/Cargo.toml`: use `iroh.workspace = true`.
 `crates/nesprotocol/Cargo.toml`: add `reed-solomon-erasure.workspace = true`.
 
 - [x] **Step 2: Check the workspace**
 
 Run: `cargo check --workspace`
-Expected: resolution succeeds; errors are limited to iroh 1.5 API changes.
+Expected: resolution succeeds; errors are limited to iroh 1.6 API changes.
 
 - [x] **Step 3: Fix only the iroh API breaks**
 
@@ -68,7 +68,7 @@ Expected: PASS; v2-wire tests remain green.
 
 ```bash
 git add Cargo.toml Cargo.lock apps/neshub/Cargo.toml crates/nesprotocol/Cargo.toml
-git commit -m "build: move to iroh 1.5 and add reed-solomon"
+git commit -m "build: move to iroh 1.6 and add reed-solomon"
 ```
 
 ---
@@ -783,7 +783,7 @@ git commit -m "test: v4 two-client loopback with per-client FEC"
 
 This plan stops at a tested wire and session model. It deliberately does not touch capture or GPU encode.
 
-- **Plan 2 — compositor-first capture and one-window end-to-end:** `nescope` window catalog and DMA-BUF export; `nescapture` surface-to-window mapping; source completeness selector; real `pixelforge` encoder sessions; iroh 1.5 transport; one client, one window, 1080p60.
+- **Plan 2 — compositor-first capture and one-window end-to-end:** `nescope` window catalog and DMA-BUF export; `nescapture` surface-to-window mapping; source completeness selector; real `pixelforge` encoder sessions; iroh 1.6 transport; one client, one window, 1080p60.
 - **Plan 3 — multi-window, audio and multi-client:** native-window presentation, capture switching, audio layout negotiation with Opus in-band FEC/PLC, dynamic Reed-Solomon in the real sender, relay/client isolation, 2–4 clients.
 
 ## Self-Review
