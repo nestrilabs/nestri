@@ -64,19 +64,21 @@ pub type FeatureSet = u64;
 /// when it lands.
 pub const KNOWN_FEATURES: FeatureSet = 0;
 
-// ── Tag ranges ──────────────────────────────────────────────────
+// ── Tag ranges and envelope kinds ───────────────────────────────
 //
-// The 16-bit tag space is partitioned so a module can add fields without
-// picking a number another module already owns. The ranges are the whole
-// contract; a tag means nothing outside the range it was assigned in.
+// The 16-bit control space is partitioned so a module can add a field or a
+// message kind without picking a number another module already owns. The
+// ranges are the whole contract; a number means nothing outside the range it
+// was assigned in.
 //
 //   0x0000           never used: a zero tag reads as "no field" in code
 //                    that checks for it, so nothing may mean anything by it.
-//   0x0001..=0x00FF  envelope-level. Constrains how the whole message is
+//   0x0001..=0x00FF  envelope-level tags. Constrain how the whole message is
 //                    read, whatever its kind. `TAG_REQUIRED_FEATURES` is
 //                    0x0001.
-//   0x0100..=0x01FF  control message discriminators: the envelope kinds of the
-//                    control messages, one per message type.
+//   0x0100..=0x01FF  control message envelope kinds: one per control message
+//                    type. These are kind values, not tags, so they reserve
+//                    no tag numbers.
 //   0x0200..=0x021F  audio descriptor fields, read inside the audio
 //                    descriptor's own length-delimited TLV value.
 //   0x0220..=0x023F  video descriptor fields, read inside the video

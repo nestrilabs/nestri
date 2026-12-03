@@ -142,11 +142,11 @@ pub enum WireError {
         expected: usize,
     },
 
-    /// A one-byte control field carried a value this build does not define.
+    /// A control field carried a value this build does not define.
     ///
-    /// Flags are 0 or 1, and the audio-layout mask has no bit for layout id 0.
-    /// Reading such a byte as either state would invent a meaning the sender
-    /// did not have.
+    /// Used for flags (0 or 1 only) and masks whose reserved bits are not free
+    /// for a sender to set. Reading such a value as one of the defined states
+    /// would invent a meaning the sender did not have.
     #[error("control message {field} is {value:#x}, which is not a value this field defines")]
     BadControlField { field: &'static str, value: u64 },
 
@@ -156,14 +156,6 @@ pub enum WireError {
     /// would show the user a title nobody sent, so the message is refused.
     #[error("control message {field} is not valid UTF-8")]
     BadControlText { field: &'static str },
-
-    /// A control message kind this build does not define.
-    ///
-    /// Unknown tags are skipped, but an unknown *message* has no fields to
-    /// skip: the whole body is unreadable, and guessing at it is how a session
-    /// acts on something it never understood.
-    #[error("control message kind {kind:#06x} is not one this build defines")]
-    UnknownControlMessage { kind: u16 },
 
     /// A client profile field that names no picture.
     #[error("client profile {field} is zero")]
@@ -184,6 +176,14 @@ pub enum WireError {
     /// wrong and the client cannot tell which.
     #[error("stream assignment names stream {stream} but its descriptor names {descriptor}")]
     StreamAssignmentMismatch { stream: u16, descriptor: u16 },
+
+    /// A stream assignment's video descriptor names a different window.
+    ///
+    /// The assignment says which window the subscription is for; the descriptor
+    /// says which window the packets show. A client that accepted both would
+    /// not know what it is displaying.
+    #[error("stream assignment names window {window} but its descriptor names {descriptor}")]
+    StreamAssignmentWindowMismatch { window: u64, descriptor: u64 },
 
     /// A packet index at or past the frame's packet count. The last index is
     /// `count - 1`, so a count of zero refuses every index.
