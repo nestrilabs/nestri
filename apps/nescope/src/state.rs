@@ -571,13 +571,18 @@ impl NescopeState {
     /// comparison per window and never repeats a record. Doing all of them is
     /// what clears `focused` on the window that lost focus: the handler is told
     /// who gained it, not who lost it.
+    ///
+    /// `None` means nothing holds focus any more. The hint is cleared with an
+    /// explicit `PrimaryChanged(None)`: leaving it pointing at a window whose
+    /// `focused` flag is false would make the catalog contradict itself.
     pub(crate) fn publish_focus_change(&mut self, focused: Option<&Window>) {
         let windows: Vec<Window> = self.space.elements().cloned().collect();
         for window in &windows {
             self.publish_changed(window, focused == Some(window));
         }
-        if let Some(window) = focused {
-            self.publish_primary(window);
+        match focused {
+            Some(window) => self.publish_primary(window),
+            None => self.catalog.set_primary(None),
         }
     }
 

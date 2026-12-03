@@ -502,12 +502,6 @@ impl XwmHandler for CalloopData {
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, window: X11Surface) {
-        // An unmapped X11 window is no longer presentable. Closing by identity
-        // also covers an override-redirect window that was never catalogued:
-        // that close is a no-op.
-        self.state
-            .publish_closed_identity(&WindowIdentity::x11(window.window_id()));
-
         let was_focused = Some(window.window_id()) == self.state.focused_x11_window;
 
         let elem = self
@@ -518,6 +512,11 @@ impl XwmHandler for CalloopData {
             .cloned();
 
         if let Some(elem) = elem {
+            // X11 clients unmap and remap on fullscreen and minimise
+            // transitions; the window still exists. The catalog keeps the entry
+            // and the id, and only `focused` changes. `destroyed_window` is the
+            // only actual close.
+            self.state.publish_changed(&elem, false);
             self.state.space.unmap_elem(&elem);
         }
 
@@ -528,6 +527,13 @@ impl XwmHandler for CalloopData {
         if was_focused {
             self.state.focused_x11_window = None;
             self.state.determine_and_apply_focus();
+        }
+
+        if self.state.space.elements().next().is_none() {
+            // Nothing is presented any more. Hidden entries stay catalogued,
+            // but none of them may hold the primary hint while every `focused`
+            // flag is false.
+            self.state.publish_focus_change(None);
         }
     }
 

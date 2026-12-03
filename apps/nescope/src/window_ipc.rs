@@ -22,6 +22,16 @@
 //! one per [`WindowIdentity`] from a monotonic counter, hands it to the catalog,
 //! and drops the mapping when the window closes. The [`WindowId`] the catalog
 //! allocates is the only identity on the wire, and it is never reused.
+//!
+//! # Metadata in 2B1
+//!
+//! `has_overlays` means "has a mapped subsurface". nescope registers no
+//! `PopupManager`, so an xdg popup is invisible to the compositor's window
+//! bounding box; 2B1 deliberately does not claim popup detection and 2B2 owns
+//! popup tracking. X11 override-redirect windows are separate, uncatalogued
+//! windows, not overlays of a catalogue entry. X11 fullscreen is likewise not
+//! tracked in 2B1 and is recorded as `false`; only an xdg toplevel's committed
+//! fullscreen state is reported.
 
 use std::collections::HashMap;
 use std::io;
@@ -38,8 +48,9 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Rectangle};
-use smithay::wayland::compositor::{get_children, with_states};
+use smithay::wayland::compositor::{
+    BufferAssignment, SurfaceAttributes, get_children, with_states,
+};
 use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
 
 use crate::catalog::{CatalogChange, WindowCatalogState, WindowKey, WindowMeta};
@@ -157,6 +168,32 @@ pub fn identity_of(window: &Window) -> Option<WindowIdentity> {
 
 // ── Metadata ───────────────────────────────────────────────────
 
+/// One surface in a window's subsurface tree.
+///
+/// Kept as a tree so the "is it an overlay?" rule is testable without a Wayland
+/// socket: only `window_facts` builds it from Smithay, and a test can describe
+/// a mapped subsurface or an unmapped child directly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SurfaceNode {
+    /// Whether this surface has committed a buffer. A subsurface with no
+    /// committed buffer is not presented, so it is not an overlay.
+    pub mapped: bool,
+    /// Subsurfaces below this one.
+    pub children: Vec<SurfaceNode>,
+}
+
+impl SurfaceNode {
+    /// How many mapped surfaces this node and its descendants contain.
+    fn mapped_count(&self) -> usize {
+        usize::from(self.mapped)
+            + self
+                .children
+                .iter()
+                .map(SurfaceNode::mapped_count)
+                .sum::<usize>()
+    }
+}
+
 /// The Smithay-described inputs [`meta_from_window`] maps to [`WindowMeta`].
 ///
 /// Split from the [`Window`] so the mapping is testable without a live Wayland
@@ -172,12 +209,10 @@ pub struct WindowFacts {
     pub role: nesprotocol::v4::control::WindowRole,
     /// Whether the window is fullscreen in its committed state.
     pub fullscreen: bool,
-    /// How many subsurfaces hang below the window's root surface.
-    pub subsurface_count: usize,
-    /// The window's own bounding box.
-    pub bbox: Rectangle<i32, Logical>,
-    /// The bounding box including tracked popups.
-    pub bbox_with_popups: Rectangle<i32, Logical>,
+    /// The window's subsurface tree, whether mapped or not.
+    pub subsurfaces: Vec<SurfaceNode>,
+    /// The window's committed logical size, absent before its first buffer.
+    pub size: Option<(u32, u32)>,
 }
 
 impl Default for WindowFacts {
@@ -187,19 +222,18 @@ impl Default for WindowFacts {
             app_id: None,
             role: nesprotocol::v4::control::WindowRole::Regular,
             fullscreen: false,
-            subsurface_count: 0,
-            bbox: Rectangle::default(),
-            bbox_with_popups: Rectangle::default(),
+            subsurfaces: Vec::new(),
+            size: None,
         }
     }
 }
 
 /// The window's metadata for the catalog.
 ///
-/// `output` is the logical output size: every nescope window is configured to
-/// it, and it is the size a client should present. `primary` is the focus
-/// signal the catalog records as `focused`; whether the window is the primary
-/// hint is decided by the catalog, not here.
+/// `output` is the fallback logical size, used before the window has committed
+/// its first buffer. `primary` is the focus signal the catalog records as
+/// `focused`; whether the window is the primary hint is decided by the catalog,
+/// not here.
 pub fn meta_from_window(window: &Window, output: (u32, u32), primary: bool) -> WindowMeta {
     meta_from_facts(&window_facts(window), output, primary)
 }
@@ -210,6 +244,9 @@ pub(crate) fn meta_from_facts(
     output: (u32, u32),
     focused: bool,
 ) -> WindowMeta {
+    // The committed logical size is what the client is showing; the output is
+    // only the size a window is configured to before its first buffer arrives.
+    let (width, height) = facts.size.unwrap_or(output);
     WindowMeta {
         // An absent title is an empty one on the wire: the record exists as
         // soon as the window does, and a client must not have to treat "not
@@ -217,23 +254,25 @@ pub(crate) fn meta_from_facts(
         title: facts.title.clone().unwrap_or_default(),
         app_id: facts.app_id.clone(),
         role: facts.role,
-        // Every nescope window is configured to the output, so that is the
-        // logical size a client should present.
-        width: output.0,
-        height: output.1,
+        width,
+        height,
         focused,
         fullscreen: facts.fullscreen,
-        // A subsurface or a popup is a second surface tree the compositor
-        // buffer cannot contain. Subsurfaces are counted explicitly because
-        // they are already inside `bbox`, so the boxes alone would miss them.
-        has_overlays: facts.subsurface_count > 0 || facts.bbox_with_popups != facts.bbox,
+        // A mapped subsurface is a second surface tree the window's committed
+        // buffer cannot contain. An unmapped child is not presented, so it is
+        // not an overlay. Popups are 2B2: nescope tracks none in 2B1.
+        has_overlays: facts
+            .subsurfaces
+            .iter()
+            .map(SurfaceNode::mapped_count)
+            .sum::<usize>()
+            > 0,
     }
 }
 
 /// Read the facts [`meta_from_facts`] needs from a mapped window.
 fn window_facts(window: &Window) -> WindowFacts {
-    let bbox = window.bbox();
-    let bbox_with_popups = window.bbox_with_popups();
+    let size = committed_size(window);
 
     if let Some(toplevel) = window.toplevel() {
         let surface = toplevel.wl_surface();
@@ -253,11 +292,8 @@ fn window_facts(window: &Window) -> WindowFacts {
                 .current_state()
                 .states
                 .contains(xdg_toplevel::State::Fullscreen),
-            // Popups are not subsurface children, so a popup-only overlay is
-            // caught by the bounding box instead.
-            subsurface_count: get_children(surface).len(),
-            bbox,
-            bbox_with_popups,
+            subsurfaces: subsurface_tree(surface),
+            size,
         }
     } else if let Some(x11) = window.x11_surface() {
         let class = x11.class();
@@ -268,23 +304,61 @@ fn window_facts(window: &Window) -> WindowFacts {
             // windows by.
             app_id: (!class.is_empty()).then_some(class),
             role: x11_role(x11),
-            fullscreen: x11.is_fullscreen(),
-            subsurface_count: x11
+            // X11 fullscreen is not tracked in 2B1. The compositor sets
+            // fullscreen only on an xdg toplevel, and reporting an X11 WM
+            // property here would claim a state nothing else in nescope
+            // agrees with.
+            fullscreen: false,
+            subsurfaces: x11
                 .wl_surface()
-                .map(|surface| get_children(&surface).len())
-                .unwrap_or(0),
-            bbox,
-            bbox_with_popups,
+                .map(|surface| subsurface_tree(&surface))
+                .unwrap_or_default(),
+            size,
         }
     } else {
         // A window with neither surface kind is a Smithay shape this build
         // does not create. The catalog still gets an honest empty record.
         WindowFacts {
-            bbox,
-            bbox_with_popups,
+            size,
             ..WindowFacts::default()
         }
     }
+}
+
+/// The window's committed logical size, if it has committed a buffer.
+///
+/// `Window::geometry()` is the surface geometry clamped to the bounding box;
+/// before the first buffer both are empty, and the output size is the honest
+/// fallback rather than reporting a 0×0 window.
+fn committed_size(window: &Window) -> Option<(u32, u32)> {
+    let size = window.geometry().size;
+    (size.w > 0 && size.h > 0).then_some((size.w as u32, size.h as u32))
+}
+
+/// The subsurface tree below a window's root surface.
+///
+/// `mapped` is a committed buffer: a subsurface that has not committed one is
+/// not presented, so it is not an overlay yet. Nested subsurfaces count too —
+/// the window's buffer cannot contain any of them.
+fn subsurface_tree(surface: &WlSurface) -> Vec<SurfaceNode> {
+    get_children(surface)
+        .into_iter()
+        .map(|child| SurfaceNode {
+            mapped: surface_has_buffer(&child),
+            children: subsurface_tree(&child),
+        })
+        .collect()
+}
+
+/// Whether a surface has a committed buffer in its current state.
+fn surface_has_buffer(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+        matches!(
+            attributes.current().buffer,
+            Some(BufferAssignment::NewBuffer(_))
+        )
+    })
 }
 
 /// The title and app id an xdg toplevel has committed.
@@ -365,19 +439,23 @@ impl<S: CatalogSink> CatalogPublisher<S> {
 
     /// Catalogue a window on its first map.
     ///
-    /// A window already catalogued keeps its id: mapping the same window twice
-    /// is not a second window. Returns the id the catalog gave it.
+    /// A window already catalogued keeps its id: mapping the same window again
+    /// is not a second window. An X11 client unmaps and remaps on fullscreen
+    /// and minimise transitions, so a remap refreshes the record in place and
+    /// sends `Changed` only if a field actually differs. Returns the id the
+    /// catalog gave the window.
     pub fn open(
         &mut self,
         identity: &WindowIdentity,
         meta: WindowMeta,
         primary: bool,
     ) -> Option<WindowId> {
-        if let Some(id) = self.window_id(identity) {
-            // A second map of the same window is not a second window. The
-            // catalog would ignore the duplicate anyway; returning the id here
-            // keeps the caller from believing it failed.
-            return Some(id);
+        if let Some(key) = self.keys.get(identity).copied() {
+            // The id survives the remap; only the metadata can have moved
+            // while the window was hidden.
+            let changes = self.catalog.changed(key, meta, primary);
+            self.dispatch(changes);
+            return self.catalog.window(key);
         }
 
         let key = self.next_key;
@@ -437,6 +515,11 @@ impl<S: CatalogSink> CatalogPublisher<S> {
     }
 
     /// The id a catalogued window was given.
+    ///
+    /// The tests assert identity survives an unmap/remap through it; a later
+    /// task that needs the wire id from a window identity wants this rather
+    /// than the key.
+    #[allow(dead_code)]
     pub fn window_id(&self, identity: &WindowIdentity) -> Option<WindowId> {
         self.catalog.window(self.keys.get(identity).copied()?)
     }
@@ -539,8 +622,15 @@ mod catalog_tests {
         }
     }
 
-    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
-        Rectangle::new((x, y).into(), (w, h).into())
+    fn meta_focused(title: &str, width: u32, height: u32, focused: bool) -> WindowMeta {
+        WindowMeta {
+            focused,
+            ..meta(title, width, height)
+        }
+    }
+
+    fn subsurface(mapped: bool, children: Vec<SurfaceNode>) -> SurfaceNode {
+        SurfaceNode { mapped, children }
     }
 
     #[test]
@@ -579,30 +669,67 @@ mod catalog_tests {
     #[test]
     fn an_overlay_surface_is_marked_has_overlays() {
         let plain = WindowFacts {
-            bbox: rect(0, 0, 1280, 720),
-            bbox_with_popups: rect(0, 0, 1280, 720),
+            size: Some((1280, 720)),
             ..WindowFacts::default()
         };
-        let plain_meta = meta_from_facts(&plain, (1280, 720), false);
-        assert!(!plain_meta.has_overlays, "one surface is not an overlay");
-        assert_eq!((plain_meta.width, plain_meta.height), (1280, 720));
+        assert!(
+            !meta_from_facts(&plain, (1920, 1080), false).has_overlays,
+            "one surface is not an overlay"
+        );
 
-        let popup = WindowFacts {
-            bbox_with_popups: rect(0, 0, 1280, 900),
+        let mapped = WindowFacts {
+            subsurfaces: vec![subsurface(true, Vec::new())],
             ..plain.clone()
         };
         assert!(
-            meta_from_facts(&popup, (1280, 720), false).has_overlays,
-            "popups grow the bounding box past the window"
+            meta_from_facts(&mapped, (1920, 1080), false).has_overlays,
+            "a mapped subsurface is a second surface tree"
         );
 
-        let subsurface = WindowFacts {
-            subsurface_count: 1,
+        let nested = WindowFacts {
+            subsurfaces: vec![subsurface(false, vec![subsurface(true, Vec::new())])],
             ..plain
         };
         assert!(
-            meta_from_facts(&subsurface, (1280, 720), false).has_overlays,
-            "a subsurface is an overlay even when the boxes agree"
+            meta_from_facts(&nested, (1920, 1080), false).has_overlays,
+            "a mapped subsurface below an unmapped one still counts"
+        );
+    }
+
+    #[test]
+    fn an_unmapped_child_is_not_an_overlay() {
+        let facts = WindowFacts {
+            subsurfaces: vec![subsurface(false, vec![subsurface(false, Vec::new())])],
+            ..WindowFacts::default()
+        };
+        assert!(
+            !meta_from_facts(&facts, (1920, 1080), false).has_overlays,
+            "a child with no committed buffer is not presented, so it is not an overlay"
+        );
+    }
+
+    #[test]
+    fn a_committed_size_wins_over_the_output_size() {
+        let committed = WindowFacts {
+            size: Some((1280, 720)),
+            ..WindowFacts::default()
+        };
+        let meta = meta_from_facts(&committed, (1920, 1080), false);
+        assert_eq!(
+            (meta.width, meta.height),
+            (1280, 720),
+            "the window's committed logical size is what is presented"
+        );
+
+        let before_buffer = WindowFacts {
+            size: None,
+            ..committed
+        };
+        let meta = meta_from_facts(&before_buffer, (1920, 1080), false);
+        assert_eq!(
+            (meta.width, meta.height),
+            (1920, 1080),
+            "the output size is the pre-buffer fallback"
         );
     }
 
@@ -673,6 +800,61 @@ mod catalog_tests {
             publisher.key(&identity).expect("a new key"),
             key,
             "a released key is not reused either"
+        );
+    }
+
+    #[test]
+    fn an_x11_unmap_and_remap_keeps_the_id_and_the_entry() {
+        let (sink, sent) = recorder();
+        let mut publisher = CatalogPublisher::with_sink(Some(sink));
+        let identity = WindowIdentity::x11(0x11);
+
+        let id = publisher
+            .open(&identity, meta_focused("Game", 1280, 720, true), true)
+            .expect("catalogued");
+        assert_eq!(sent.borrow().len(), 2, "Opened, then the primary hint");
+
+        // An X11 client fullscreening or minimising unmaps the window and maps
+        // it again. The entry stays and only `focused` changes; the hint is
+        // cleared because nothing is presented any more.
+        publisher.refresh(&identity, meta_focused("Game", 1280, 720, false), false);
+        publisher.set_primary(None);
+        assert_eq!(
+            publisher.window_id(&identity),
+            Some(id),
+            "an unmap is not a close"
+        );
+        assert_eq!(
+            sent.borrow().last(),
+            Some(&WindowIpc::Primary(None)),
+            "the hint is cleared while the entry stays"
+        );
+        let after_unmap = sent.borrow().len();
+
+        // The remap must not mint a second id or a second Opened.
+        assert_eq!(
+            publisher.open(&identity, meta_focused("Game", 1280, 720, true), true),
+            Some(id)
+        );
+        let messages = sent.borrow();
+        assert_eq!(
+            messages.len(),
+            after_unmap + 2,
+            "focused again, plus the hint: {messages:?}"
+        );
+        match &messages[messages.len() - 2] {
+            WindowIpc::Changed(info) => {
+                assert_eq!(info.id, id);
+                assert!(info.focused, "a remapped window is presented again");
+            }
+            other => panic!("expected Changed on remap, got {other:?}"),
+        }
+        assert_eq!(messages.last(), Some(&WindowIpc::Primary(Some(id))));
+        assert!(
+            !messages[after_unmap..]
+                .iter()
+                .any(|message| matches!(message, WindowIpc::Opened(_) | WindowIpc::Closed(_))),
+            "a remap is neither a second open nor a close: {messages:?}"
         );
     }
 
