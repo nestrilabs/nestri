@@ -374,6 +374,13 @@ pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     /// `LayerStream` (or one whose binding was lost) would otherwise fill the
     /// log at frame rate, and the count is what says it happened.
     dropped_unknown_layer_pid: u64,
+    /// Layer bindings a catalog change removed because the window stopped
+    /// advertising `LAYER`.
+    ///
+    /// A `LayerGone` is the normal retraction. This counts the times the hub had
+    /// to remove a binding the compositor did not retract, so a lost message is
+    /// visible rather than leaving a pid pointed at a window nothing supplies.
+    healed_layer_bindings: u64,
 }
 
 impl V4Host<ImportedWindow> {
@@ -446,6 +453,7 @@ impl V4Host<ImportedWindow> {
             unimportable: BTreeSet::new(),
             layer_windows: BTreeMap::new(),
             dropped_unknown_layer_pid: 0,
+            healed_layer_bindings: 0,
         }
     }
 }
@@ -505,6 +513,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             unimportable: BTreeSet::new(),
             layer_windows: BTreeMap::new(),
             dropped_unknown_layer_pid: 0,
+            healed_layer_bindings: 0,
         }
     }
 
@@ -571,6 +580,12 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         self.dropped_unknown_layer_pid
     }
 
+    /// Layer bindings a catalog change removed because the window lost `LAYER`.
+    #[allow(dead_code)] // Read by the binding tests; the heal is logged where it happens.
+    pub fn healed_layer_bindings(&self) -> u64 {
+        self.healed_layer_bindings
+    }
+
     /// Apply one event and return the bytes it produced.
     pub fn handle(&mut self, event: V4Event) -> Vec<V4Output> {
         match event {
@@ -619,11 +634,26 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     fn on_layer_frame(&mut self, capture: LayerCapture) -> Vec<V4Output> {
         let Some(window) = self.layer_window(capture.pid) else {
             self.dropped_unknown_layer_pid += 1;
-            tracing::debug!(
-                pid = capture.pid,
-                dropped = self.dropped_unknown_layer_pid,
-                "dropping a layer frame from a pid the compositor did not bind to a window"
-            );
+            // First, then occasionally, like the wrong-codec counter: a layer
+            // that started before its binding (or lost it) drops every frame,
+            // and one warn line is what makes "layer sending, nothing bound"
+            // visible at the default log level.
+            if self.dropped_unknown_layer_pid == 1
+                || self.dropped_unknown_layer_pid.is_multiple_of(600)
+            {
+                tracing::warn!(
+                    pid = capture.pid,
+                    dropped = self.dropped_unknown_layer_pid,
+                    "dropping layer frames from a pid no window is bound to; the compositor has \
+                     not sent a LayerStream for it"
+                );
+            } else {
+                tracing::debug!(
+                    pid = capture.pid,
+                    dropped = self.dropped_unknown_layer_pid,
+                    "dropping a layer frame from an unbound pid"
+                );
+            }
             return Vec::new();
         };
         let mut captured = capture.captured;
@@ -965,6 +995,15 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                     info.width = width;
                     info.height = height;
                 }
+                // A binding is a claim about a window that advertised `LAYER`.
+                // A change that no longer does means the layer is gone, and a
+                // lost `LayerGone` would otherwise leave a pid pointed at a
+                // window nothing supplies. Heal it here — from what nescope
+                // said, before this host's own overrides — and let the re-sent
+                // `LayerStream` restore it when the layer comes back.
+                if !info.sources.intersects(CaptureSources::LAYER) {
+                    self.heal_layer_binding(info.id);
+                }
                 if self.unimportable.contains(&info.id) {
                     // See `Opened`: the importer's refusal outlives a
                     // compositor `Changed`; only a new compositor session can
@@ -1186,6 +1225,27 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             );
         } else {
             tracing::debug!(window, "retired a window's layer pid binding");
+        }
+    }
+
+    /// Remove a binding a catalog change proved stale.
+    ///
+    /// The normal retraction is `LayerGone`; this is the backstop for one that
+    /// was lost. It is counted separately so the loss is visible: a window that
+    /// stops advertising `LAYER` while a pid is still bound to it is exactly the
+    /// state a dropped retraction leaves behind.
+    fn heal_layer_binding(&mut self, window: WindowId) {
+        let bound_before = self.layer_windows.len();
+        self.layer_windows.retain(|_, mapped| *mapped != window);
+        let removed = bound_before - self.layer_windows.len();
+        if removed > 0 {
+            self.healed_layer_bindings += 1;
+            tracing::info!(
+                window,
+                removed,
+                healed = self.healed_layer_bindings,
+                "a window stopped advertising LAYER without a LayerGone; unbinding its pid"
+            );
         }
     }
 

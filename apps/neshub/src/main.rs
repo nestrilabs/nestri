@@ -425,6 +425,33 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
     );
 
     let (events, events_rx) = tokio::sync::mpsc::channel::<V4Event>(64);
+    // The compositor's catalog socket. A missing compositor is not a failure:
+    // bind creates the path and the catalog stays empty until one dials. A
+    // path that exists and cannot be removed is different — silently serving an
+    // empty catalog would look like "no windows" instead of a configuration
+    // error, so it ends startup.
+    let window_socket = args
+        .window_ipc
+        .clone()
+        .unwrap_or_else(default_window_socket);
+    let window = match WindowIpcServer::bind(&window_socket) {
+        Ok(server) => {
+            let server = Arc::new(server);
+            let reader = tokio::spawn(window_ipc_loop(Arc::clone(&server), events.clone()));
+            tracing::info!(
+                socket = %window_socket.display(),
+                "listening for the compositor catalog"
+            );
+            Some((server, reader))
+        }
+        Err(error) => {
+            return Err(anyhow::Error::new(error).context(format!(
+                "bind the compositor window IPC at {}",
+                window_socket.display()
+            )));
+        }
+    };
+
     // The layer's video IPC is the fallback producer for a window nescope
     // catalogs as `LAYER`: one process's layer serves one window, so the
     // sender's pid is the only attribution there is. The socket carries
@@ -433,6 +460,9 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
     // at. A layer that cannot bind or never starts is not fatal here — the
     // compositor catalog is still served — so the loop is observed, not
     // selected on.
+    //
+    // Spawned only after the catalog socket is bound: a startup that fails
+    // above must not leave a bound video path or a capture task behind.
     let (video_ipc, video_ipc_source) = args.v4_video_ipc();
     let layer_socket = video_ipc.clone();
     let capture = CaptureLoop::with_attribution(
@@ -464,32 +494,6 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
             Err(error) => tracing::warn!("the layer capture loop ended: {error:#}"),
         }
     });
-    // The compositor's catalog socket. A missing compositor is not a failure:
-    // bind creates the path and the catalog stays empty until one dials. A
-    // path that exists and cannot be removed is different — silently serving an
-    // empty catalog would look like "no windows" instead of a configuration
-    // error, so it ends startup.
-    let window_socket = args
-        .window_ipc
-        .clone()
-        .unwrap_or_else(default_window_socket);
-    let window = match WindowIpcServer::bind(&window_socket) {
-        Ok(server) => {
-            let server = Arc::new(server);
-            let reader = tokio::spawn(window_ipc_loop(Arc::clone(&server), events.clone()));
-            tracing::info!(
-                socket = %window_socket.display(),
-                "listening for the compositor catalog"
-            );
-            Some((server, reader))
-        }
-        Err(error) => {
-            return Err(anyhow::Error::new(error).context(format!(
-                "bind the compositor window IPC at {}",
-                window_socket.display()
-            )));
-        }
-    };
 
     let builder = iroh::Endpoint::builder(presets::N0)
         .alpns(vec![ALPN_V4.to_vec()])
