@@ -21,16 +21,16 @@
 //! the catalog mirror, the request set, the frame path, the acknowledgements,
 //! the control stream and the media datagrams.
 //!
-//! The live test is skipped, with the reason printed, when this host has no
-//! `nescope` binary, no `vkcube`, or no render node. Set
-//! `NESFLOW_REQUIRE_LIVE_COMPOSITOR=1` to make a missing prerequisite a
-//! failure instead, which is what the acceptance runbook does.
+//! The live test is ignored by default because it spawns a compositor and GPU
+//! clients; run it with `-- --ignored`. Once selected it does not skip: a
+//! missing `nescope`, `vkcube` or render node is a failure.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -123,16 +123,16 @@ struct FencedImporter {
     timeout: Duration,
     /// Frames that reached the fence wait.
     waiting: Arc<AtomicU32>,
-    /// Frames whose fence signalled and were imported.
-    imported: Arc<AtomicU32>,
+    /// Frames whose fence signalled and passed the test importer.
+    fence_passed: Arc<AtomicU32>,
 }
 
 impl FencedImporter {
-    fn new(timeout: Duration, waiting: Arc<AtomicU32>, imported: Arc<AtomicU32>) -> Self {
+    fn new(timeout: Duration, waiting: Arc<AtomicU32>, fence_passed: Arc<AtomicU32>) -> Self {
         Self {
             timeout,
             waiting,
-            imported,
+            fence_passed,
         }
     }
 }
@@ -161,7 +161,7 @@ impl FrameImporter<TestFrame> for FencedImporter {
         // one: `import_window_frame` calls the same function first.
         self.waiting.fetch_add(1, Ordering::SeqCst);
         wait_for_fence(&fds[planes], self.timeout)?;
-        self.imported.fetch_add(1, Ordering::SeqCst);
+        self.fence_passed.fetch_add(1, Ordering::SeqCst);
         Ok(Arc::new(TestFrame {
             window: frame.window,
             seq: frame.seq,
@@ -510,6 +510,15 @@ impl LiveCompositor {
                 "no nescope binary: build it with `cargo build -p nescope`",
             )
         })?;
+        // Say which binary this run is actually testing; a `PATH` hit is a
+        // different build from the one beside the test.
+        eprintln!(
+            "two-window acceptance: nescope binary {}",
+            nescope.display()
+        );
+        if let Some(reason) = nescope_is_stale(&nescope) {
+            return Err(io::Error::other(reason));
+        }
         let runtime_dir = scratch.join("run");
         std::fs::create_dir_all(&runtime_dir)?;
         std::fs::set_permissions(&runtime_dir, PermissionsExt::from_mode(0o700))?;
@@ -533,6 +542,9 @@ impl LiveCompositor {
             command.args(["--render-device", "/dev/dri/renderD128"]);
         }
         command.arg("--").arg("sh").arg("-c").arg(TWO_CUBES);
+        // Its own process group, so the Drop below can signal the compositor
+        // and every client it started even if the direct child is already gone.
+        command.process_group(0);
 
         let child = command.spawn()?;
         Ok(Self {
@@ -575,9 +587,14 @@ impl LiveCompositor {
 
 impl Drop for LiveCompositor {
     fn drop(&mut self) {
-        // The compositor's SIGTERM handler kills the process tree it started.
+        // The process group is the compositor's own (`process_group(0)`), so a
+        // group signal reaches nescope and every client it started. Signalling
+        // only the child would leave `vkcube` alive when the compositor has
+        // already exited.
+        let group = -(self.child.id() as libc::pid_t);
+        // SAFETY: `group` is the process group this test created.
         unsafe {
-            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+            libc::kill(group, libc::SIGTERM);
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
@@ -586,6 +603,10 @@ impl Drop for LiveCompositor {
                 Ok(None) => std::thread::sleep(Duration::from_millis(50)),
                 Err(_) => break,
             }
+        }
+        // SAFETY: same group; SIGKILL is the fallback for a stuck compositor.
+        unsafe {
+            libc::kill(group, libc::SIGKILL);
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -625,6 +646,48 @@ fn which(program: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// Refuse a nescope binary older than the sources it is supposed to test.
+///
+/// A stale binary is how an acceptance run reports green for code that was
+/// never compiled. Only a confidently older binary is refused: an unknown
+/// source tree, or an unreadable timestamp, is not evidence and stays allowed.
+fn nescope_is_stale(binary: &Path) -> Option<String> {
+    let built = std::fs::metadata(binary).ok()?.modified().ok()?;
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nescope/src");
+    let (newest, newest_path) = newest_source(&sources)?;
+    (newest > built).then(|| {
+        format!(
+            "nescope binary {} is older than {}; rebuild it with `cargo build -p nescope`",
+            binary.display(),
+            newest_path.display()
+        )
+    })
+}
+
+/// The newest `.rs` file under `root`, if the tree is readable.
+fn newest_source(root: &Path) -> Option<(std::time::SystemTime, PathBuf)> {
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = std::fs::read_dir(&directory).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let metadata = entry.metadata().ok()?;
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs")
+                && let Ok(modified) = metadata.modified()
+                && newest
+                    .as_ref()
+                    .map_or(true, |(newest, _)| modified > *newest)
+            {
+                newest = Some((modified, path));
+            }
+        }
+    }
+    newest
+}
+
 /// What is missing for a live run, if anything.
 fn live_prerequisite() -> Result<(), String> {
     if nescope_binary().is_none() {
@@ -637,22 +700,6 @@ fn live_prerequisite() -> Result<(), String> {
         return Err("no /dev/dri/renderD128 render node".to_owned());
     }
     Ok(())
-}
-
-/// Whether a live test must fail rather than skip when a prerequisite is
-/// missing.
-fn live_is_required() -> bool {
-    matches!(
-        std::env::var("NESFLOW_REQUIRE_LIVE_COMPOSITOR").as_deref(),
-        Ok("1") | Ok("true")
-    )
-}
-
-fn skip_live(test: &str, reason: &str) {
-    if live_is_required() {
-        panic!("{test}: NESFLOW_REQUIRE_LIVE_COMPOSITOR is set but {reason}");
-    }
-    eprintln!("SKIP {test}: {reason} (set NESFLOW_REQUIRE_LIVE_COMPOSITOR=1 to fail instead)");
 }
 
 /// A scratch directory removed when the test ends.
@@ -748,15 +795,20 @@ async fn recv_until(
 
 /// Two real windows are catalogued and each is subscribed by id.
 ///
-/// This is the acceptance test the plan asks for, with one substitution the
-/// plan could not have made: the second window is another `vkcube`, not `foot`,
-/// because foot presents through `wl_shm` and 2B1 exports DMA-BUFs only. The
-/// finding is recorded in `docs/v4-plan2b1-acceptance.md`.
+/// This is the acceptance test the plan asks for. Both windows are `vkcube`:
+/// `foot` presents through `wl_shm`, and 2B1 exports committed DMA-BUFs only,
+/// so a foot window is catalogued with no source and refused. The finding is
+/// recorded in `docs/v4-plan2b1-acceptance.md`.
+///
+/// Ignored by default because it spawns a compositor and GPU clients; run it
+/// with `-- --ignored`. Once selected it does not skip: a missing prerequisite
+/// is a failure, because an ignored-then-skipped acceptance run is a green that
+/// proves nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "spawns a real nescope compositor with two vkcube clients; run with --ignored"]
 async fn two_windows_are_catalogued_and_one_is_subscribed() {
     if let Err(reason) = live_prerequisite() {
-        skip_live("two_windows_are_catalogued_and_one_is_subscribed", &reason);
-        return;
+        panic!("two_windows_are_catalogued_and_one_is_subscribed: {reason}");
     }
 
     let scratch = Scratch::new("two-window");
@@ -789,11 +841,38 @@ async fn two_windows_are_catalogued_and_one_is_subscribed() {
         });
     }
 
+    // Every message the host actually sent the compositor, in order. The
+    // phase switch waits for the observable `BufferCancel`, not a sleep.
+    let sent: Arc<Mutex<Vec<WindowIpc>>> = Arc::new(Mutex::new(Vec::new()));
+    let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
+    server.tap_sent(sent_tx);
+    {
+        let sent = Arc::clone(&sent);
+        tokio::spawn(async move {
+            while let Some(message) = sent_rx.recv().await {
+                sent.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(message);
+            }
+        });
+    }
+
+    let frames_for = |window: WindowId, seen: &Arc<Mutex<Vec<WindowIpc>>>| {
+        seen.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter_map(|message| match message {
+                WindowIpc::BufferFrame(frame) if frame.window == window => Some(frame.seq),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
     let waiting = Arc::new(AtomicU32::new(0));
-    let imported = Arc::new(AtomicU32::new(0));
+    let fence_passed = Arc::new(AtomicU32::new(0));
     let importer = {
         let waiting = Arc::clone(&waiting);
-        let imported = Arc::clone(&imported);
+        let fence_passed = Arc::clone(&fence_passed);
         move || {
             let store = Arc::new(CompositorFrameStore::new());
             V4Host::new_with_catalog(
@@ -802,7 +881,7 @@ async fn two_windows_are_catalogued_and_one_is_subscribed() {
                 Box::new(FencedImporter::new(
                     super::compositor_import::FENCE_TIMEOUT,
                     waiting,
-                    imported,
+                    fence_passed,
                 )),
                 host_config(),
             )
@@ -834,10 +913,54 @@ async fn two_windows_are_catalogued_and_one_is_subscribed() {
     );
 
     let first = measure_window(&ticket, &catalog[0]).await;
-    // The host cancels the request when the last subscriber leaves. Give the
-    // compositor a moment to drain the frame it may already have in flight,
-    // then the second phase must be silent for the first window.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // The host must cancel the request when the last subscriber leaves. This
+    // is an observable message, not a sleep: the second phase does not start
+    // until `BufferCancel(first)` has actually been sent to the compositor.
+    let cancel = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let seen_cancel = sent
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|message| {
+                    matches!(message, WindowIpc::BufferCancel(window) if *window == first.id)
+                });
+            if seen_cancel {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    assert!(
+        cancel,
+        "the host never cancelled window {} after its last subscriber left",
+        first.id
+    );
+
+    // A frame already in flight may still land after the cancel. Wait for the
+    // first window to go quiet rather than guessing a fixed delay.
+    let quiet_deadline = Instant::now() + Duration::from_secs(2);
+    let mut quiet_frames = frames_for(first.id, &seen).len();
+    let mut quiet_since = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now_frames = frames_for(first.id, &seen).len();
+        if now_frames != quiet_frames {
+            quiet_frames = now_frames;
+            quiet_since = Instant::now();
+        } else if quiet_since.elapsed() >= Duration::from_millis(150) {
+            break;
+        }
+        if Instant::now() >= quiet_deadline {
+            break;
+        }
+    }
+
     let second_phase_start = seen
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -862,26 +985,17 @@ async fn two_windows_are_catalogued_and_one_is_subscribed() {
         second.sequences
     );
     assert!(
-        imported.load(Ordering::SeqCst) as usize >= first.sequences.len() + second.sequences.len(),
-        "every frame the client received passed its fence and was imported; imported {}, \
-         received {} (a frame may be imported after the client stops reading)",
-        imported.load(Ordering::SeqCst),
+        fence_passed.load(Ordering::SeqCst) as usize
+            >= first.sequences.len() + second.sequences.len(),
+        "every frame the client received passed its fence; fence_passed {}, \
+         received {} (a frame may pass its fence after the client stops reading)",
+        fence_passed.load(Ordering::SeqCst),
         first.sequences.len() + second.sequences.len()
     );
 
     // The compositor only exports a window the host requested, so frames for
     // the *other* window are the proof that the request set followed the
     // subscription rather than the catalog.
-    let frames_for = |window: WindowId, seen: &Arc<Mutex<Vec<WindowIpc>>>| {
-        seen.lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .filter_map(|message| match message {
-                WindowIpc::BufferFrame(frame) if frame.window == window => Some(frame.seq),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
     let first_frames = frames_for(first.id, &seen);
     let second_frames = frames_for(second.id, &seen);
     assert!(
@@ -928,7 +1042,7 @@ async fn two_windows_are_catalogued_and_one_is_subscribed() {
     );
 
     eprintln!(
-        "two-window acceptance: ids {} ({}x{}), {} ({}x{}); frames {:?} / {:?}; imported {}",
+        "two-window acceptance: ids {} ({}x{}), {} ({}x{}); frames {:?} / {:?}; fence_passed {}",
         first.id,
         first.width,
         first.height,
@@ -937,7 +1051,7 @@ async fn two_windows_are_catalogued_and_one_is_subscribed() {
         second.height,
         first.sequences,
         second.sequences,
-        imported.load(Ordering::SeqCst)
+        fence_passed.load(Ordering::SeqCst)
     );
 
     host.shutdown().await;
@@ -948,7 +1062,7 @@ async fn two_windows_are_catalogued_and_one_is_subscribed() {
 ///
 /// The frame travels over the real `SOCK_SEQPACKET` socket with a real pipe as
 /// its sync fd. The importer waits with the production [`wait_for_fence`]; the
-/// test observes that the wait began, that nothing was imported or encoded
+/// test observes that the wait began, that nothing passed its fence or was encoded
 /// while the pipe was empty, and that the same frame proceeds once a byte is
 /// written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -969,10 +1083,10 @@ async fn an_unsignalled_fence_delays_the_frame_until_it_signals() {
     let ticket = NestriTicket::new(endpoint.addr(), "fence-test".to_owned());
 
     let waiting = Arc::new(AtomicU32::new(0));
-    let imported = Arc::new(AtomicU32::new(0));
+    let fence_passed = Arc::new(AtomicU32::new(0));
     let importer = {
         let waiting = Arc::clone(&waiting);
-        let imported = Arc::clone(&imported);
+        let fence_passed = Arc::clone(&fence_passed);
         move || {
             let store = Arc::new(CompositorFrameStore::new());
             V4Host::new_with_catalog(
@@ -984,7 +1098,7 @@ async fn an_unsignalled_fence_delays_the_frame_until_it_signals() {
                     // wait, not to race it.
                     Duration::from_secs(5),
                     waiting,
-                    imported,
+                    fence_passed,
                 )),
                 host_config(),
             )
@@ -1068,9 +1182,9 @@ async fn an_unsignalled_fence_delays_the_frame_until_it_signals() {
     // Unsignalled: no import, and no media on the wire.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
-        imported.load(Ordering::SeqCst),
+        fence_passed.load(Ordering::SeqCst),
         0,
-        "an unsignalled fence must not import the frame"
+        "an unsignalled fence must not pass the frame"
     );
     match tokio::time::timeout(Duration::from_millis(300), client.next()).await {
         Err(_) => {}
@@ -1082,9 +1196,9 @@ async fn an_unsignalled_fence_delays_the_frame_until_it_signals() {
         Ok(Err(error)) => panic!("the client transport failed: {error:#}"),
     }
     assert_eq!(
-        imported.load(Ordering::SeqCst),
+        fence_passed.load(Ordering::SeqCst),
         0,
-        "a catalog event is not an imported frame"
+        "a catalog event is not a fence-passed frame"
     );
 
     // Signal the fence. The importer's poll returns and the frame proceeds.
@@ -1102,9 +1216,9 @@ async fn an_unsignalled_fence_delays_the_frame_until_it_signals() {
         "the frame that proceeded is not the one the fence belonged to"
     );
     assert_eq!(
-        imported.load(Ordering::SeqCst),
+        fence_passed.load(Ordering::SeqCst),
         1,
-        "exactly the signalled frame was imported"
+        "exactly the signalled frame passed its fence"
     );
 
     // The ack is what releases nescope's held buffer, and it names the frame.

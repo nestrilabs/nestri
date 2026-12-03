@@ -74,6 +74,12 @@ pub struct WindowIpcServer {
     /// property that needs proving, and `uid == euid` alone cannot exercise it
     /// in a single-uid test process.
     trust: Box<dyn Fn(u32) -> bool + Send + Sync>,
+    /// An optional copy of every message this server actually sends.
+    ///
+    /// The acceptance test observes the host's `BufferRequest` and
+    /// `BufferCancel` through this rather than standing in for the host.
+    /// Production never installs one.
+    sent: Mutex<Option<mpsc::UnboundedSender<WindowIpc>>>,
 }
 
 impl WindowIpcServer {
@@ -138,7 +144,32 @@ impl WindowIpcServer {
             listener,
             peer: Mutex::new(None),
             trust,
+            sent: Mutex::new(None),
         })
+    }
+
+    /// Observe every message this server sends, for the acceptance test.
+    ///
+    /// Purely diagnostic: the send path and its ordering are unchanged, and a
+    /// closed tap is ignored.
+    #[cfg(test)]
+    pub(crate) fn tap_sent(&self, tap: mpsc::UnboundedSender<WindowIpc>) {
+        *self
+            .sent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tap);
+    }
+
+    /// Copy one sent message to the tap, if one is installed.
+    fn record_sent(&self, message: &WindowIpc) {
+        if let Some(tap) = self
+            .sent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            let _ = tap.send(message.clone());
+        }
     }
 
     /// Receive one message from the connected compositor.
@@ -200,6 +231,7 @@ impl WindowIpcServer {
                 Ok(()) => {
                     // Readiness stays set: the socket may still accept more,
                     // and only a `WouldBlock` proves it does not.
+                    self.record_sent(message);
                     return Ok(());
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -411,7 +443,7 @@ pub(crate) fn peer_lost(error: &io::Error) -> bool {
 /// and a capture record; every other message carries no descriptors. The frame
 /// is not imported here: the host owns the import, the store and the ack
 /// ordering, and this task must not learn how a DMA-BUF becomes an image.
-pub async fn window_ipc_loop(server: Arc<WindowIpcServer>, events: mpsc::Sender<V4Event>) {
+pub(crate) async fn window_ipc_loop(server: Arc<WindowIpcServer>, events: mpsc::Sender<V4Event>) {
     window_ipc_loop_tapped(server, events, None).await
 }
 
@@ -420,7 +452,7 @@ pub async fn window_ipc_loop(server: Arc<WindowIpcServer>, events: mpsc::Sender<
 /// The tap is how the acceptance test observes the compositor's frames without
 /// replacing the production reader. Nothing in production passes one, so the
 /// message path is byte-for-byte the same code.
-pub async fn window_ipc_loop_tapped(
+pub(crate) async fn window_ipc_loop_tapped(
     server: Arc<WindowIpcServer>,
     events: mpsc::Sender<V4Event>,
     tap: Option<mpsc::UnboundedSender<WindowIpc>>,

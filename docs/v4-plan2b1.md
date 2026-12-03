@@ -35,7 +35,9 @@ The acceptance run and the exact numbers are in
 | Invariant | Where it is proved |
 | --- | --- |
 | ids are stable and never reused within a nescope session | `apps/nescope/src/catalog.rs`, `catalog` tests |
-| a frame without a fence is refused, not encoded | `v4::compositor_import` fence tests; `v4::two_window_tests::an_unsignalled_fence_delays_the_frame_until_it_signals` |
+| a frame without a fence descriptor is refused before any plane or device work | `v4::compositor_import::tests::a_frame_without_a_sync_fd_is_refused`, `an_unsignalled_fence_refuses_the_import_before_vulkan` |
+| an unsignalled fence creates no image until it signals (`IMAGE_CREATIONS` unchanged, then one) | `v4::compositor_import::tests::an_unsignalled_dmabuf_fence_creates_no_image_until_it_signals` (GPU-gated) |
+| an unsignalled fence produces no encoded frame, then the same frame proceeds | `v4::two_window_tests::an_unsignalled_fence_delays_the_frame_until_it_signals` |
 | a `BufferAck` releases the held `wl_buffer` only after encoding | `v4::host` frame-path tests; the live test's advancing sequence |
 | a stale buffer is not re-sent as new | `v4::frame_store` sequence rules |
 | a profile that disagrees with the imported picture is refused before `StreamAssigned` | `v4::pixelforge_encoder`, `v4::host` |
@@ -77,9 +79,13 @@ like `foot` appears in `--list-windows` and cannot be streamed in this slice.
 
 ## Tests
 
-- `cargo test -p neshub v4::two_window_tests` — the fence proof runs
-  everywhere; the live two-window test runs when a `nescope` binary, `vkcube`
-  and a render node are present and skips with a printed reason otherwise.
-- `NESFLOW_REQUIRE_LIVE_COMPOSITOR=1 cargo test -p neshub v4::two_window_tests`
-  — the acceptance form: a missing prerequisite fails instead of skipping.
+- `cargo test -p neshub v4::two_window_tests` — the always-runnable fence
+  ordering smoke test; the live two-window test is ignored here.
+- `cargo test -p neshub v4::two_window_tests -- --ignored` — the live
+  two-window acceptance. It requires a `nescope` binary, `vkcube` and a render
+  node and fails (never skips) when one is missing; it also refuses a
+  `nescope` binary older than `apps/nescope/src`.
+- `cargo test -p neshub v4::compositor_import -- --ignored` — the GPU-gated
+  production fence test (real DMA-BUF, `IMAGE_CREATIONS` unchanged until the
+  fence signals) and the one-frame H.264 encode.
 - `cargo test --workspace` / `cargo check --workspace` — the whole tree.

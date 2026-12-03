@@ -5,20 +5,22 @@ publishes a real window catalog, neshub mirrors it and imports each subscribed
 window's committed DMA-BUF, and one `nesvideo` connection presents one chosen
 window from the catalog.
 
-The repeatable test is `cargo test -p neshub v4::two_window_tests`. The run
-below was made on this host on 2026-12-03 (AMD Radeon RX 9060 XT, RADV, H.264
-Vulkan Video, live Wayland session).
+Both windows are DMA-BUF clients: `vkcube` and `alacritty`. `foot` is not used
+because it presents through `wl_shm`, and 2B1 exports only committed DMA-BUFs;
+the observation is recorded below as a Plan 2B2 item.
+
+The repeatable test is `cargo test -p neshub v4::two_window_tests -- --ignored`.
+The run below was made on this host on 2026-12-03 (AMD Radeon RX 9060 XT, RADV,
+H.264 Vulkan Video, live Wayland session).
 
 ## Prerequisites
 
 - `nescope`, `neshub` and `nesvideo` built:
   `cargo build -p nescope -p neshub -p nesvideo`
 - A render node, `/dev/dri/renderD128` on this host.
-- Two Wayland clients that present DMA-BUFs for the streaming proof:
-  `vkcube` (vulkan-tools) and, for a terminal, `alacritty`.
-- `foot` for the catalog-only half of the plan's recipe. **foot presents
-  through `wl_shm`, not DMA-BUF**, so its window is catalogued and refused —
-  see "foot is catalogued but not a 2B1 source" below.
+- `vkcube` (vulkan-tools) and `alacritty`, both of which present DMA-BUFs.
+- The automated test refuses a `nescope` binary older than `apps/nescope/src`;
+  rebuild it before the run rather than testing last week's binary.
 
 ## Runbook
 
@@ -31,8 +33,16 @@ mkdir -p "$BASE/run" && chmod 700 "$BASE/run"
 XDG_RUNTIME_DIR="$BASE/run" \
   ./target/debug/neshub --v4 --relay none --window-ipc "$BASE/window.sock" \
   >"$BASE/neshub.log" 2>&1 &
-# The hub prints "v4 ticket: nestri:..." once the endpoint is online.
-TICKET=$(grep -o 'nestri:[^ ]*' "$BASE/neshub.log" | head -1)
+
+# The hub prints "v4 ticket: nestri:..." once the endpoint is online. Poll for
+# it with a bounded wait: reading the log immediately is a race.
+TICKET=
+for _ in $(seq 1 100); do
+  TICKET=$(grep -o 'nestri:[^ ]*' "$BASE/neshub.log" | head -1)
+  [ -n "$TICKET" ] && break
+  sleep 0.1
+done
+[ -n "$TICKET" ] || { echo "neshub never printed a v4 ticket"; exit 1; }
 
 XDG_RUNTIME_DIR="$BASE/run" \
   ./target/debug/nescope --socket task10-wayland \
@@ -42,13 +52,13 @@ XDG_RUNTIME_DIR="$BASE/run" \
 
 # Wait for "$BASE/run/task10-wayland" to appear, then the clients.
 XDG_RUNTIME_DIR="$BASE/run" WAYLAND_DISPLAY=task10-wayland \
-  foot -a task10-foot -e sh -c 'while :; do date +%s.%N; sleep 0.05; done' \
-  >"$BASE/foot.log" 2>&1 &
+  alacritty -e sh -c 'while :; do date +%s.%N; sleep 0.05; done' \
+  >"$BASE/alacritty.log" 2>&1 &
 XDG_RUNTIME_DIR="$BASE/run" WAYLAND_DISPLAY=task10-wayland \
   vkcube --wsi wayland --width 800 --height 600 >"$BASE/vkcube.log" 2>&1 &
 ```
 
-`foot` is kept redrawing so its commits keep arriving; `vkcube` renders
+`alacritty` is kept redrawing so its commits keep arriving; `vkcube` renders
 continuously.
 
 Catalog and one-window streaming:
@@ -75,74 +85,21 @@ connection until the host notices, so after stopping one run wait for
 the next. A second dial during that window is refused and `nesvideo` retries
 for a few seconds.
 
-## Recorded run A — the plan's foot + vkcube recipe
-
-Command shape: nescope 1920x1080, `foot` (as above) and `vkcube` 800x600.
-
-`--list-windows`:
-
-```
-id=1 title="foot" app=task10-foot role=Regular size=1920x1066 primary=false focused=false fullscreen=false sources=0x00 overlays=false
-id=2 title="vkcube" app=- role=Regular size=1920x1080 primary=true focused=true fullscreen=false sources=0x01 overlays=false
-```
-
-`--window 1` (foot):
-
-```
-INFO nesvideo: v4 window selected from the host catalog window=1 width=1920 height=1066 title=foot
-WARN nesvideo::v4: the host has no source for the selected window; subscription dropped until the next catalog change
-     window=1 the window has no capture source available
-INFO nesvideo::v4: v4 counters received_fps=0 ... frames_total=0 bytes_total=0 decoded_total=0
-```
-
-The refusal is the typed `CAPTURE_UNAVAILABLE` (`0x030B`) the plan requires
-before any session exists. No session, no encoder, no frames.
-
-`--window 2` (vkcube): stream assigned at 1920x1080, H.264, 4 Mbps:
-
-```
-INFO nesvideo::v4: v4 stream assigned stream=1 codec="h264"
-INFO nesvideo::v4: v4 counters received_fps=299 datagrams_per_s=2369 bytes_per_s=2503240 decoded_fps=298 ... decoder_overwritten=0 decoder_discarded=0 ignored_datagrams=0
-INFO nesvideo::v4: v4 counters received_fps=306 datagrams_per_s=2417 bytes_per_s=2552101 decoded_fps=306 ... decoder_overwritten=0 decoder_discarded=0 ignored_datagrams=0
-```
-
-Steady state: **299–306 received fps, 298–306 decoded fps, 2.50–2.55 MB/s**,
-zero decoder overwrites, discards and ignored datagrams, 2129 frames decoded in
-the 7-second sample.
-
-Host: `created one pixelforge encoder ... window=2 width=1920 height=1080
-peak_kbps=4000 active=1 limit=8`, and the imported picture is
-`B8G8R8A8_UNORM` with `conversion=Shader`.
-
-### foot is catalogued but not a 2B1 source
-
-Two independent observations:
-
-1. `foot`'s window is live and focused, yet the catalog says `sources=0x00`
-   while `vkcube`'s says `0x01`. nescope's `sources_for` returns
-   `SourceRefusal::NotDmabuf` when its committed buffer is not a DMA-BUF, and
-   keeps the catalog entry with `CaptureSources::NONE`.
-2. `foot`'s own Wayland traffic (`WAYLAND_DEBUG=1`) shows `wl_shm_pool.create_pool`
-   and `wl_shm_pool.create_buffer` for its pixels; the only
-   `zwp_linux_dmabuf_v1` line is the registry announcement, with no buffer
-   creation.
-
-This is the plan's premise colliding with 2B1's constraint: "one source in 2B1:
-the compositor's committed buffer. No renderer, no composition, no CPU copy."
-A `wl_shm` buffer has no DMA-BUF to import, and converting it would be the copy
-2B1 forbids. foot is therefore catalogued, selectable, and refused with
-`CAPTURE_UNAVAILABLE` — the shape the plan specifies for a window with no
-complete compositor buffer. `--window <foot-id>` cannot receive the foot
-buffer without adding a shm→DMA-BUF path, which is outside this plan.
-
-## Recorded run B — two DMA-BUF windows
+## Recorded acceptance run — `vkcube` + `alacritty`
 
 Command shape: nescope 1920x1080, `alacritty` (GL/EGL) and `vkcube` 800x600.
+
+`--list-windows`, read four seconds after both clients started:
 
 ```
 id=1 title="Alacritty" app=Alacritty role=Regular size=1920x1080 primary=false focused=false fullscreen=false sources=0x01 overlays=false
 id=2 title="vkcube" app=- role=Regular size=1920x1080 primary=true focused=true fullscreen=false sources=0x01 overlays=false
 ```
+
+**Catalog timings:** per-entry arrival instants were not captured — nescope and
+neshub do not log catalog events at info. The recorded catalog is the snapshot
+`--list-windows` read four seconds after the clients started, with the ids and
+sizes above; no millisecond arrival times are claimed.
 
 `--window 1` (Alacritty): the first buffer was 1920x1045, not the catalog's
 1920x1080, and the client did what 2B1 specifies — it re-subscribed at the
@@ -166,6 +123,48 @@ Host: one pixelforge encoder per session — `window=1` at `1920x1045` and
 `window=2` at `1920x1080`, each `format=B8G8R8A8_UNORM conversion=Shader
 peak_kbps=4000`.
 
+## The foot limitation (Plan 2B2 item)
+
+The first version of this run used `foot` as the second window. It cannot be
+streamed in 2B1, and the plan now says so (`cfdc371`): foot presents through
+`wl_shm`, the compositor's only 2B1 source is a committed DMA-BUF, and a
+shm→DMA-BUF conversion would be the CPU copy this slice forbids.
+
+Recorded when foot was still in the run (nescope 1920x1080, foot + vkcube):
+
+```
+id=1 title="foot" app=task10-foot role=Regular size=1920x1066 primary=false focused=false fullscreen=false sources=0x00 overlays=false
+id=2 title="vkcube" app=- role=Regular size=1920x1080 primary=true focused=true fullscreen=false sources=0x01 overlays=false
+```
+
+`--window 1` (foot):
+
+```
+INFO nesvideo: v4 window selected from the host catalog window=1 width=1920 height=1066 title=foot
+WARN nesvideo::v4: the host has no source for the selected window; subscription dropped until the next catalog change
+     window=1 the window has no capture source available
+INFO nesvideo::v4: v4 counters received_fps=0 ... frames_total=0 bytes_total=0 decoded_total=0
+```
+
+The refusal is the typed `CAPTURE_UNAVAILABLE` (`0x030B`) the plan requires
+before any session exists. No session, no encoder, no frames.
+
+Two independent observations make the cause unambiguous:
+
+1. `foot`'s window was live and focused, yet the catalog said `sources=0x00`
+   while `vkcube`'s said `0x01`. nescope's `sources_for` returns
+   `SourceRefusal::NotDmabuf` when its committed buffer is not a DMA-BUF, and
+   keeps the catalog entry with `CaptureSources::NONE`.
+2. `foot`'s own Wayland traffic (`WAYLAND_DEBUG=1`) showed
+   `wl_shm_pool.create_pool` and `wl_shm_pool.create_buffer` for its pixels;
+   the only `zwp_linux_dmabuf_v1` line was the registry announcement, with no
+   buffer creation.
+
+The same run's `vkcube` (id 2) streamed at **299–306 received fps, 298–306
+decoded fps, 2.50–2.55 MB/s**, zero overwritten/discarded/ignored, 2129 frames
+decoded — the same path the acceptance run exercises, with foot present as a
+catalogued-but-refused entry.
+
 ## Zero-copy
 
 The path is zero-copy in the sense 2B1 claims: the compositor exports a
@@ -176,13 +175,44 @@ encoder handoff (`format=B8G8R8A8_UNORM conversion=Shader` on the same
 context) and the frame rate: ~300 fps of 1080p import + H.264 encode at 4 Mbps
 with zero dropped/overwritten frames. What is *not* zero-copy is the encoder's
 own colour conversion (`conversion=Shader`), which is a GPU shader pass inside
-pixelforge, not a host copy.
+pixelforge, not a host copy. The manual DMA-BUF runs are the real import/encode
+evidence; the automated test's importer and encoder are test seams (below).
 
 ## Unsignalled-fence proof
 
-`cargo test -p neshub v4::two_window_tests::an_unsignalled_fence_delays_the_frame_until_it_signals`
+The production claim is proved by a GPU-gated test that calls the real
+`import_window_frame`:
 
-The test:
+```sh
+cargo test -p neshub v4::compositor_import::tests::an_unsignalled_dmabuf_fence_creates_no_image_until_it_signals -- --ignored --nocapture
+```
+
+The test allocates and exports a real DMA-BUF through pixelforge (the same
+exported allocation a compositor client produces), builds the wire's
+`BufferFrame` from its planes, and replaces the sync fd with the read end of a
+real `pipe(2)` that has not been written to. It then asserts:
+
+- `import_window_frame` returns `ImportError::FenceTimeout { timeout_ms: 100 }`;
+- `IMAGE_CREATIONS` is unchanged — no `vkCreateImage` happened before the
+  fence;
+- after one byte is written, the same frame imports and `IMAGE_CREATIONS`
+  advances by exactly one.
+
+Result on this host:
+
+```
+running 1 test
+test v4::compositor_import::tests::an_unsignalled_dmabuf_fence_creates_no_image_until_it_signals ... ok
+test result: ok. 1 passed; 0 failed
+```
+
+A regression that moved image creation before `wait_for_fence` fails this test
+on the counter, which is why it — not the pipe smoke test below — is the
+production evidence.
+
+The always-runnable ordering smoke test is
+`an_unsignalled_fence_delays_the_frame_until_it_signals`, in
+`v4::two_window_tests`:
 
 1. binds the production `WindowIpcServer`, dials it with a real
    `SOCK_SEQPACKET` socket the way nescope does, and serves the production
@@ -192,59 +222,70 @@ The test:
 3. sends one `BufferFrame` whose plane descriptor is `/dev/null` and whose last
    descriptor is the read end of a real `pipe(2)`, deliberately unsignalled;
 4. waits until the importer is inside the production `wait_for_fence`, then
-   asserts that no frame was imported and that `V4Client::next` delivers no
-   media for 300 ms;
+   asserts that no frame passed its fence and that `V4Client::next` delivers
+   no media for 300 ms;
 5. writes one byte to the pipe and asserts that the same frame
-   (`window=7 seq=1`) is imported once, encoded and delivered, followed by
+   (`window=7 seq=1`) is imported, encoded and delivered, followed by
    `BufferAck { window: 7, seq: 1 }` on the compositor socket.
 
-Result on this host:
-
-```
-running 1 test
-test v4::two_window_tests::an_unsignalled_fence_delays_the_frame_until_it_signals ... ok
-test result: ok. 1 passed; 0 failed
-```
-
-The production importer uses the same function with a 100 ms bound and returns
-`ImportError::FenceTimeout`; the test uses a longer bound only so it can hold
-the pipe open long enough to observe the wait. A fence that never signals is a
-typed import failure, the frame is dropped, and its buffer is still acked — the
-compositor is never stalled.
+It proves the wire-to-encoder ordering and the ack; the GPU-gated test above
+proves the production image creation order.
 
 ## Automated two-window test
 
-`cargo test -p neshub v4::two_window_tests -- --nocapture --test-threads=1`:
+```sh
+cargo test -p neshub v4::two_window_tests -- --ignored --nocapture --test-threads=1
+```
 
 ```
-two-window acceptance: ids 1 (1280x720), 2 (1280x720); frames [1, 2, 3, 4, 5, 6] / [1, 2, 3, 4, 5, 6]; imported 13
+two-window acceptance: nescope binary /.../target/debug/nescope
+two-window acceptance: ids 1 (1280x720), 2 (1280x720); frames [1, 2, 3, 4, 5, 6] / [1, 2, 3, 4, 5, 6]; fence_passed 14
 test v4::two_window_tests::two_windows_are_catalogued_and_one_is_subscribed ... ok
 test v4::two_window_tests::an_unsignalled_fence_delays_the_frame_until_it_signals ... ok
 test result: ok. 2 passed; 0 failed
 ```
 
-The live test spawns the real `nescope` binary with a private
-`XDG_RUNTIME_DIR`, lets it launch two real `vkcube` clients, and reads the
-catalog over the production window socket. It then:
+The live test is `#[ignore]` because it spawns a compositor and GPU clients;
+once selected it does not skip — a missing `nescope`, `vkcube` or render node
+fails it. It logs the exact `nescope` binary it runs and refuses one older than
+`apps/nescope/src`.
+
+### Test seams
+
+The automated test is end-to-end for the catalog, the request set, the frame
+path and the acknowledgements, but two substitutions are deliberate:
+
+- `FencedImporter` replaces `CompositorImporter`. It waits the frame's real
+  sync fd with the production `wait_for_fence`, then records the frame instead
+  of creating a `VkImage`. The `fence_passed` counter therefore means "frames
+  whose fence signalled and which reached the store", **not** "VkImage
+  imports"; the real import is proved by the GPU-gated production test above
+  and the manual runs.
+- `TestFactory` replaces `PixelforgeFactory`. Its payload is ASCII
+  `window=<id> seq=<n>`, not H.264; that is what lets the client assert which
+  window's buffer reached it. The real encode is proved by the manual runs.
+
+Everything else is production code: the `nescope` process and its Wayland
+socket, the `SOCK_SEQPACKET` window IPC, the catalog mirror, `V4Server`, the
+iroh endpoint, the `V4Client` transport and the media datagrams.
+
+It:
 
 - asserts two distinct nonzero ids and `COMPOSITOR` sources;
+- waits for the observable `BufferCancel(first)` after the first subscription
+  ends (the outgoing tap), instead of sleeping for a fixed time;
 - subscribes to each in turn with the real `V4Client` and asserts that every
   delivered payload names the subscribed window and an increasing sequence;
 - asserts that the compositor exported **no** buffer for the second window
-  before it was subscribed, and none for the first after its subscription
-  ended (the request set follows subscriptions, not the catalog);
+  before it was subscribed, and none for the first after that cancel;
 - asserts that each window's sequence advanced past its first frame, which is
   only possible if every `BufferAck` released nescope's held `wl_buffer`.
-
-When the host has no `nescope` binary, `vkcube` or `/dev/dri/renderD128`, the
-live test prints `SKIP ...` with the reason instead of failing. Set
-`NESFLOW_REQUIRE_LIVE_COMPOSITOR=1` to make a missing prerequisite a failure —
-the acceptance run above uses that.
 
 ## What is not covered
 
 - A second client while one is connected: the host serves one at a time (Plan
   2A behaviour, unchanged).
 - Multi-window presentation: one client shows one window.
-- `wl_shm` windows (foot): catalogued, refused, no conversion path.
+- `wl_shm` windows (foot): catalogued, refused, no conversion path (2B2).
+- Per-entry catalog arrival timestamps: not captured; see the note above.
 - Audio, input, FEC, overlay and layer surfaces: later plans.

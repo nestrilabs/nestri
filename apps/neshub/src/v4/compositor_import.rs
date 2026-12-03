@@ -325,7 +325,10 @@ fn check_descriptors(frame: &BufferFrame, descriptors: usize) -> Result<(), Impo
 /// Public because the acceptance test proves the ordering with a real pipe
 /// fence: the same function the production importer calls, with a bound the
 /// test can hold unsignalled long enough to observe.
-pub fn wait_for_fence(fd: &OwnedFd, timeout: std::time::Duration) -> Result<(), ImportError> {
+pub(crate) fn wait_for_fence(
+    fd: &OwnedFd,
+    timeout: std::time::Duration,
+) -> Result<(), ImportError> {
     let mut poll = libc::pollfd {
         fd: fd.as_raw_fd(),
         events: libc::POLLIN,
@@ -833,6 +836,14 @@ fn bind_imported_memory(
 #[cfg(test)]
 static IMAGE_CREATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Serialises the GPU tests that create images.
+///
+/// `IMAGE_CREATIONS` is process-global and one of them asserts on it, so a
+/// second test creating an image concurrently would make the counter
+/// meaningless.
+#[cfg(test)]
+static IMAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -950,6 +961,119 @@ mod tests {
         );
     }
 
+    /// The production importer, a real DMA-BUF, and a fence the test holds
+    /// unsignalled: no image may exist until the fence signals.
+    ///
+    /// The pipe-only test above proves the wait's semantics; this one proves
+    /// the ordering of `import_window_frame` itself. The buffer is a real
+    /// DMA-BUF from pixelforge's exported input allocation, laid out the way a
+    /// compositor's committed buffer is, and the sync fd is a pipe the test has
+    /// not written to. A regression that created the image before the fence
+    /// would create one here and be caught by `IMAGE_CREATIONS`.
+    #[test]
+    #[ignore = "needs the host GPU and DMA-BUF import"]
+    fn an_unsignalled_dmabuf_fence_creates_no_image_until_it_signals() {
+        use std::io::Write;
+
+        // `IMAGE_CREATIONS` is process-global and the one-frame encode test
+        // below creates images too. Serialise the image-creating tests so the
+        // counter means this test's work and nothing else's.
+        let _images = IMAGE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        use pixelforge::{
+            Codec, ColorSpec, ConversionPreference, EncodeConfig, Encoder, RgbFormat, RgbSource,
+            Source, VideoContextBuilder,
+        };
+
+        let context = VideoContextBuilder::new()
+            .app_name("neshub-production-fence-test")
+            .require_encode(Codec::H264)
+            .build()
+            .expect("a Vulkan device with H.264 encode");
+        let (width, height) = (320u32, 256u32);
+        let config = EncodeConfig::h264(width, height)
+            .with_source(Source::Rgb(RgbSource::new(
+                RgbFormat::BGRA,
+                ColorSpec::Srgb,
+            )))
+            .with_conversion(ConversionPreference::Shader);
+        let encoder = Encoder::new(context.clone(), config).expect("create the encoder");
+        let formats = encoder
+            .dmabuf_format()
+            .expect("the encoder accepts DMA-BUF input");
+        let modifiers: Vec<u64> = formats
+            .modifiers
+            .iter()
+            .filter(|m| m.exportable && m.zero_copy)
+            .map(|m| m.modifier)
+            .collect();
+        assert!(
+            !modifiers.is_empty(),
+            "no exportable zero-copy modifier: {:?}",
+            formats.modifiers
+        );
+        // Held until the end: the exported plane fds are duplicates, but the
+        // allocation owns the producer side for the whole test.
+        let _allocated = encoder
+            .allocate_input(&modifiers)
+            .expect("allocate a DMA-BUF input");
+        let exported = _allocated.export().expect("export the DMA-BUF");
+
+        let frame = BufferFrame {
+            window: 1,
+            seq: 1,
+            width: exported.width,
+            height: exported.height,
+            fourcc: exported.format,
+            modifier: exported.modifier,
+            planes: exported
+                .planes
+                .iter()
+                .map(|plane| BufferPlane {
+                    offset: plane.offset as u32,
+                    stride: plane.stride as u32,
+                })
+                .collect(),
+        };
+        let mut fds: Vec<OwnedFd> = exported
+            .planes
+            .iter()
+            .map(|_| exported.fd.try_clone().expect("duplicate the DMA-BUF fd"))
+            .collect();
+
+        // The mandatory sync fd, deliberately unsignalled: a pipe the test
+        // controls, not the buffer's own (already signalled) read fence.
+        let (reader, mut writer) = std::io::pipe().expect("a pipe stands in for a sync fd");
+        fds.push(OwnedFd::from(reader));
+
+        let before = IMAGE_CREATIONS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            import_window_frame(&context, &frame, &fds).err(),
+            Some(ImportError::FenceTimeout {
+                timeout_ms: FENCE_TIMEOUT.as_millis() as u64
+            }),
+            "the production importer must refuse an unsignalled fence"
+        );
+        assert_eq!(
+            IMAGE_CREATIONS.load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "no image may be created for an unsignalled fence"
+        );
+
+        writer.write_all(&[1]).expect("signal the fence");
+        let imported =
+            import_window_frame(&context, &frame, &fds).expect("the signalled frame imports");
+        assert_eq!(imported.width, exported.width);
+        assert_eq!(imported.height, exported.height);
+        assert_eq!(
+            IMAGE_CREATIONS.load(std::sync::atomic::Ordering::Relaxed),
+            before + 1,
+            "exactly one image exists for the signalled frame"
+        );
+    }
+
     #[test]
     fn an_unknown_fourcc_is_refused() {
         let frame = frame(0xDEAD_BEEF, DRM_FORMAT_MOD_LINEAR, 1);
@@ -1010,6 +1134,12 @@ mod tests {
     #[test]
     #[ignore = "needs the host GPU"]
     fn a_window_dmabuf_encodes_one_frame() {
+        // Serialise with the fence test: both create images and one of them
+        // asserts on the process-global `IMAGE_CREATIONS`.
+        let _images = IMAGE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
         use nesprotocol::v4::window_ipc::BufferPlane;
         use pixelforge::{
             Codec, ColorSpec, ConversionPreference, EncodeConfig, Encoder, Frame, Handoff,
