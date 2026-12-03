@@ -1,5 +1,7 @@
 # v4 core design — for team review
 
+**Superseded for scope and wire design by `2026-12-03-v4-streaming-core-design.md`.** This document remains the record of the Phase 0 baseline and the client import.
+
 **Status: draft for approval. No product code written.** Work tree: `/mnt/INSTANCES/DEV/nestri/v4-core`, branch `v4-core`, cut from the v2 state `7670988` (2026-10-09). This supersedes the earlier draft `2026-11-26-v4-core-design.md`.
 
 ## Intent and why
