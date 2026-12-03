@@ -16,6 +16,7 @@ pub mod reassembly;
 pub mod session_record;
 pub mod sha256;
 pub mod ticket;
+pub mod v4;
 
 pub use audio::{AudioDecodeHandle, spawn_audio_decode};
 pub use gamepad::{Gamepads, InjectedEvent, Rumble, RumbleSink};
