@@ -13,15 +13,15 @@
 //! offset  0  magic u32 LE          0x4E34_5731, "N4W1"
 //! offset  4  version u16 LE        1
 //! offset  6  kind u8               see KIND_*
-//! offset  7  flags u16 LE          reserved: 0
-//! offset  9  reserved [u8; 3]      must be 0
-//! offset 12  body_len u32 LE       bytes after the header; exactly one datagram
+//! offset  7  flags u8              reserved: 0
+//! offset  8  body_len u32 LE       bytes after the header; exactly one datagram
+//! offset 12  reserved u32 LE       must be 0
 //! ```
 //!
-//! Sixteen bytes. The named fields sum to thirteen, so three reserved bytes
-//! make up the documented sixteen rather than letting each side choose its own
-//! padding. They are refused when set, not ignored: a version that later
-//! defines them relies on this one having refused them.
+//! Sixteen bytes, no padding between fields: twelve bytes of meaning and a
+//! four-byte reserved word. The reserved bytes are refused when set, not
+//! ignored: a version that later defines them relies on this one having refused
+//! them.
 //!
 //! The body carries no second copy of `kind` or `flags`. The header is the one
 //! authority for what a message is; a body that repeated the discriminator
@@ -60,7 +60,25 @@
 //! datagram whose descriptors disagree with its message. A receiver that
 //! trusted only the sender's check would accept a frame from any other
 //! implementation of this codec, and would then import planes it does not have.
-//! Descriptors received for a refused message are closed by being dropped.
+//!
+//! The receiver takes ownership of every descriptor the kernel installed
+//! *before* it looks at any message or truncation flag. A refusal that returns
+//! while descriptors sit installed in the process leaks them — nothing else
+//! can close a descriptor number this process has never seen — so even a
+//! truncated datagram's descriptors are wrapped and then closed. The kernel
+//! copies as many descriptors as fit when it truncates an `SCM_RIGHTS`
+//! message, which is exactly the case that must not leak.
+//!
+//! # Ancillary buffer
+//!
+//! The receive buffer is sized for the wire's maximum descriptors *plus* the
+//! control messages a receiver can ask its own socket for: `SO_PASSCRED`
+//! delivers `SCM_CREDENTIALS` on every datagram, and a timestamping socket
+//! delivers a timestamp. A buffer sized for exactly five descriptors would
+//! refuse every legitimate frame the moment credentials were enabled. Known
+//! control messages are accepted and ignored; any other level or type is
+//! refused explicitly rather than skipped, so a control message this build
+//! does not understand cannot pass unexamined.
 //!
 //! # Refusals
 //!
@@ -68,22 +86,24 @@
 //! reserved bytes, a body length that disagrees with the datagram (either
 //! direction — a short body is not a shorter message, and trailing bytes are a
 //! second message nobody framed), a body the wrong size for its kind, window id
-//! 0, a frame with no planes or more than [`MAX_WINDOW_IPC_PLANES`], and a
-//! descriptor count that is not `plane_count + 1` or `0`.
+//! 0, a frame with no planes or more than [`MAX_WINDOW_IPC_PLANES`], a frame
+//! with a zero width, height or stride or a dimension past
+//! [`MAX_WINDOW_IPC_DIMENSION`], and a descriptor count that is not
+//! `plane_count + 1` or `0`.
 //!
 //! # Buffers
 //!
 //! [`encode_window_ipc`] refuses a message past [`MAX_WINDOW_IPC`], and
 //! [`recv_window_ipc`] reads into the caller's buffer — it allocates nothing
-//! but the descriptor list. A caller therefore passes a `MAX_WINDOW_IPC`-byte
-//! buffer and a datagram longer than it is refused with `MSG_TRUNC` rather than
-//! silently truncated.
+//! but the descriptor list and one aligned ancillary buffer. A caller therefore
+//! passes a `MAX_WINDOW_IPC`-byte buffer and a datagram longer than it is
+//! refused with `MSG_TRUNC` rather than silently truncated.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixDatagram;
 
-use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
+use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
 use thiserror::Error;
 
 use super::WireError;
@@ -99,8 +119,8 @@ pub const WINDOW_IPC_MAGIC: u32 = 0x4E34_5731;
 /// refuse the whole datagram rather than read a field at the wrong offset.
 pub const WINDOW_IPC_VERSION: u16 = 1;
 
-/// The fixed header width: `magic(4) + version(2) + kind(1) + flags(2) +
-/// reserved(3) + body_len(4)`.
+/// The fixed header width: `magic(4) + version(2) + kind(1) + flags(1) +
+/// body_len(4) + reserved(4)`.
 pub const WINDOW_IPC_HEADER_LEN: usize = 16;
 
 /// The largest datagram this wire carries: 64 KiB, header included.
@@ -123,6 +143,14 @@ pub const MAX_WINDOW_IPC_PLANES: usize = 4;
 
 /// The most descriptors one message can carry: one per plane, plus the sync fd.
 pub const MAX_WINDOW_IPC_FDS: usize = MAX_WINDOW_IPC_PLANES + 1;
+
+/// The largest width or height a frame may describe: 16 384 pixels.
+///
+/// This is the framebuffer bound the graphics stack reports (DRM and Vulkan
+/// both stop at 2^14), so a larger value is a sender bug, not a picture. It is
+/// a wire sanity bound, not a profile check: a codec's own limits are narrower
+/// and belong to the encoder, not to the transport that carries the buffer.
+pub const MAX_WINDOW_IPC_DIMENSION: u32 = 16_384;
 
 // ── Kind bytes ─────────────────────────────────────────────────
 
@@ -149,8 +177,8 @@ const OFFSET_MAGIC: usize = 0;
 const OFFSET_VERSION: usize = 4;
 const OFFSET_KIND: usize = 6;
 const OFFSET_FLAGS: usize = 7;
-const OFFSET_RESERVED: usize = 9;
-const OFFSET_BODY_LEN: usize = 12;
+const OFFSET_BODY_LEN: usize = 8;
+const OFFSET_RESERVED: usize = 12;
 
 /// `window(8) + seq(4) + width(4) + height(4) + fourcc(4) + modifier(8) +
 /// plane_count(2)`.
@@ -319,6 +347,37 @@ pub enum WindowIpcError {
     #[error("window IPC buffer frame declares {declared} planes; this build carries at most {max}")]
     TooManyPlanes { declared: usize, max: usize },
 
+    /// A frame field that names no picture.
+    #[error("window IPC buffer frame {field} is zero")]
+    ZeroFrameField { field: &'static str },
+
+    /// A frame dimension past what any framebuffer can be.
+    #[error("window IPC buffer frame {field} is {value}; the largest is {max}")]
+    FrameFieldTooLarge {
+        field: &'static str,
+        value: u32,
+        max: u32,
+    },
+
+    /// The kernel delivered a datagram longer than the receive buffer and cut
+    /// it. Refused rather than decoded: the missing tail may hold the whole
+    /// body, and a frame cut in half is not a smaller frame.
+    #[error("window IPC datagram is longer than the {buffer}-byte receive buffer")]
+    DatagramTruncated { buffer: usize },
+
+    /// The kernel delivered more ancillary data than the receiver's buffer
+    /// holds and cut it. The descriptors it did install are closed before this
+    /// is returned; `fds` says how many were.
+    #[error(
+        "window IPC ancillary data overflows the receive buffer; {fds} descriptors were closed"
+    )]
+    AncillaryTruncated { fds: usize },
+
+    /// A control message this wire does not define. Skipped, a message this
+    /// build does not understand would still accompany a frame it does.
+    #[error("window IPC datagram carries an undefined control message {kind} at level {level}")]
+    UnknownAncillary { level: i32, kind: i32 },
+
     /// A descriptor count that does not match the message.
     #[error("window IPC message needs {expected} file descriptors but {got} were passed")]
     FdCountMismatch { expected: usize, got: usize },
@@ -361,10 +420,10 @@ pub fn encode_window_ipc(message: &WindowIpc) -> Result<Vec<u8>, WindowIpcError>
     out.extend_from_slice(&WINDOW_IPC_MAGIC.to_le_bytes());
     out.extend_from_slice(&WINDOW_IPC_VERSION.to_le_bytes());
     out.push(message.kind());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&[0u8; 3]);
+    out.push(0);
     // The body already fits `MAX_WINDOW_IPC`, so the cast cannot lose bits.
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
     debug_assert_eq!(out.len(), WINDOW_IPC_HEADER_LEN);
     out.extend_from_slice(&body);
     Ok(out)
@@ -408,20 +467,18 @@ pub fn decode_window_ipc(bytes: &[u8]) -> Result<WindowIpc, WindowIpcError> {
         });
     }
 
-    let flags = u16::from_le_bytes([bytes[OFFSET_FLAGS], bytes[OFFSET_FLAGS + 1]]);
+    let flags = bytes[OFFSET_FLAGS];
     if flags != 0 {
         return Err(WindowIpcError::ReservedField {
             field: "flags",
             value: u64::from(flags),
         });
     }
-    if let Some(byte) = bytes[OFFSET_RESERVED..OFFSET_BODY_LEN]
-        .iter()
-        .find(|byte| **byte != 0)
-    {
+    let reserved = u32_at(bytes, OFFSET_RESERVED);
+    if reserved != 0 {
         return Err(WindowIpcError::ReservedField {
             field: "reserved",
-            value: u64::from(*byte),
+            value: u64::from(reserved),
         });
     }
 
@@ -489,6 +546,7 @@ fn frame_body(frame: &BufferFrame) -> Result<Vec<u8>, WindowIpcError> {
             max: MAX_WINDOW_IPC_PLANES,
         });
     }
+    check_frame_fields(frame)?;
 
     let mut body = Vec::with_capacity(FRAME_FIXED_LEN + PLANE_LEN * frame.planes.len());
     body.extend_from_slice(&frame.window.to_le_bytes());
@@ -612,7 +670,7 @@ fn decode_frame(body: &[u8]) -> Result<BufferFrame, WindowIpcError> {
     let window = u64_at(body, 0);
     check_window(window)?;
     let modifier = u64_at(body, 24);
-    let planes = (0..count)
+    let planes: Vec<BufferPlane> = (0..count)
         .map(|plane| {
             let offset = FRAME_FIXED_LEN + PLANE_LEN * plane;
             BufferPlane {
@@ -622,7 +680,7 @@ fn decode_frame(body: &[u8]) -> Result<BufferFrame, WindowIpcError> {
         })
         .collect();
 
-    Ok(BufferFrame {
+    let frame = BufferFrame {
         window,
         seq: u32_at(body, 8),
         width: u32_at(body, 12),
@@ -630,7 +688,38 @@ fn decode_frame(body: &[u8]) -> Result<BufferFrame, WindowIpcError> {
         fourcc: u32_at(body, 20),
         modifier,
         planes,
-    })
+    };
+    // The decoder applies the same refusal as the encoder: a sender must not be
+    // able to put a frame on the wire that its own reader would refuse, and a
+    // reader must refuse one from a sender that did not check.
+    check_frame_fields(&frame)?;
+    Ok(frame)
+}
+
+/// A frame's dimensions and strides must describe a picture.
+///
+/// Zero is not a small picture: a zero-width, zero-height or zero-stride plane
+/// has no rows to read and would import as an empty or unbound image. The
+/// dimension ceiling is the framebuffer bound, not a codec profile. Offsets are
+/// deliberately not checked: the buffer's total size is not on the wire, so an
+/// offset cannot be judged without inventing one.
+fn check_frame_fields(frame: &BufferFrame) -> Result<(), WindowIpcError> {
+    for (field, value) in [("width", frame.width), ("height", frame.height)] {
+        if value == 0 {
+            return Err(WindowIpcError::ZeroFrameField { field });
+        }
+        if value > MAX_WINDOW_IPC_DIMENSION {
+            return Err(WindowIpcError::FrameFieldTooLarge {
+                field,
+                value,
+                max: MAX_WINDOW_IPC_DIMENSION,
+            });
+        }
+    }
+    if frame.planes.iter().any(|plane| plane.stride == 0) {
+        return Err(WindowIpcError::ZeroFrameField { field: "stride" });
+    }
+    Ok(())
 }
 
 /// Window id 0 names nothing, on this wire as on the control wire.
@@ -721,9 +810,12 @@ pub fn send_window_ipc(
 /// # Errors
 ///
 /// [`io::ErrorKind::InvalidInput`] when `buf` cannot hold a header,
-/// [`io::ErrorKind::InvalidData`] for every codec refusal and for a descriptor
-/// count that is not the message's `fd_count`, and whatever the socket reports.
-/// Descriptors that arrived for a refused message are closed before returning.
+/// [`io::ErrorKind::InvalidData`] for every codec refusal, a truncated datagram
+/// or ancillary buffer, an undefined control message, and a descriptor count
+/// that is not the message's `fd_count`, and whatever the socket reports.
+///
+/// Every descriptor the kernel installed is owned by this function before any
+/// flag or field is examined, so a refusal closes them instead of leaking them.
 pub fn recv_window_ipc(
     socket: &UnixDatagram,
     buf: &mut [u8],
@@ -738,55 +830,143 @@ pub fn recv_window_ipc(
         ));
     }
 
-    let mut cmsg_space = nix::cmsg_space!([RawFd; MAX_WINDOW_IPC_FDS]);
-    let mut iov = [io::IoSliceMut::new(buf)];
-    let msg = recvmsg::<()>(
-        socket.as_raw_fd(),
-        &mut iov,
-        Some(cmsg_space.as_mut_slice()),
-        MsgFlags::MSG_CMSG_CLOEXEC,
-    )
-    .map_err(io::Error::from)?;
-
-    if msg.flags.contains(MsgFlags::MSG_TRUNC) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "window IPC datagram is longer than the {}-byte receive buffer",
-                buf.len()
-            ),
-        ));
+    // `u64` words, so the kernel writes `cmsghdr`s into an aligned buffer. The
+    // space is for the wire's descriptors plus the control messages the
+    // receiver's own socket options add, not the wire's descriptors alone.
+    let mut control = vec![0u64; ancillary_space().div_ceil(core::mem::size_of::<u64>())];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let mut mhdr = libc::msghdr {
+        msg_name: std::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: &mut iov,
+        msg_iovlen: 1,
+        msg_control: control.as_mut_ptr().cast(),
+        msg_controllen: control.len() * core::mem::size_of::<u64>(),
+        msg_flags: 0,
+    };
+    // SAFETY: `mhdr` names `buf` and `control`, both live across the call, and
+    // every length is exactly its buffer's length.
+    let received = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut mhdr, libc::MSG_CMSG_CLOEXEC) };
+    if received < 0 {
+        return Err(io::Error::last_os_error());
     }
 
-    let mut fds = Vec::new();
-    // `cmsgs` refuses to iterate a truncated control buffer (ENOBUFS), so a
-    // sender that attached more descriptors than this wire allows is refused
-    // here rather than silently losing the extras.
-    for cmsg in msg.cmsgs().map_err(io::Error::from)? {
-        if let ControlMessageOwned::ScmRights(received) = cmsg {
-            for fd in received {
-                // SAFETY: the kernel installed these descriptors in this
-                // process for this message and handed sole ownership over.
-                fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
-            }
-        }
+    // Ownership first. The kernel has installed these descriptors in this
+    // process, and this list is the only handle that can close them: checking a
+    // truncation flag before wrapping them is what leaks a refused frame.
+    let fds = ancillary_fds(&mhdr).map_err(refusal)?;
+
+    if mhdr.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Err(refusal(WindowIpcError::AncillaryTruncated {
+            fds: fds.len(),
+        }));
+    }
+    if mhdr.msg_flags & libc::MSG_TRUNC != 0 {
+        return Err(refusal(WindowIpcError::DatagramTruncated {
+            buffer: buf.len(),
+        }));
     }
 
-    let got = msg.bytes.min(buf.len());
-    let message = decode_window_ipc(&buf[..got])
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let got = received as usize;
+    if got > buf.len() {
+        // `MSG_TRUNC` is the only way a datagram outgrows the buffer and it
+        // returned above; this keeps the slice in bounds regardless.
+        return Err(refusal(WindowIpcError::DatagramTruncated {
+            buffer: buf.len(),
+        }));
+    }
+    let message = decode_window_ipc(&buf[..got]).map_err(refusal)?;
     let expected = message.fd_count();
     if fds.len() != expected {
         // `fds` is dropped here, which closes every descriptor it owns.
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            WindowIpcError::FdCountMismatch {
-                expected,
-                got: fds.len(),
-            },
-        ));
+        return Err(refusal(WindowIpcError::FdCountMismatch {
+            expected,
+            got: fds.len(),
+        }));
     }
     Ok((message, fds))
+}
+
+/// How much ancillary space one datagram may need.
+///
+/// The wire's descriptors plus the control messages the receiving socket can be
+/// asked to add: `SO_PASSCRED` credentials, and one timestamp for a socket with
+/// timestamping enabled. The kernel may deliver those alongside the
+/// `SCM_RIGHTS`; a buffer sized for the descriptors alone reports `MSG_CTRUNC`
+/// for a perfectly good frame the moment credentials are enabled.
+fn ancillary_space() -> usize {
+    nix::sys::socket::cmsg_space::<[RawFd; MAX_WINDOW_IPC_FDS]>()
+        + nix::sys::socket::cmsg_space::<libc::ucred>()
+        + nix::sys::socket::cmsg_space::<libc::timespec>()
+}
+
+/// Take ownership of every descriptor in a received control buffer.
+///
+/// Walks the buffer the kernel filled with `CMSG_FIRSTHDR`/`CMSG_NXTHDR` rather
+/// than a parsed iterator: the iterator refuses to run once the control data is
+/// truncated, and the descriptors that did fit are exactly the ones that must
+/// still be closed. The kernel copies as many descriptors as fit and sets
+/// `MSG_CTRUNC`, so this is the path a hostile or oversized frame takes.
+///
+/// Known control messages are ignored — credentials and timestamps are the
+/// receiver's own socket options talking, not part of this wire. Any other
+/// level or type is refused; descriptors collected so far are closed by being
+/// dropped.
+fn ancillary_fds(mhdr: &libc::msghdr) -> Result<Vec<OwnedFd>, WindowIpcError> {
+    let mut fds = Vec::new();
+    // SAFETY: the walk reads only headers the kernel wrote inside
+    // `msg_control`/`msg_controllen`; `CMSG_NXTHDR` stops at that bound.
+    let mut header = unsafe { libc::CMSG_FIRSTHDR(mhdr) };
+    while !header.is_null() {
+        // SAFETY: `header` points inside the kernel-filled control buffer.
+        let cmsg = unsafe { &*header };
+        if cmsg.cmsg_level != libc::SOL_SOCKET {
+            return Err(WindowIpcError::UnknownAncillary {
+                level: cmsg.cmsg_level,
+                kind: cmsg.cmsg_type,
+            });
+        }
+        match cmsg.cmsg_type {
+            libc::SCM_RIGHTS => {
+                // SAFETY: `CMSG_LEN(0)` is the header's own length, so what
+                // remains is the descriptor array the kernel wrote.
+                let payload = cmsg
+                    .cmsg_len
+                    .saturating_sub(unsafe { libc::CMSG_LEN(0) } as usize);
+                let count = payload / core::mem::size_of::<RawFd>();
+                // SAFETY: a kernel-written `SCM_RIGHTS` holds `count` integers
+                // at `CMSG_DATA`, inside the same control buffer.
+                let data = unsafe { libc::CMSG_DATA(header).cast::<RawFd>() };
+                for index in 0..count {
+                    // SAFETY: the kernel installed this descriptor in this
+                    // process for this message; nothing else owns it.
+                    let fd = unsafe { *data.add(index) };
+                    fds.push(unsafe { OwnedFd::from_raw_fd(fd) });
+                }
+            }
+            libc::SCM_CREDENTIALS
+            | libc::SCM_TIMESTAMP
+            | libc::SCM_TIMESTAMPNS
+            | libc::SCM_TIMESTAMPING => {}
+            kind => {
+                return Err(WindowIpcError::UnknownAncillary {
+                    level: cmsg.cmsg_level,
+                    kind,
+                });
+            }
+        }
+        // SAFETY: the same walk; null once the next header would not fit.
+        header = unsafe { libc::CMSG_NXTHDR(mhdr, header) };
+    }
+    Ok(fds)
+}
+
+/// A typed refusal carried as an `io::Error`.
+fn refusal(error: WindowIpcError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
 #[cfg(test)]
@@ -884,6 +1064,41 @@ mod tests {
 
     fn inode(fd: impl AsFd) -> u64 {
         fstat(fd).expect("fstat").st_ino
+    }
+
+    /// How many descriptors in this process refer to one of `inodes`.
+    ///
+    /// Counting `/proc/self/fd` outright would see every other test's pipes,
+    /// because cargo runs tests in parallel threads. Limiting the count to the
+    /// inodes this test sent makes the check about this datagram alone: a
+    /// descriptor the kernel installed for it points at one of these pipes, and
+    /// a leaked one keeps pointing at it after the refusal.
+    fn fds_referencing(inodes: &[u64]) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("procfs lists this process's descriptors")
+            .filter_map(Result::ok)
+            .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+            .filter(|target| {
+                let target = target.to_string_lossy();
+                target
+                    .strip_prefix("pipe:[")
+                    .and_then(|rest| rest.strip_suffix(']'))
+                    .and_then(|inode| inode.parse::<u64>().ok())
+                    .is_some_and(|inode| inodes.contains(&inode))
+            })
+            .count()
+    }
+
+    fn inodes(fds: &[OwnedFd]) -> Vec<u64> {
+        fds.iter().map(inode).collect()
+    }
+
+    /// The typed refusal an `io::Error` carries.
+    fn typed(error: &io::Error) -> &WindowIpcError {
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<WindowIpcError>())
+            .unwrap_or_else(|| panic!("{error} carries no typed window IPC refusal"))
     }
 
     /// Attach `fds` to `bytes` without the codec's own fd-count check, so the
@@ -1023,21 +1238,66 @@ mod tests {
             .expect("a frame with no fds is still one datagram");
         let err = recv_window_ipc(&receiver, &mut buf).expect_err("no fds is not three");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            typed(&err),
+            &WindowIpcError::FdCountMismatch {
+                expected: 3,
+                got: 0,
+            },
+            "the refusal names the count it wanted"
+        );
 
-        send_raw(&sender, &bytes, &raw(&pipes(2)));
+        let two = pipes(2);
+        let watched = inodes(&two);
+        send_raw(&sender, &bytes, &raw(&two));
+        let before = fds_referencing(&watched);
         let err = recv_window_ipc(&receiver, &mut buf).expect_err("two fds is not three");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            typed(&err),
+            &WindowIpcError::FdCountMismatch {
+                expected: 3,
+                got: 2,
+            }
+        );
+        assert_eq!(
+            fds_referencing(&watched),
+            before,
+            "the two delivered descriptors were closed"
+        );
 
-        send_raw(&sender, &bytes, &raw(&pipes(4)));
+        let four = pipes(4);
+        let watched = inodes(&four);
+        send_raw(&sender, &bytes, &raw(&four));
+        let before = fds_referencing(&watched);
         let err = recv_window_ipc(&receiver, &mut buf).expect_err("four fds is not three");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            typed(&err),
+            &WindowIpcError::FdCountMismatch {
+                expected: 3,
+                got: 4,
+            }
+        );
+        assert_eq!(
+            fds_referencing(&watched),
+            before,
+            "all four delivered descriptors were closed"
+        );
 
         // The right count arrives intact.
         let right = pipes(3);
+        let watched = inodes(&right);
         send_window_ipc(&sender, &message, &raw(&right)).expect("sends");
+        let before = fds_referencing(&watched);
         let (got, fds) = recv_window_ipc(&receiver, &mut buf).expect("receives");
         assert_eq!(got, message);
         assert_eq!(fds.len(), 3);
+        assert_eq!(
+            fds_referencing(&watched),
+            before + 3,
+            "an accepted frame owns its descriptors"
+        );
     }
 
     #[test]
@@ -1087,7 +1347,7 @@ mod tests {
             "header flags are reserved"
         );
         let mut bad = good.clone();
-        bad[9] = 1;
+        bad[12] = 1;
         assert!(
             matches!(
                 decode_window_ipc(&bad),
@@ -1099,7 +1359,7 @@ mod tests {
         // A declared body longer than the datagram, and more bytes than the
         // header declared. Both are the sender's framing, not a short message.
         let mut bad = good.clone();
-        bad[12..16].copy_from_slice(&9u32.to_le_bytes());
+        bad[8..12].copy_from_slice(&9u32.to_le_bytes());
         assert_eq!(
             decode_window_ipc(&bad),
             Err(WindowIpcError::TruncatedBody {
@@ -1126,7 +1386,7 @@ mod tests {
         // The body length frames exactly one message, so a body the wrong size
         // for its kind is refused rather than read past.
         let mut bad = good.clone();
-        bad[12..16].copy_from_slice(&0u32.to_le_bytes());
+        bad[8..12].copy_from_slice(&0u32.to_le_bytes());
         bad.truncate(WINDOW_IPC_HEADER_LEN);
         assert_eq!(
             decode_window_ipc(&bad),
@@ -1246,5 +1506,290 @@ mod tests {
         assert_eq!(decode_window_ipc(&bytes), Err(WindowIpcError::ZeroWindowId));
 
         assert!(encode_window_ipc(&WindowIpc::Primary(None)).is_ok());
+    }
+
+    #[test]
+    fn the_header_layout_is_the_documented_one() {
+        let bytes = encode_window_ipc(&WindowIpc::Closed(7)).expect("encodes");
+        assert_eq!(
+            &bytes[..WINDOW_IPC_HEADER_LEN],
+            &[
+                0x31,
+                0x57,
+                0x34,
+                0x4E, // magic "N4W1", little-endian
+                0x01,
+                0x00,        // version 1
+                KIND_CLOSED, // kind
+                0x00,        // flags, reserved
+                0x08,
+                0x00,
+                0x00,
+                0x00, // body length: one window id
+                0x00,
+                0x00,
+                0x00,
+                0x00, // reserved
+            ],
+            "every field is at the offset the plan documents"
+        );
+    }
+
+    #[test]
+    fn a_truncated_datagram_closes_the_descriptors_it_delivered() {
+        let (sender, receiver) = seqpacket_pair();
+        let message = WindowIpc::BufferFrame(frame());
+        let bytes = encode_window_ipc(&message).expect("encodes");
+        assert!(bytes.len() > 32, "the datagram has to outgrow the buffer");
+        let fds = pipes(3);
+        send_window_ipc(&sender, &message, &raw(&fds)).expect("sends");
+
+        let watched = inodes(&fds);
+        let before = fds_referencing(&watched);
+        let mut small = [0u8; 32];
+        let error = recv_window_ipc(&receiver, &mut small).expect_err("32 bytes cuts the frame");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            typed(&error),
+            &WindowIpcError::DatagramTruncated { buffer: 32 }
+        );
+        assert_eq!(
+            fds_referencing(&watched),
+            before,
+            "a cut datagram still delivered its three descriptors; they must be closed"
+        );
+    }
+
+    #[test]
+    fn truncated_ancillary_data_closes_the_descriptors_it_delivered() {
+        let (sender, receiver) = seqpacket_pair();
+        let bytes = encode_window_ipc(&WindowIpc::BufferFrame(frame())).expect("encodes");
+        // More descriptors than the ancillary buffer holds. The kernel installs
+        // the ones that fit and reports the cut, so those descriptors are this
+        // process's to close even though no message is ever decoded.
+        let many = pipes(30);
+        let watched = inodes(&many);
+        send_raw(&sender, &bytes, &raw(&many));
+
+        let before = fds_referencing(&watched);
+        let mut buf = vec![0u8; MAX_WINDOW_IPC];
+        let error = recv_window_ipc(&receiver, &mut buf).expect_err("control data overflows");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        match typed(&error) {
+            WindowIpcError::AncillaryTruncated { fds } => assert!(
+                *fds > 0,
+                "the kernel installed the descriptors that fit, so the refusal has some to close"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            fds_referencing(&watched),
+            before,
+            "every installed descriptor was closed"
+        );
+    }
+
+    #[test]
+    fn a_credential_carrying_datagram_still_round_trips() {
+        let (sender, receiver) = seqpacket_pair();
+        nix::sys::socket::setsockopt(&receiver, nix::sys::socket::sockopt::PassCred, &true)
+            .expect("SO_PASSCRED on the receiving socket");
+
+        let message = WindowIpc::BufferFrame(frame());
+        let fds = pipes(3);
+        send_window_ipc(&sender, &message, &raw(&fds)).expect("sends");
+
+        let before = fds_referencing(&inodes(&fds));
+        let mut buf = vec![0u8; MAX_WINDOW_IPC];
+        let (got, received) = recv_window_ipc(&receiver, &mut buf)
+            .expect("a credential beside the descriptors is not a refusal");
+        assert_eq!(got, message);
+        assert_eq!(
+            received.len(),
+            3,
+            "the frame's descriptors, not the credentials"
+        );
+        assert_eq!(
+            fds_referencing(&inodes(&fds)),
+            before + 3,
+            "the accepted descriptors are owned"
+        );
+    }
+
+    #[test]
+    fn a_frame_with_zero_width_is_refused() {
+        let mut bad = frame();
+        bad.width = 0;
+        assert_eq!(
+            encode_window_ipc(&WindowIpc::BufferFrame(bad)),
+            Err(WindowIpcError::ZeroFrameField { field: "width" })
+        );
+
+        // The decode side is the wire's authority, so it refuses too.
+        let mut bytes = encode_window_ipc(&WindowIpc::BufferFrame(frame())).expect("encodes");
+        let at = WINDOW_IPC_HEADER_LEN + 12;
+        bytes[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_window_ipc(&bytes),
+            Err(WindowIpcError::ZeroFrameField { field: "width" })
+        );
+    }
+
+    #[test]
+    fn a_frame_with_zero_height_is_refused() {
+        let mut bad = frame();
+        bad.height = 0;
+        assert_eq!(
+            encode_window_ipc(&WindowIpc::BufferFrame(bad)),
+            Err(WindowIpcError::ZeroFrameField { field: "height" })
+        );
+
+        let mut bytes = encode_window_ipc(&WindowIpc::BufferFrame(frame())).expect("encodes");
+        let at = WINDOW_IPC_HEADER_LEN + 16;
+        bytes[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_window_ipc(&bytes),
+            Err(WindowIpcError::ZeroFrameField { field: "height" })
+        );
+    }
+
+    #[test]
+    fn a_frame_with_zero_stride_is_refused() {
+        let mut bad = frame();
+        bad.planes[0].stride = 0;
+        assert_eq!(
+            encode_window_ipc(&WindowIpc::BufferFrame(bad)),
+            Err(WindowIpcError::ZeroFrameField { field: "stride" })
+        );
+
+        // The second plane's stride, at the end of the last plane record.
+        let mut bytes = encode_window_ipc(&WindowIpc::BufferFrame(frame())).expect("encodes");
+        bytes.truncate(bytes.len() - 4);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_window_ipc(&bytes),
+            Err(WindowIpcError::ZeroFrameField { field: "stride" })
+        );
+    }
+
+    #[test]
+    fn a_frame_with_an_oversized_width_is_refused() {
+        let mut bad = frame();
+        bad.width = MAX_WINDOW_IPC_DIMENSION + 1;
+        assert_eq!(
+            encode_window_ipc(&WindowIpc::BufferFrame(bad)),
+            Err(WindowIpcError::FrameFieldTooLarge {
+                field: "width",
+                value: MAX_WINDOW_IPC_DIMENSION + 1,
+                max: MAX_WINDOW_IPC_DIMENSION,
+            })
+        );
+
+        let mut bytes = encode_window_ipc(&WindowIpc::BufferFrame(frame())).expect("encodes");
+        let at = WINDOW_IPC_HEADER_LEN + 12;
+        bytes[at..at + 4].copy_from_slice(&(MAX_WINDOW_IPC_DIMENSION + 1).to_le_bytes());
+        assert_eq!(
+            decode_window_ipc(&bytes),
+            Err(WindowIpcError::FrameFieldTooLarge {
+                field: "width",
+                value: MAX_WINDOW_IPC_DIMENSION + 1,
+                max: MAX_WINDOW_IPC_DIMENSION,
+            })
+        );
+
+        // Exactly the ceiling is a legal dimension.
+        let mut at_limit = frame();
+        at_limit.width = MAX_WINDOW_IPC_DIMENSION;
+        assert!(encode_window_ipc(&WindowIpc::BufferFrame(at_limit)).is_ok());
+    }
+
+    #[test]
+    fn a_frame_with_an_oversized_height_is_refused() {
+        let mut bad = frame();
+        bad.height = MAX_WINDOW_IPC_DIMENSION + 1;
+        assert_eq!(
+            encode_window_ipc(&WindowIpc::BufferFrame(bad)),
+            Err(WindowIpcError::FrameFieldTooLarge {
+                field: "height",
+                value: MAX_WINDOW_IPC_DIMENSION + 1,
+                max: MAX_WINDOW_IPC_DIMENSION,
+            })
+        );
+
+        let mut bytes = encode_window_ipc(&WindowIpc::BufferFrame(frame())).expect("encodes");
+        let at = WINDOW_IPC_HEADER_LEN + 16;
+        bytes[at..at + 4].copy_from_slice(&(MAX_WINDOW_IPC_DIMENSION + 1).to_le_bytes());
+        assert_eq!(
+            decode_window_ipc(&bytes),
+            Err(WindowIpcError::FrameFieldTooLarge {
+                field: "height",
+                value: MAX_WINDOW_IPC_DIMENSION + 1,
+                max: MAX_WINDOW_IPC_DIMENSION,
+            })
+        );
+    }
+
+    #[test]
+    fn a_message_past_the_datagram_ceiling_is_refused() {
+        // A title long enough that the record, and so the datagram, passes the
+        // 64 KiB ceiling; it still fits one `WindowInfo` TLV value, so the
+        // refusal is the ceiling and not the text limit.
+        let huge = WindowInfo {
+            title: "x".repeat(MAX_WINDOW_IPC_BODY),
+            app_id: None,
+            ..window(5)
+        };
+        match encode_window_ipc(&WindowIpc::Opened(huge)) {
+            Err(WindowIpcError::MessageTooLarge { len, max }) => {
+                assert!(len > MAX_WINDOW_IPC, "{len} is past the ceiling");
+                assert_eq!(max, MAX_WINDOW_IPC);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // And on the way in, before any field is read.
+        let oversized = vec![0u8; MAX_WINDOW_IPC + 1];
+        assert_eq!(
+            decode_window_ipc(&oversized),
+            Err(WindowIpcError::MessageTooLarge {
+                len: MAX_WINDOW_IPC + 1,
+                max: MAX_WINDOW_IPC,
+            })
+        );
+    }
+
+    #[test]
+    fn an_undefined_control_message_is_refused() {
+        // A control buffer built by hand: the kernel will not deliver a type
+        // this build does not know, and the walk must refuse it rather than
+        // skip past it.
+        let space = unsafe { libc::CMSG_SPACE(0) as usize };
+        let mut words = vec![0u64; space.div_ceil(core::mem::size_of::<u64>())];
+        let mhdr = libc::msghdr {
+            msg_name: std::ptr::null_mut(),
+            msg_namelen: 0,
+            msg_iov: std::ptr::null_mut(),
+            msg_iovlen: 0,
+            msg_control: words.as_mut_ptr().cast(),
+            msg_controllen: space,
+            msg_flags: 0,
+        };
+        // SAFETY: `words` holds exactly the space `CMSG_SPACE(0)` names.
+        let header = unsafe { libc::CMSG_FIRSTHDR(&mhdr) };
+        assert!(!header.is_null());
+        // SAFETY: `header` points at the buffer's first header.
+        unsafe {
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = 0x7F;
+            (*header).cmsg_len = libc::CMSG_LEN(0) as usize;
+        }
+
+        match ancillary_fds(&mhdr) {
+            Err(WindowIpcError::UnknownAncillary { level, kind }) => {
+                assert_eq!(level, libc::SOL_SOCKET);
+                assert_eq!(kind, 0x7F);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
