@@ -262,8 +262,13 @@ cargo test --workspace
 cargo check --workspace
 ```
 
-`cargo test --workspace`: **1256 passed, 0 failed, 29 ignored** across 43 test
-targets (unit, integration and doc-test), every suite `ok`.
+`cargo test --workspace`: **1264 passed, 0 failed, 29 ignored** across 43 test
+targets (unit, integration and doc-test), every suite `ok`. The first run at
+the acceptance commit was 1256; the eight additional tests are the whole-branch
+follow-up (`a_format_only_change_refuses_then_publishes_window_changed`,
+the two hidden-unmapped binding tests, the refused-subscription resume, the
+pid-move retract, the compositor-session-survives move, the late-binding
+geometry guard, and the synthetic-socket mode check).
 `cargo check --workspace`: **PASS** (`Finished dev profile`), only pre-existing
 warnings (e.g. the unused `anyhow` manifest dependency reported for
 `nesdoctor`).
