@@ -77,7 +77,13 @@ pub const KNOWN_FEATURES: FeatureSet = 0;
 //                    0x0001.
 //   0x0100..=0x01FF  control message discriminators, where a message carries
 //                    a sub-type inside its body.
-//   0x0200..=0x7FFF  control field tags: the fields of a control message.
+//   0x0200..=0x021F  audio descriptor fields, read inside the audio
+//                    descriptor's own length-delimited TLV value.
+//   0x0220..=0x023F  video descriptor fields, read inside the video
+//                    descriptor's own length-delimited TLV value.
+//   0x0240..=0x025F  receiver report and clock probe fields.
+//   0x0260..=0x7FFF  other control field tags: the fields of a control
+//                    message that no narrower block above owns.
 //   0x8000..=0xFFFF  media-extension tags, per-packet fields in the datagram
 //                    extension area.
 //

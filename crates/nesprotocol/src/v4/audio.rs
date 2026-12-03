@@ -9,11 +9,13 @@
 //! names such a stream: which codec, at what rate, in which speaker layout,
 //! with how long a frame, and with what opaque codec configuration.
 //!
-//! The layout is negotiated, never assumed: a client reports the layout of its
-//! device and the host picks a stream for it. If the host cannot encode it, the
-//! host says which layout it chose instead. Nothing here silently downmixes,
-//! and nothing here guesses a channel count from a layout number it does not
-//! know — an unknown layout id is refused so negotiation can choose another.
+//! The layout is negotiated, never assumed: a client reports the layout ids it
+//! supports in `ClientProfile::audio_layouts`, a bitmask of layout ids, and the
+//! host picks a stream for one of them. If the host cannot encode any of them,
+//! the host says which layout it chose instead. Nothing here silently
+//! downmixes, and nothing here guesses a channel count from a layout number it
+//! does not know — an unknown layout id is refused so negotiation can choose
+//! another from the client's mask.
 //!
 //! # Codec ids, not codec fields
 //!
@@ -39,6 +41,14 @@
 //! and the count is only meaningful as a property of the layout. A known
 //! layout's count is fixed (stereo 2, 5.1 6, 7.1 8) and is validated on encode
 //! and decode; a custom layout's count must equal the bits set in its mask.
+//! There is deliberately no `TAG_AUDIO_CHANNELS`: the layout value carries the
+//! channel count, so there is one place to say it and one place to check it.
+//!
+//! These fields occupy `0x0200..=0x021F`, the audio descriptor block in the
+//! wire's range table. A stream descriptor carries this body as one
+//! length-delimited TLV, so the numbers are scoped to that value and do not
+//! collide with the video (`0x0220..=0x023F`), report/clock
+//! (`0x0240..=0x025F`) or general control (`0x0260..=0x7FFF`) blocks.
 //!
 //! `frame_duration_us` is the codec's packet duration, not a relation to the
 //! video stream: audio is never synchronized to video, so no timestamp here
@@ -155,15 +165,20 @@ pub struct AudioStreamDescriptor {
     pub fec: Vec<u8>,
 }
 
-/// Tag for the stream id. Audio descriptor fields occupy `0x0200..=0x020F`;
-/// they are read inside an audio descriptor body, and the enclosing stream
-/// descriptor must not reuse these numbers for its own fields.
+/// Tag for the stream id.
+///
+/// Audio descriptor fields occupy `0x0200..=0x021F`, the block the wire's range
+/// table assigns to audio. The body is carried as one length-delimited TLV
+/// inside a stream descriptor, so these numbers are read inside that value.
 pub const TAG_AUDIO_STREAM: u16 = 0x0200;
 /// Tag for the codec id.
 pub const TAG_AUDIO_CODEC: u16 = 0x0201;
 /// Tag for the sample rate.
 pub const TAG_AUDIO_SAMPLE_RATE: u16 = 0x0202;
 /// Tag for the layout value: `[layout u16][channels u8][mask u64?]`.
+///
+/// The third byte is the channel count; there is no `TAG_AUDIO_CHANNELS`
+/// because the count is part of the layout, not a second statement of it.
 pub const TAG_AUDIO_LAYOUT: u16 = 0x0203;
 /// Tag for the codec frame duration.
 pub const TAG_AUDIO_FRAME_DURATION: u16 = 0x0204;
@@ -187,6 +202,10 @@ pub enum AudioError {
     #[error("audio stream declares 0 channels")]
     ZeroChannels,
 
+    /// A required numeric field was zero.
+    #[error("audio {field} is zero")]
+    ZeroField { field: &'static str },
+
     /// The declared channel count disagrees with the layout.
     #[error(
         "audio layout {layout} has {expected} speaker(s) but {declared} channel(s) were declared"
@@ -204,9 +223,9 @@ pub enum AudioError {
     #[error("audio layout id {id:#06x} is not one this build knows")]
     UnknownLayout { id: u16 },
 
-    /// The layout value is neither a named layout nor a masked one.
-    #[error("audio layout value is {len} bytes; expected 3, or 11 for a custom mask")]
-    BadLayoutLength { len: usize },
+    /// The layout value is the wrong width for the id it names.
+    #[error("audio layout value is {len} bytes; this layout id needs exactly {expected}")]
+    BadLayoutLength { len: usize, expected: usize },
 
     /// A required field did not arrive.
     #[error("audio descriptor is missing the {field} field")]
@@ -242,9 +261,9 @@ pub enum AudioError {
 /// # Errors
 ///
 /// [`AudioError::ZeroStreamId`], [`AudioError::ZeroChannels`],
-/// [`AudioError::LayoutChannelMismatch`], and [`AudioError::FieldTooLong`].
-/// Every check runs before the first byte is appended, so a refused descriptor
-/// leaves `out` untouched.
+/// [`AudioError::ZeroField`], [`AudioError::LayoutChannelMismatch`], and
+/// [`AudioError::FieldTooLong`]. Every check runs before the first byte is
+/// appended, so a refused descriptor leaves `out` untouched.
 pub fn encode_audio_descriptor(
     out: &mut Vec<u8>,
     descriptor: &AudioStreamDescriptor,
@@ -290,8 +309,8 @@ pub fn encode_audio_descriptor(
 /// [`AudioError::MissingField`], [`AudioError::BadFieldLength`],
 /// [`AudioError::UnknownLayout`], [`AudioError::BadLayoutLength`],
 /// [`AudioError::ZeroStreamId`], [`AudioError::ZeroChannels`],
-/// [`AudioError::LayoutChannelMismatch`], and [`AudioError::Wire`] for a body
-/// that is not a TLV list.
+/// [`AudioError::ZeroField`], [`AudioError::LayoutChannelMismatch`], and
+/// [`AudioError::Wire`] for a body that is not a TLV list.
 pub fn decode_audio_descriptor(body: &[u8]) -> Result<AudioStreamDescriptor, AudioError> {
     let tlvs = read_tlvs(body)?;
 
@@ -301,12 +320,22 @@ pub fn decode_audio_descriptor(body: &[u8]) -> Result<AudioStreamDescriptor, Aud
     }
     let codec_id = u16_field(&tlvs, TAG_AUDIO_CODEC, "codec_id")?;
     let sample_rate = u32_field(&tlvs, TAG_AUDIO_SAMPLE_RATE, "sample_rate")?;
+    if sample_rate == 0 {
+        return Err(AudioError::ZeroField {
+            field: "sample_rate",
+        });
+    }
 
     let layout_bytes =
         find_tlv(&tlvs, TAG_AUDIO_LAYOUT).ok_or(AudioError::MissingField { field: "layout" })?;
     let (layout, channels) = decode_layout(layout_bytes)?;
 
     let frame_duration_us = u32_field(&tlvs, TAG_AUDIO_FRAME_DURATION, "frame_duration_us")?;
+    if frame_duration_us == 0 {
+        return Err(AudioError::ZeroField {
+            field: "frame_duration_us",
+        });
+    }
 
     // Absent opaque blocks decode to empty, which is exactly what an empty
     // block encodes to. A present block is carried through untouched.
@@ -329,6 +358,16 @@ pub fn decode_audio_descriptor(body: &[u8]) -> Result<AudioStreamDescriptor, Aud
 fn validate(descriptor: &AudioStreamDescriptor) -> Result<(), AudioError> {
     if descriptor.stream_id == 0 {
         return Err(AudioError::ZeroStreamId);
+    }
+    if descriptor.sample_rate == 0 {
+        return Err(AudioError::ZeroField {
+            field: "sample_rate",
+        });
+    }
+    if descriptor.frame_duration_us == 0 {
+        return Err(AudioError::ZeroField {
+            field: "frame_duration_us",
+        });
     }
     check_channels(&descriptor.layout, descriptor.channels)?;
     for (field, len) in [
@@ -380,27 +419,43 @@ fn layout_value(layout: &ChannelLayout, channels: u8) -> Vec<u8> {
 /// Read `[layout u16][channels u8][mask u64?]` and validate the count.
 fn decode_layout(value: &[u8]) -> Result<(ChannelLayout, u8), AudioError> {
     if value.len() < 3 {
-        return Err(AudioError::BadLayoutLength { len: value.len() });
+        // Too short for even an id and a count; three bytes is the floor.
+        return Err(AudioError::BadLayoutLength {
+            len: value.len(),
+            expected: 3,
+        });
     }
     let id = u16::from_le_bytes([value[0], value[1]]);
     let channels = value[2];
+
     let layout = match id {
         LAYOUT_ID_STEREO => ChannelLayout::Stereo,
         LAYOUT_ID_SURROUND_51 => ChannelLayout::Surround51,
         LAYOUT_ID_SURROUND_71 => ChannelLayout::Surround71,
         LAYOUT_ID_CUSTOM => {
+            // Checked before indexing: the mask is the only part that is not a
+            // fixed prefix of the value.
             if value.len() != 11 {
-                return Err(AudioError::BadLayoutLength { len: value.len() });
+                return Err(AudioError::BadLayoutLength {
+                    len: value.len(),
+                    expected: 11,
+                });
             }
             let mask = u64::from_le_bytes(value[3..].try_into().expect("checked to be 8 bytes"));
             ChannelLayout::Custom(mask)
         }
-        // A named layout is exactly three bytes; eight extra bytes are a
-        // different encoding, not padding this build may drop.
+        // Refused before any length check: an id this build does not know has
+        // no expected width, and guessing one would be reinterpreting it.
         _ => return Err(AudioError::UnknownLayout { id }),
     };
+    // A named layout is exactly three bytes; eight extra bytes are a different
+    // encoding, not padding this build may drop. The message names the one
+    // width this id can have, not a choice.
     if id != LAYOUT_ID_CUSTOM && value.len() != 3 {
-        return Err(AudioError::BadLayoutLength { len: value.len() });
+        return Err(AudioError::BadLayoutLength {
+            len: value.len(),
+            expected: 3,
+        });
     }
     check_channels(&layout, channels)?;
     Ok((layout, channels))
@@ -453,9 +508,16 @@ mod tests {
         }
     }
 
-    fn layout_value(id: u16, channels: u8) -> Vec<u8> {
+    fn named_layout_bytes(id: u16, channels: u8) -> Vec<u8> {
         let [lo, hi] = id.to_le_bytes();
         vec![lo, hi, channels]
+    }
+
+    /// `[id u16][channels u8][mask u64]` for a custom layout.
+    fn custom_layout_bytes(channels: u8, mask: u64) -> Vec<u8> {
+        let mut value = named_layout_bytes(LAYOUT_ID_CUSTOM, channels);
+        value.extend_from_slice(&mask.to_le_bytes());
+        value
     }
 
     fn encoded(descriptor: &AudioStreamDescriptor) -> Vec<u8> {
@@ -498,7 +560,7 @@ mod tests {
             let value = find_tlv(&tlvs, TAG_AUDIO_LAYOUT).expect("layout is present");
             assert_eq!(
                 value,
-                layout_value(layout.id(), channels),
+                named_layout_bytes(layout.id(), channels),
                 "the layout is [layout u16][channels u8], not a second encoding"
             );
 
@@ -544,7 +606,7 @@ mod tests {
             7,
             CODEC_OPUS,
             48_000,
-            &layout_value(LAYOUT_ID_SURROUND_51, 2),
+            &named_layout_bytes(LAYOUT_ID_SURROUND_51, 2),
             20_000,
         );
         let err = decode_audio_descriptor(&forged).expect_err("must refuse");
@@ -577,8 +639,160 @@ mod tests {
 
     #[test]
     fn an_unknown_layout_id_is_refused_rather_than_guessed() {
-        let forged = body_with(7, CODEC_OPUS, 48_000, &layout_value(4, 2), 20_000);
+        let forged = body_with(7, CODEC_OPUS, 48_000, &named_layout_bytes(4, 2), 20_000);
         let err = decode_audio_descriptor(&forged).expect_err("must refuse");
         assert!(matches!(err, AudioError::UnknownLayout { id: 4 }));
+    }
+
+    #[test]
+    fn a_custom_mask_with_the_wrong_channel_count_is_refused() {
+        // Three bits set, four channels declared.
+        let mask = 0b1011u64;
+        let descriptor = sample(ChannelLayout::Custom(mask), 4);
+
+        let mut body = Vec::new();
+        let err = encode_audio_descriptor(&mut body, &descriptor).expect_err("must refuse");
+        assert!(matches!(
+            err,
+            AudioError::LayoutChannelMismatch {
+                expected: 3,
+                declared: 4,
+                ..
+            }
+        ));
+        assert!(body.is_empty());
+
+        let forged = body_with(7, CODEC_OPUS, 48_000, &custom_layout_bytes(4, mask), 20_000);
+        let err = decode_audio_descriptor(&forged).expect_err("must refuse");
+        assert!(matches!(
+            err,
+            AudioError::LayoutChannelMismatch {
+                expected: 3,
+                declared: 4,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn empty_config_and_fec_round_trip_as_empty() {
+        let mut descriptor = sample(ChannelLayout::Stereo, 2);
+        descriptor.config.clear();
+        descriptor.fec.clear();
+
+        let body = encoded(&descriptor);
+        let tlvs = read_tlvs(&body).expect("body is a TLV list");
+        assert!(
+            find_tlv(&tlvs, TAG_AUDIO_CONFIG).is_none(),
+            "an empty config must not become a zero-length TLV"
+        );
+        assert!(
+            find_tlv(&tlvs, TAG_AUDIO_FEC).is_none(),
+            "an empty FEC block must not become a zero-length TLV"
+        );
+
+        let decoded = decode_audio_descriptor(&body).expect("descriptor decodes");
+        assert_eq!(decoded, descriptor);
+        assert!(decoded.config.is_empty());
+        assert!(decoded.fec.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_tag_in_the_body_is_ignored() {
+        let mut forged = body_with(
+            7,
+            CODEC_OPUS,
+            48_000,
+            &named_layout_bytes(LAYOUT_ID_STEREO, 2),
+            20_000,
+        );
+        put_tlv(&mut forged, 0x7FFF, &[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let decoded = decode_audio_descriptor(&forged).expect("unknown tags are skipped");
+        assert_eq!(decoded.stream_id, 7);
+        assert_eq!(decoded.layout, ChannelLayout::Stereo);
+        assert_eq!(decoded.channels, 2);
+        assert!(decoded.config.is_empty());
+        assert!(decoded.fec.is_empty());
+    }
+
+    #[test]
+    fn an_oversized_config_is_refused() {
+        let mut descriptor = sample(ChannelLayout::Stereo, 2);
+        descriptor.config = vec![0u8; MAX_TLV_VALUE + 1];
+
+        let mut body = Vec::new();
+        let err = encode_audio_descriptor(&mut body, &descriptor).expect_err("must refuse");
+        assert!(matches!(
+            err,
+            AudioError::FieldTooLong {
+                field: "config",
+                max: MAX_TLV_VALUE,
+                ..
+            }
+        ));
+        assert!(body.is_empty());
+    }
+
+    #[test]
+    fn a_zero_sample_rate_is_refused() {
+        let mut descriptor = sample(ChannelLayout::Stereo, 2);
+        descriptor.sample_rate = 0;
+
+        let mut body = Vec::new();
+        let err = encode_audio_descriptor(&mut body, &descriptor).expect_err("must refuse");
+        assert!(matches!(
+            err,
+            AudioError::ZeroField {
+                field: "sample_rate"
+            }
+        ));
+        assert!(body.is_empty());
+
+        let forged = body_with(
+            7,
+            CODEC_OPUS,
+            0,
+            &named_layout_bytes(LAYOUT_ID_STEREO, 2),
+            20_000,
+        );
+        let err = decode_audio_descriptor(&forged).expect_err("must refuse");
+        assert!(matches!(
+            err,
+            AudioError::ZeroField {
+                field: "sample_rate"
+            }
+        ));
+    }
+
+    #[test]
+    fn a_zero_frame_duration_is_refused() {
+        let mut descriptor = sample(ChannelLayout::Stereo, 2);
+        descriptor.frame_duration_us = 0;
+
+        let mut body = Vec::new();
+        let err = encode_audio_descriptor(&mut body, &descriptor).expect_err("must refuse");
+        assert!(matches!(
+            err,
+            AudioError::ZeroField {
+                field: "frame_duration_us"
+            }
+        ));
+        assert!(body.is_empty());
+
+        let forged = body_with(
+            7,
+            CODEC_OPUS,
+            48_000,
+            &named_layout_bytes(LAYOUT_ID_STEREO, 2),
+            0,
+        );
+        let err = decode_audio_descriptor(&forged).expect_err("must refuse");
+        assert!(matches!(
+            err,
+            AudioError::ZeroField {
+                field: "frame_duration_us"
+            }
+        ));
     }
 }
