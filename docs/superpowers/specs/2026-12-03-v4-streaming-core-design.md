@@ -37,9 +37,11 @@ those, with a new wire and a controller built only from measured data.
    envelopes; codec and FEC implementations are IDs plus opaque configuration,
    not assumptions in the framing.
 6. **Fan-out:** 2–4 concurrent clients for the first v4 core. Clients may
-   subscribe to different windows independently. Shared quality tiers, assigned
-   per client from measured capacity. One client's degradation must not move
-   another client's stream.
+   subscribe to different windows independently. Each client negotiates a fixed
+   profile once — codec, depth, chroma, resolution and FPS — and that profile
+   stays for the session. Only the bitrate target adapts, in steps. Encoders are
+   shared by clients on the same window, profile and bitrate level. One client's
+   degradation must not move another client's stream.
 7. **Rate control:** measured feedback only. No wall-clock ratchet, no sawtooth,
    no probe just to satisfy a timer. Decisions consume sample records.
 8. **FEC:** Reed-Solomon is the first video FEC implementation. Dynamic parity
@@ -60,11 +62,11 @@ those, with a new wire and a controller built only from measured data.
 - One client, one window, 1080p60 on a LAN, with audio and input, on the new
   wire.
 - Two to four clients with independent window subscriptions, sharing encoders
-  only when they are on the same quality tier.
+  only when they are on the same window, profile and bitrate level.
 - A window can move between compositor and implicit-layer capture without
   reconnecting the client.
-- A client can be demoted to a lower tier without changing any other client's
-  picture, FEC overhead or bitrate.
+- A client can be moved to a lower bitrate level without changing its
+  resolution, FPS or codec, and without changing any other client's stream.
 - On a path with no loss and sub-10 ms RTT, FEC is zero and added latency is
   negligible. On a 200 ms RTT path with heavy loss, the stream stays usable and
   recovers from loss without waiting for a retransmit round trip.
@@ -83,7 +85,7 @@ those, with a new wire and a controller built only from measured data.
 ## Anti-goals
 
 - One global bitrate lowered by the worst client.
-- A timer changing bitrate, FEC, tier or window selection.
+- A timer changing bitrate, FEC, encode-session profile or window selection.
 - A reliable stream used for video or audio media.
 - Duplicating an audio packet "just in case".
 - Rendering the compositor canvas to capture it.
@@ -102,7 +104,7 @@ capture broker (in neshub or a small host service)
   implicit layer    ── swapchain ───────┤
                                         ▼
                                   encoder pool
-                         (window × codec × tier)
+                         (window × codec × profile × bitrate level)
                                         │
                                   FEC + pacing
                                         │
@@ -116,9 +118,10 @@ capture broker (in neshub or a small host service)
 
 The host has one window catalog and one capture broker. The broker does not
 composite. It selects a source for each window and hands frames to the encoder
-pool. The encoder pool owns one encoder per `(window, codec, tier)` and encodes
-only windows that at least one client subscribes to. `neshub` owns the clients'
-connections, tier assignments, per-client FEC and the reliable control channel.
+pool. The encoder pool owns one encoder per
+`(window, codec, profile, bitrate level)` and encodes only windows that at least
+one client subscribes to. `neshub` owns the clients' connections, bitrate-level
+assignments, per-client FEC and the reliable control channel.
 
 ## Window catalog and capture
 
@@ -230,7 +233,7 @@ One reliable bidirectional QUIC stream carries:
 - stream descriptors: video codec/config, audio codec/config, FEC scheme/params.
 - input events, targeted by `WindowId`; key and button releases are delivered
   reliably.
-- receiver reports and tier requests.
+- receiver reports and bitrate requests (never profile changes).
 - clock probe (four timestamps) for one-way latency bounds.
 
 Stats use the same reliable stream as structured sample messages. No media
@@ -265,8 +268,9 @@ audio packet.
 
 ### Video
 
-A video stream is one `(window, codec, tier)`. Its descriptor carries codec id,
-profile, bit depth, chroma, coded size, tier id, FEC scheme and parameters.
+A video stream is one `(window, codec, profile, bitrate level)`. Its descriptor
+carries codec id, profile, bit depth, chroma, coded size, FPS, bitrate level,
+FEC scheme and parameters.
 Every frame is a datagram sequence, keyframes included. There is no reliable
 keyframe stream.
 
@@ -287,29 +291,51 @@ FEC is per client and per frame:
   the same stream.
 - A frame's FEC group is identified in the packet extension, so repair packets
   can arrive in any order.
-- The FEC overhead is included when deciding whether a client can use a tier.
+- The FEC overhead is included when deciding which bitrate level a client can
+  sustain.
 
 There is no startup probe. The first frames are unprotected; the first measured
 loss raises FEC for following frames. A lost keyframe is recovered by a new
 keyframe request, not by a retransmit of every fragment.
 
-## Multi-client tiers
+## Multi-client encode sessions
 
-A tier is a fixed, named encode profile:
+An encode session is one concrete encoder instance. Its profile is fixed for
+the session's life:
 
 ```
-tier_id
+session_id
+window_id
 codec_id, bit depth, chroma
 width, height
 fps
-target_bitrate
+current_bitrate
 ```
 
-The initial ladder is a builder task; it must cover 720p–4K and 60–120 fps.
-Clients are assigned to the highest tier whose target bitrate plus FEC overhead
-and a safety margin fit their measured capacity. Two clients on the same tier
-and window share one encoder. A client that cannot sustain its tier moves down;
-no other client's encoder changes.
+A client negotiates its profile once: the highest codec, resolution, FPS and
+depth both ends support. That profile does not change for the session. Only the
+bitrate target moves.
+
+The host looks for an existing session on the same window whose codec, profile
+and current bitrate match the client's request:
+
+- **Match:** attach the client to that session.
+- **No match:** create a new encode session for that client.
+- **Hardware limit:** refuse the subscription with a typed error. Never attach
+  a client to a codec or profile it cannot decode, and never change an existing
+  session's profile to make room.
+
+A shared session's bitrate is common to its clients. If one client needs a
+different bitrate, the host forks a session for that client at the new bitrate;
+the original stays for the others. This is how a bad client is isolated without
+lowering anyone else's picture or forcing a resolution/FPS change. Session
+profiles are immutable; bitrate retunes happen in place.
+
+When a client joins, the host starts it at the bitrate the client proposed
+during negotiation, provided an encoder session for it can be created. This is
+plain negotiation, not a probe, and there is no cold-start-at-the-lowest step.
+The first samples may move the bitrate, but they never change resolution, FPS
+or codec.
 
 The controller consumes per-client samples:
 
@@ -319,20 +345,16 @@ The controller consumes per-client samples:
 - RTT and path changes,
 - decode/present capacity reported by the client.
 
-A tier change requires evidence from the client's own samples. There is no
+A bitrate change requires evidence from the client's own samples. There is no
 timer that promotes or demotes a client. A promotion needs enough delivered
-payload to prove the next tier is sustainable; a demotion happens when the
-current tier's target is not being delivered or queue delay is persistently
-above the path's measured baseline. The exact sample counts and margins are
-builder decisions; they are expressed in packets, frames and bytes, not
-seconds.
+payload to prove the higher target is sustainable; a reduction happens when the
+current target is not being delivered or queue delay is persistently above the
+path's measured baseline. The exact sample counts and margins are builder
+decisions; they are expressed in packets, frames and bytes, not seconds.
 
-When a client joins, it starts on the lowest tier until its first samples say
-otherwise. This is a deliberate cold start, not a guess about its link.
-
-Audio has no tiers: one encoder per `(codec, layout, bitrate)`, shared by all
-clients that use it. Its bitrate is small enough that per-client isolation is
-not worth a second encode.
+Audio has no bitrate ladder: one encoder per `(codec, layout, bitrate)`, shared
+by all clients that use it. Its bitrate is small enough that per-client
+isolation is not worth a second encode.
 
 ## Client core and presentation
 
@@ -356,7 +378,8 @@ Two presentation policies sit on top:
   or a region in one client canvas, as the frontend chooses.
 
 A thin client is the same core with a lower capability profile: it may decode
-only one window, at a lower tier, with VA-API instead of Vulkan Video. It is not
+only one window, at a lower bitrate, with VA-API instead of Vulkan Video. It is
+not
 a separate protocol path.
 
 ## Error and edge cases
@@ -366,9 +389,12 @@ a separate protocol path.
   last frame.
 - **Window closes:** catalog close event; unsubscribe all clients; destroy its
   encoders when the last subscriber leaves.
-- **Tier encoder fails:** demote affected clients to the next tier; never take
-  down another client's stream. Retry the failed tier only after a new
-  subscription or a new measurement.
+- **Encode session fails:** recreate the same profile for the clients attached;
+  never switch their codec, resolution or FPS. If no replacement can be made,
+  fail those clients explicitly; do not move them onto an incompatible session.
+- **Encoder budget exhausted:** refuse new subscriptions with a typed error
+  naming the cap; do not silently change an existing client's profile or
+  bitrate.
 - **Client cannot decode the assigned codec:** choose the highest common codec
   from its capability set; do not send an undecodable stream.
 - **Audio layout unsupported:** select the nearest supported layout and report
@@ -390,7 +416,8 @@ Unit and loopback:
 
 - Wire envelope/TLV round trips, unknown-tag skipping, required-feature failure.
 - Window catalog state machine and subscription transitions.
-- Tier assignment from synthetic sample records, including one bad client and
+- Encode-session matching and reuse from synthetic client profiles, including
+  an AV1 client and an H.264-only client on the same window; one bad client and
   two good clients.
 - FEC encode/repair under deterministic loss patterns; zero loss yields zero
   repair packets.
@@ -403,8 +430,8 @@ Integration:
 - Blender-like case: Vulkan viewport plus separate GUI; verify compositor
   capture includes both and layer capture is not selected.
 - Two to four clients, independent window sets, one client under induced loss;
-  verify the others' tiers and FEC do not change.
-- H.264/H.265/AV1, 8/10-bit, 720p–4K, 60/120 fps as the ladder allows.
+  verify the others' sessions, bitrate and FEC do not change.
+- H.264/H.265/AV1, 8/10-bit, 720p–4K, 60/120 fps as negotiated.
 - LAN with 0% loss and sub-10 ms RTT: FEC zero, no added buffering.
 - 200 ms RTT with bursty loss: stream remains decodable, FEC reacts from measured
   loss, no wall-clock ramp.
@@ -421,14 +448,14 @@ follow in the same phase, not as a rewrite.
 |---|---|---|
 | Client shape | Two clients; one core + modes; one core + frontends | Two implementations diverge in transport, FEC and feedback. One core preserves one protocol and one measurement model. Frontends remain packaging. |
 | Capture source | Always compositor; always layer; Vulkan means layer | Always compositor misses exclusive/fullscreen; always layer misses GUI/overlays. Per-window completeness is the only rule that covers Blender, CEF and games. |
-| Fan-out | Global worst-client bitrate; per-client encoders; shared tiers | Global worst punishes good clients. Per-client encoders cost too much. Shared tiers isolate a bad client while bounding GPU cost. |
+| Fan-out | Global worst-client bitrate; one encoder per window; per-client sessions only on mismatch | Global worst punishes good clients. One encoder per window blocks a client whose codec differs. Reuse on exact compatibility, otherwise a separate session; the profile stays fixed. |
 | Wire encoding | Protobuf/JSON; fixed structs; TLV | Schema dependencies and fixed structs both make additive change expensive. A compact TLV envelope keeps unknown fields skippable and codecs/FEC opaque. |
 | FEC | XOR parity; fountain code; Reed-Solomon | XOR repairs one loss per group; fountain codes add latency/decoder complexity. RS repairs multiple losses per frame and is well understood; the scheme id keeps the door open. |
 
 ## Open for team review
 
-- Exact tier ladder and target bitrates, and the maximum number of concurrent
-  encoded window streams. These are hardware- and product-dependent.
+- Bitrate ladder and target ranges, initial bitrate negotiation, and the maximum
+  number of concurrent encode sessions. These are hardware- and product-dependent.
 - The sample counts and margins that promote/demote a client. They must be
   evidence-based and expressed without wall-clock timers.
 - How the compositor reports "the buffer covers the whole window", including
@@ -437,5 +464,5 @@ follow in the same phase, not as a rewrite.
   have an opinion. The current rule is host hint, client override.
 - The first supported audio layout fallback policy when the client's device has
   more channels than the host can mix.
-- Whether the first cut supports 4K120 on one client or only as a ladder tier
-  that a single client can reach.
+- Whether the first cut supports 4K120 on one client or only as a negotiated
+  profile that a single client can reach.
