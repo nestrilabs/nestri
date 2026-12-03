@@ -235,7 +235,7 @@ pub struct AudioStreamDescriptor {
 
 `codec_id == 1` is Opus; mapping family and channel mapping live in `config` as an opaque TLV. No Opus field appears in the descriptor.
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 #[test]
@@ -246,21 +246,21 @@ fn an_unknown_codec_config_is_preserved_byte_for_byte()
 fn a_layout_with_the_wrong_channel_count_is_refused()
 ```
 
-- [ ] **Step 2: Run the tests**
+- [x] **Step 2: Run the tests**
 
 Run: `cargo test -p nesprotocol v4::audio`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
-Layout is `[layout u16][channels u8]`; `Custom` carries a `u64` mask. Validate stereo = 2, 5.1 = 6, 7.1 = 8. `config` and `fec` stay opaque.
+Layout is `[layout u16][channels u8]`; `Custom` carries a `u64` mask. The channel count travels inside the layout value; there is deliberately no separate channels tag. Audio descriptor fields use `0x0200..=0x021F`. Validate stereo = 2, 5.1 = 6, 7.1 = 8, reject zero sample rate and zero frame duration. `config` and `fec` stay opaque.
 
-- [ ] **Step 4: Run the tests**
+- [x] **Step 4: Run the tests**
 
 Run: `cargo test -p nesprotocol v4::audio`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/nesprotocol/src/v4/audio.rs
@@ -345,7 +345,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-Header is fixed at 24 bytes: `[version u8][kind u8][flags u8][reserved u8][stream u16][frame u32][index u16][count u16][sent_us u64][ext_len u16]`, little-endian, then `ext_len` bytes of TLV extensions, then payload. `decode_media_header` returns the remaining payload without copying. `packet_count` is `K + R`; indices `0..K` are data and `K..K+R` are repair. The per-frame `FEC_EXT_TAG` extension carries `FecParams` (scheme u16, data u16, repair u16, group u32, 10 bytes); without it a packet is unprotected. A sender sizes data payloads to `MTU - MEDIA_HEADER_LEN - FEC_PREFIX_LEN`, so a repair packet (largest payload plus the FEC prefix) still fits the path MTU.
+Header is fixed at 24 bytes: `[version u8][kind u8][flags u8][reserved u8][stream u16][frame u32][index u16][count u16][sent_us u64][ext_len u16]`, little-endian, then `ext_len` bytes of TLV extensions, then payload. `decode_media_header` returns the remaining payload without copying. `packet_count` is `K + R`; indices `0..K` are data and `K..K+R` are repair. The per-frame `FEC_EXT_TAG` extension carries `FecParams` (scheme u16, data u16, repair u16, group u32, 10 bytes); without it a packet is unprotected. A sender sizes data payloads to `MTU - MEDIA_HEADER_LEN - FEC_PREFIX_LEN`, so a repair packet (largest payload plus the FEC prefix) still fits the path MTU. Video descriptor fields use `0x0220..=0x023F`; the audio descriptor is nested as one length-delimited TLV whose inner fields use `0x0200..=0x021F`.
 
 - [ ] **Step 4: Run the tests**
 
@@ -467,6 +467,7 @@ pub struct ClientProfile {
     pub height: u32,
     pub fps: u16,
     pub initial_bitrate_kbps: u32,
+    pub audio_layouts: u16,
 }
 
 pub enum ControlMessage {
@@ -505,7 +506,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-Encode each variant as a tagged TLV body. The message discriminator uses `0x0100..=0x01FF`; field tags use `0x0200..=0x7FFF`. Envelope-level tags are `0x0001..=0x00FF` (including `TAG_REQUIRED_FEATURES = 0x0001`); media-extension tags are `0x8000..=0xFFFF`. `WindowInfo` carries `sources` as a `u8` bitmask and `has_overlays` as a flag. `ClientProfile` is fixed-layout; reject zero width, height or FPS. Unknown enum values decode as their `Unknown` variant.
+Encode each variant as a tagged TLV body. The message discriminator uses `0x0100..=0x01FF`; field tags use `0x0260..=0x7FFF`. Envelope-level tags are `0x0001..=0x00FF` (including `TAG_REQUIRED_FEATURES = 0x0001`); audio descriptor fields are `0x0200..=0x021F`; video descriptor fields are `0x0220..=0x023F`; report/clock fields are `0x0240..=0x025F`; media-extension tags are `0x8000..=0xFFFF`. `WindowInfo` carries `sources` as a `u8` bitmask and `has_overlays` as a flag. `ClientProfile` is fixed-layout; reject zero width, height or FPS. `audio_layouts` is a bitmask of supported layout ids so the host can negotiate a layout instead of downmixing. Unknown enum values decode as their `Unknown` variant.
 
 - [ ] **Step 4: Run the tests**
 
