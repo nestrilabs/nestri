@@ -20,7 +20,13 @@ use iroh::endpoint::presets;
 
 use crate::session::SessionManager;
 use crate::ticket::NestriTicket;
+use crate::v4::ALPN_V4;
+use crate::v4::capture::SYNTHETIC_WINDOW;
+use crate::v4::encoded::{CaptureCommands, PreEncodedFactory};
+use crate::v4::host::{V4Event, V4Host, V4HostConfig, V4Server};
+use nesprotocol::v4::codec::CODEC_ID_H264;
 use nesprotocol::{ALPNS, Carrier};
+use nessession::EncodeError;
 
 #[derive(Parser, Debug)]
 #[command(name = "neshub")]
@@ -28,6 +34,13 @@ struct Args {
     /// Relay mode: default, none, or a custom relay URL
     #[arg(long, env = "NESTRI_RELAY", default_value = "default")]
     relay: String,
+
+    /// Serve the v4 layer-capture host on one v4 ALPN instead of the v2 stack.
+    ///
+    /// Plan 2A: one synthetic window, one client, one connection. The v2 path
+    /// is untouched when this is absent.
+    #[arg(long)]
+    v4: bool,
 
     /// Path for the video IPC socket (nescapture → neshub)
     #[arg(
@@ -159,21 +172,16 @@ fn fill_pyrowave_packet_size(cmd: &mut Vec<u8>, limit: Option<usize>) {
     );
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-
-    let args = Args::parse();
-
-    let mut builder = iroh::Endpoint::builder(presets::N0)
-        .alpns(ALPNS.iter().map(|a| a.to_vec()).collect::<Vec<_>>())
-        .transport_config(crate::dgram::media_transport_config());
-
-    match args.relay.as_str() {
+/// Apply `--relay` to an endpoint builder.
+///
+/// Shared by the v2 and v4 entry points so the two cannot disagree about what
+/// "none" or a custom relay means. The relay is transport policy, not wire
+/// policy: both stacks want the same answer.
+fn apply_relay(
+    mut builder: iroh::endpoint::Builder,
+    relay: &str,
+) -> Result<iroh::endpoint::Builder> {
+    match relay {
         "default" | "" => {
             builder = builder.relay_mode(iroh::endpoint::RelayMode::Default);
             tracing::info!("using default n0-computer relays");
@@ -193,6 +201,94 @@ async fn main() -> Result<()> {
             tracing::info!("using custom relay: {url}");
         }
     }
+    Ok(builder)
+}
+
+/// The layer command sink until the capture bridge lands.
+///
+/// Plan 2A's capture loop owns the Unix command socket, and it is the next
+/// task's deliverable. Standing the control endpoint up before it means there
+/// is nowhere to send a keyframe or bitrate request yet. Refusing here would
+/// make every subscription fail before capture exists, so the request is
+/// accepted and the gap is reported on every use: a warning in the log, never a
+/// silent no-op in a release build.
+struct UnbridgedCommands;
+
+impl CaptureCommands for UnbridgedCommands {
+    fn request_keyframe(&self) -> Result<(), EncodeError> {
+        tracing::warn!("v4 capture bridge is not wired yet; keyframe request has nowhere to go");
+        Ok(())
+    }
+
+    fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError> {
+        tracing::warn!(
+            kbps,
+            "v4 capture bridge is not wired yet; bitrate request has nowhere to go"
+        );
+        Ok(())
+    }
+}
+
+/// Serve the Plan 2A v4 host.
+///
+/// One ALPN, one synthetic window, one client. The v2 stack is not started:
+/// the two modes share the endpoint type and nothing else, and running both
+/// listeners on one process would make "which client is this" ambiguous.
+async fn run_v4(args: Args) -> Result<()> {
+    let builder = iroh::Endpoint::builder(presets::N0)
+        .alpns(vec![ALPN_V4.to_vec()])
+        .transport_config(crate::dgram::media_transport_config());
+    let builder = apply_relay(builder, &args.relay)?;
+    let endpoint = builder.bind().await?;
+    let addr = endpoint.addr();
+    tracing::info!("v4 endpoint online: {}", addr.id.fmt_short());
+    tracing::info!(
+        "v4 ticket: {}",
+        NestriTicket::new(addr, ticket::generate_stream_name())
+    );
+
+    // The layer's IPC frames are H.264 in the reference 2A configuration. A
+    // profile naming any other codec is refused by the factory rather than
+    // attached to bytes its client cannot decode.
+    let factory = PreEncodedFactory::new(SYNTHETIC_WINDOW, CODEC_ID_H264, UnbridgedCommands);
+    let host = V4Host::new(
+        factory,
+        V4HostConfig {
+            window: SYNTHETIC_WINDOW,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        },
+    );
+
+    let (events, events_rx) = tokio::sync::mpsc::channel::<V4Event>(64);
+    // No capture loop exists yet. Holding the sender keeps the event channel
+    // open; otherwise the server would see it closed and exit before a client
+    // could connect.
+    let _events = events;
+
+    tracing::info!("v4 host ready: one synthetic window, one client, no FEC and no audio");
+    V4Server::new(endpoint, host, events_rx).run().await
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    let args = Args::parse();
+
+    if args.v4 {
+        return run_v4(args).await;
+    }
+
+    let builder = iroh::Endpoint::builder(presets::N0)
+        .alpns(ALPNS.iter().map(|a| a.to_vec()).collect::<Vec<_>>())
+        .transport_config(crate::dgram::media_transport_config());
+    let builder = apply_relay(builder, &args.relay)?;
 
     match args.max_bitrate_kbps {
         Some(kbps) => tracing::info!("video ceiling: {kbps} kbps, from the boot descriptor"),

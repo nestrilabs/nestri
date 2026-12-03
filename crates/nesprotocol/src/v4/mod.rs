@@ -23,6 +23,14 @@ pub mod report;
 pub mod wire;
 
 pub use ids::{ClientId, SessionId, StreamId, WIRE_VERSION, WindowId};
+
+/// The ALPN of a v4 connection.
+///
+/// One connection carries the reliable control stream and the media datagrams
+/// for a session, so there is one ALPN and it is declared here, once. A break
+/// in the wire is a new ALPN; the client and host both name this constant
+/// rather than repeating the bytes.
+pub const ALPN_V4: &[u8] = b"/nestri/v4/1";
 pub use wire::{
     ENVELOPE_HEADER_LEN, Envelope, FLAG_REQUEST, FLAG_RESPONSE, FeatureSet, KNOWN_FEATURES,
     MAX_CONTROL_BODY, TAG_REQUIRED_FEATURES, Tlv, check_required_features,

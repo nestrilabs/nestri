@@ -7,3 +7,7 @@
 
 pub mod capture;
 pub mod encoded;
+pub mod host;
+
+/// The one ALPN a v4 connection speaks, re-exported for the host binary.
+pub use nesprotocol::v4::ALPN_V4;
