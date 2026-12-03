@@ -14,7 +14,8 @@ use nesprotocol::v4::media::{
 use nesprotocol::v4::report::{ReceiverReport, StreamSample};
 
 use crate::encoder::{
-    CaptureFormat, CapturedFrame, EncodeError, EncodedFrame, EncoderFactory, FrameEncoder,
+    CaptureFormat, CapturedFrame, EncodeError, EncodedFrame, EncodedSlot, EncoderFactory,
+    FrameEncoder,
 };
 
 /// Why the host refused one client's request.
@@ -453,6 +454,17 @@ impl HostSession {
     /// the new producer's own keyframe, never from bytes the old one left.
     pub fn clear_layer_frame(&mut self, window: WindowId) -> bool {
         self.factory.clear_layer_frame(window)
+    }
+
+    /// The cell the layer publishes `window`'s encoded frames into, when the
+    /// factory has a layer branch for it.
+    ///
+    /// The host publishes a layer frame into this cell and then hands the
+    /// same capture event to [`HostSession::handle`], so the session's
+    /// encoder reads exactly the bytes that were published under that
+    /// sequence.
+    pub fn layer_slot(&self, window: WindowId) -> Option<EncodedSlot> {
+        self.factory.layer_slot(window)
     }
 
     /// Add a window, or replace one with the same id.

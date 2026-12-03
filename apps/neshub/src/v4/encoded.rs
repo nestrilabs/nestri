@@ -136,63 +136,13 @@ impl Sink {
     }
 }
 
-/// One encoded frame and the capture sequence it belongs to.
+/// The newest encoded frame for one window.
 ///
-/// The sequence is what makes the slot safe against the capture loop and the
-/// host running as separate steps: a publish of frame N+1 must not be encoded
-/// as event N's frame, or the packets would carry N's `sent_us` over N+1's
-/// bytes and the client would lose a reference frame it never got.
-type SlotFrame = (u32, EncodedFrame);
-
-/// The newest encoded frame for one window, written by the capture loop and
-/// read by that window's session encoders.
-///
-/// Cloning an `EncodedSlot` gives another handle to the same cell; the capture
-/// loop keeps one, the factory keeps one, and each encoder keeps one. A read
-/// clones the frame rather than taking it, because several clients may hold a
-/// session on the same window and all of them send the same encoded bytes.
-#[derive(Debug, Clone, Default)]
-pub struct EncodedSlot {
-    frame: Arc<Mutex<Option<SlotFrame>>>,
-}
-
-impl EncodedSlot {
-    /// An empty slot: no frame published yet.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Publish `frame` as the encoded form of capture sequence `seq`.
-    ///
-    /// `seq` is the [`CapturedFrame::seq`] of the event the host will feed the
-    /// session. An encoder returns this frame only for that event.
-    ///
-    /// A later publish overwrites an unread frame. The client keeps its last
-    /// picture, and a stale frame sent as if it were new would only add
-    /// latency behind the newer one.
-    pub fn publish(&self, seq: u32, frame: EncodedFrame) {
-        *self.lock() = Some((seq, frame));
-    }
-
-    /// Forget the frame, so the next encode produces no packets.
-    ///
-    /// Used when a capture source goes away: a duplicate of the last picture
-    /// presented as a new frame is worse than no frame. It is not an encode
-    /// failure — a capture gap must not retire the session.
-    pub fn clear(&self) {
-        *self.lock() = None;
-    }
-
-    fn newest(&self) -> Option<SlotFrame> {
-        self.lock().clone()
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Option<SlotFrame>> {
-        self.frame
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
+/// [`EncodedSlot`] moved to [`nessession`] when the factory trait gained
+/// [`EncoderFactory::layer_slot`]: the host publishes into the cell through
+/// the factory, so the cell's type has to live with the trait that hands it
+/// out. It is re-exported here so the host and its tests keep naming one type.
+pub use nessession::EncodedSlot;
 
 /// Creates one pre-encoded encoder per session for a window the layer carries.
 ///
@@ -468,6 +418,12 @@ impl EncoderFactory for PreEncodedFactory {
 
     fn clear_layer_frame(&mut self, window: WindowId) -> bool {
         self.clear_slot(window)
+    }
+
+    fn layer_slot(&self, window: WindowId) -> Option<EncodedSlot> {
+        // The same cell `create` hands the window's encoders: a publish here
+        // is what the next encode for that window reads.
+        self.slot(window)
     }
 }
 

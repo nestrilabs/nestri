@@ -864,11 +864,24 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     /// One layer-encoded frame, attributed by its sender.
     ///
     /// The pid is the only window handle a layer frame has, so a sender the
-    /// compositor never bound to a window names nothing and is dropped. A bound
-    /// pid resolves the frame's window here; delivering it into that window's
-    /// slot and sessions is the source map's route, which this host does not
-    /// have yet — inventing a publish here would packetise bytes under a
-    /// stream nobody negotiated.
+    /// compositor never bound to a window names nothing and is dropped, counted
+    /// rather than logged per frame.
+    ///
+    /// For a bound pid the route is the [`SourceMap`]'s: the frame belongs to
+    /// the window only when the map selects `LAYER` for it — the same
+    /// [`SourceEntry::selected`] rule the factory and the subscription refusal
+    /// ask. A window the compositor supplies has a compositor session, which
+    /// reads imported buffers; layer bytes are another producer's and must not
+    /// be published under it.
+    ///
+    /// The publish and the session's frame call are deliberately adjacent and
+    /// synchronous. The slot is the exact cell the window's encoders were
+    /// created with (the factory hands out one handle), so the session reads
+    /// the bytes published under this capture sequence, and no await can let a
+    /// newer frame replace them in between.
+    ///
+    /// A layer frame is not a compositor buffer: nescope holds no `wl_buffer`
+    /// for it, so no `BufferAck` is emitted.
     fn on_layer_frame(&mut self, capture: LayerCapture) -> Vec<V4Output> {
         let Some(window) = self.layer_window(capture.pid) else {
             self.dropped_unknown_layer_pid += 1;
@@ -900,15 +913,66 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             "a pid-attributed capture names no window until here"
         );
         captured.window = window;
-        tracing::trace!(
-            pid = capture.pid,
-            window,
-            seq = captured.seq,
-            width = captured.width,
-            height = captured.height,
-            "attributed a layer frame to its window"
-        );
-        Vec::new()
+
+        if !self.layer_selected(window) {
+            tracing::trace!(
+                pid = capture.pid,
+                window,
+                seq = captured.seq,
+                "dropping a layer frame for a window the compositor supplies"
+            );
+            return Vec::new();
+        }
+
+        // The entry is the codec and picture the client's profile was checked
+        // against. A frame encoded to another codec would be packetised into a
+        // session whose decoder cannot read it, and another picture would be
+        // sent under the catalog's promise. A selected window with no entry has
+        // no encoder either — its subscription was refused — so there is no
+        // cell to publish into.
+        let Some((codec_id, picture)) = self.host.layer_entry(window) else {
+            tracing::debug!(
+                window,
+                seq = captured.seq,
+                "dropping a layer frame for a window the factory has no layer entry for"
+            );
+            return Vec::new();
+        };
+        if capture.codec_id != codec_id {
+            tracing::warn!(
+                window,
+                codec_id = capture.codec_id,
+                expected = codec_id,
+                "ignoring a layer frame encoded with a codec this window's layer does not promise"
+            );
+            return Vec::new();
+        }
+        if captured.width != picture.width || captured.height != picture.height {
+            tracing::warn!(
+                window,
+                width = captured.width,
+                height = captured.height,
+                expected_width = picture.width,
+                expected_height = picture.height,
+                "ignoring a layer frame whose picture size differs from the advertised window"
+            );
+            return Vec::new();
+        }
+        let Some(slot) = self.host.layer_slot(window) else {
+            tracing::debug!(
+                window,
+                seq = captured.seq,
+                "dropping a layer frame: the factory holds no slot for this window"
+            );
+            return Vec::new();
+        };
+
+        slot.publish(captured.seq, capture.encoded);
+        self.host
+            .handle(HostInput::Frame(captured))
+            .into_iter()
+            .filter_map(encode_output)
+            .collect()
     }
 
     /// One committed compositor buffer.
@@ -945,6 +1009,20 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             );
             return vec![ack];
         };
+
+        // The map can give this window to the layer. A layer session is
+        // attached to pre-encoded bytes, not to this buffer: importing it would
+        // publish the compositor's picture over the layer's and encode it under
+        // a session that never asked for it. The buffer is still nescope's to
+        // release, so it is dropped unread and acked.
+        if self.layer_selected(window) {
+            tracing::debug!(
+                window,
+                seq,
+                "acknowledging a compositor frame for a layer-selected window without importing it"
+            );
+            return vec![ack];
+        }
 
         let mut outputs = Vec::new();
         // The catalog promises the buffer's pixel size, not the compositor's
@@ -5932,6 +6010,179 @@ mod tests {
         assert!(
             window_changed_to(&outputs, SWITCH_WINDOW, CaptureSources::LAYER),
             "the replacement record is broadcast"
+        );
+    }
+
+    // ── The layer frame path ────────────────────────────────────────────────
+    //
+    // A layer frame names a pid, not a window. `WindowIpc::LayerStream` is the
+    // binding that says whose layer that pid is, and the `SourceMap` is what
+    // says whether the window's producer is the layer or the compositor. The
+    // route is the map's: a layer frame is published into the window's slot and
+    // handed to the sessions only when the map selects `LAYER`, and a
+    // compositor frame for that same window is dropped (but acked, because
+    // nescope is holding the buffer).
+
+    const LAYER_PID: u32 = 4_242;
+
+    /// The compositor's binding of `pid` to `window`.
+    fn bind_layer(fixture: &mut SwitchFixture, window: WindowId, pid: u32) {
+        fixture.host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window,
+            pid,
+            format: layer_format(),
+        }));
+    }
+
+    /// One encoded frame as the capture loop sends it: attributed by sender.
+    fn layer_event(pid: u32, seq: u32, keyframe: bool) -> V4Event {
+        V4Event::LayerFrame(LayerCapture {
+            pid,
+            captured: CapturedFrame {
+                // The pid path names no window: the host's map is the authority.
+                window: 0,
+                seq,
+                width: 1920,
+                height: 1080,
+                sent_us: 3_000_000 + u64::from(seq),
+                bytes: Vec::new(),
+            },
+            encoded: encoded(keyframe),
+            codec_id: CODEC_ID_H264,
+        })
+    }
+
+    /// The layer is the window's selected producer: its frame is published
+    /// into that window's slot — the same cell the session's encoder reads —
+    /// and the session produces the layer's bytes under the capture sequence.
+    /// There is no compositor buffer for a layer frame, so no ack is invented.
+    #[test]
+    fn a_layer_frame_is_published_to_its_window_slot() {
+        let mut fixture = switch_host();
+        open_with(&mut fixture, SWITCH_WINDOW, CaptureSources::LAYER);
+        fixture.host.handle(control(envelope(&hello())));
+        bind_layer(&mut fixture, SWITCH_WINDOW, LAYER_PID);
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+        assert_eq!(fixture.host.session_count(), 1, "the layer session is live");
+
+        let outputs = fixture.host.handle(layer_event(LAYER_PID, 5, true));
+
+        assert_eq!(
+            videos(&outputs),
+            encoded(true).data.len(),
+            "the layer's bytes reached its window's session: {outputs:?}"
+        );
+        assert_eq!(
+            fixture.layer_slot.newest(),
+            Some((5, encoded(true))),
+            "the publish landed in the cell the session's encoder holds, under its sequence"
+        );
+        assert!(
+            outputs
+                .iter()
+                .all(|output| !matches!(output, V4Output::WindowIpc(_))),
+            "a layer frame has no compositor buffer to acknowledge: {outputs:?}"
+        );
+    }
+
+    /// A window the map gives to the compositor has a compositor session. The
+    /// layer may still be sending for its pid (a retraction in flight, or a
+    /// re-subscribe not yet made); those bytes must not be published into the
+    /// slot or encoded under the compositor's session.
+    #[test]
+    fn a_layer_frame_is_not_sent_to_a_compositor_session() {
+        let mut fixture = switch_host();
+        open_with(
+            &mut fixture,
+            SWITCH_WINDOW,
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+        );
+        fixture.host.handle(control(envelope(&hello())));
+        bind_layer(&mut fixture, SWITCH_WINDOW, LAYER_PID);
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+        assert_eq!(
+            fixture.compositor_creates.load(Ordering::SeqCst),
+            1,
+            "the compositor is the window's selected producer"
+        );
+
+        let outputs = fixture.host.handle(layer_event(LAYER_PID, 5, true));
+
+        assert!(
+            outputs.is_empty(),
+            "the compositor session gets no layer media: {outputs:?}"
+        );
+        assert_eq!(
+            fixture.layer_slot.newest(),
+            None,
+            "a frame the map does not route is not published anywhere"
+        );
+    }
+
+    /// The mirror case: a layer-selected window's compositor buffer is not its
+    /// picture. It must not be imported or encoded — but nescope holds it until
+    /// the ack, so the ack is still the one thing this event returns.
+    #[test]
+    fn a_compositor_frame_is_not_sent_to_a_layer_session() {
+        let mut fixture = switch_host();
+        open_with(&mut fixture, SWITCH_WINDOW, CaptureSources::LAYER);
+        fixture.host.handle(control(envelope(&hello())));
+        bind_layer(&mut fixture, SWITCH_WINDOW, LAYER_PID);
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+        assert_eq!(
+            fixture.compositor_creates.load(Ordering::SeqCst),
+            0,
+            "the layer is the window's selected producer"
+        );
+
+        let outputs = fixture
+            .host
+            .handle(composer_event(SWITCH_WINDOW, 7, 1920, 1080));
+
+        assert_eq!(
+            videos(&outputs),
+            0,
+            "a layer-selected window gets no compositor media"
+        );
+        assert_eq!(
+            outputs,
+            vec![ack(SWITCH_WINDOW, 7)],
+            "the held buffer is still released, and nothing else is emitted"
+        );
+        assert!(
+            fixture.store.get_matching(SWITCH_WINDOW, 7).is_none(),
+            "the frame was dropped before the import, not stored"
+        );
+        assert_eq!(fixture.host.import_failures(), 0, "a drop is not a failure");
+    }
+
+    /// A pid the compositor never bound names no window, so the frame has
+    /// nowhere to go: no slot is written, no session encodes, and the drop is
+    /// counted rather than logged per frame.
+    #[test]
+    fn an_unknown_layer_pid_produces_no_media() {
+        let mut fixture = switch_host();
+        open_with(&mut fixture, SWITCH_WINDOW, CaptureSources::LAYER);
+        fixture.host.handle(control(envelope(&hello())));
+        bind_layer(&mut fixture, SWITCH_WINDOW, LAYER_PID);
+        subscribe_window(&mut fixture, SWITCH_WINDOW);
+        assert_eq!(fixture.host.session_count(), 1);
+
+        let outputs = fixture.host.handle(layer_event(LAYER_PID + 1, 5, true));
+
+        assert!(
+            outputs.is_empty(),
+            "an unbound pid names no window: {outputs:?}"
+        );
+        assert_eq!(
+            fixture.host.dropped_unknown_layer_pid(),
+            1,
+            "the unknown pid is counted"
+        );
+        assert_eq!(
+            fixture.layer_slot.newest(),
+            None,
+            "nothing was published into the window's slot"
         );
     }
 

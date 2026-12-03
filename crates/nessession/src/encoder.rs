@@ -4,6 +4,8 @@
 //! codec implementation is behind them; it only knows that a factory refused or
 //! produced an encoder, and that an encoder refused or produced packets.
 
+use std::sync::{Mutex, MutexGuard};
+
 use nesprotocol::v4::control::ClientProfile;
 use nesprotocol::v4::ids::WindowId;
 use thiserror::Error;
@@ -98,6 +100,74 @@ pub struct CaptureFormat {
     pub chroma: u8,
 }
 
+/// One encoded frame and the capture sequence it belongs to.
+///
+/// The sequence is what makes the slot safe against the capture loop and the
+/// host running as separate steps: a publish of frame N+1 must not be encoded
+/// as event N's frame, or the packets would carry N's `sent_us` over N+1's
+/// bytes and the client would lose a reference frame it never got.
+type SlotFrame = (u32, EncodedFrame);
+
+/// The newest encoded frame for one window, written by the capture side and
+/// read by that window's session encoders.
+///
+/// Cloning an `EncodedSlot` gives another handle to the same cell; the capture
+/// loop keeps one, the factory keeps one, and each encoder keeps one. A read
+/// clones the frame rather than taking it, because several clients may hold a
+/// session on the same window and all of them send the same encoded bytes.
+///
+/// The cell lives here, beside [`EncoderFactory`], because the factory trait
+/// hands it out: the host must publish into the exact cell the session's
+/// encoder reads, and two unrelated types could only be the same cell by
+/// sharing this handle.
+#[derive(Debug, Clone, Default)]
+pub struct EncodedSlot {
+    frame: std::sync::Arc<Mutex<Option<SlotFrame>>>,
+}
+
+impl EncodedSlot {
+    /// An empty slot: no frame published yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Publish `frame` as the encoded form of capture sequence `seq`.
+    ///
+    /// `seq` is the [`CapturedFrame::seq`] of the event the host will feed the
+    /// session. An encoder returns this frame only for that event.
+    ///
+    /// A later publish overwrites an unread frame. The client keeps its last
+    /// picture, and a stale frame sent as if it were new would only add
+    /// latency behind the newer one.
+    pub fn publish(&self, seq: u32, frame: EncodedFrame) {
+        *self.lock() = Some((seq, frame));
+    }
+
+    /// Forget the frame, so the next encode produces no packets.
+    ///
+    /// Used when a capture source goes away: a duplicate of the last picture
+    /// presented as a new frame is worse than no frame. It is not an encode
+    /// failure — a capture gap must not retire the session.
+    pub fn clear(&self) {
+        *self.lock() = None;
+    }
+
+    /// The newest frame and the capture sequence it belongs to.
+    ///
+    /// The read side of the cell: an encoder asks for it on every capture
+    /// event and only returns the frame whose sequence matches. `None` means
+    /// nothing was published, or the last frame was cleared.
+    pub fn newest(&self) -> Option<SlotFrame> {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<SlotFrame>> {
+        self.frame
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// Creates one concrete encoder per encode session.
 ///
 /// The factory is the budget's owner: it is the only place that knows whether
@@ -169,6 +239,20 @@ pub trait EncoderFactory {
     fn clear_layer_frame(&mut self, window: WindowId) -> bool {
         let _ = window;
         false
+    }
+
+    /// The cell the layer publishes `window`'s encoded frames into.
+    ///
+    /// The host publishes a layer frame here and then feeds the same capture
+    /// event to the sessions, so a session's encoder reads exactly the bytes
+    /// the host wrote — not a copy, and not bytes under another sequence. The
+    /// handle must be the one the session's encoder holds.
+    ///
+    /// `None` for a factory with no layer branch, or a window it has not been
+    /// told about; a caller with no cell has nothing to publish into.
+    fn layer_slot(&self, window: WindowId) -> Option<EncodedSlot> {
+        let _ = window;
+        None
     }
 }
 

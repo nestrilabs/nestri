@@ -24,14 +24,15 @@ use crate::v4::ALPN_V4;
 use crate::v4::capture::SYNTHETIC_WINDOW;
 use crate::v4::capture_loop::{CaptureAttribution, CaptureLoop, DatagramCommands};
 use crate::v4::compositor_import::CompositorImporter;
-use crate::v4::encoded::{CaptureFormat, PreEncodedFactory};
+use crate::v4::encoded::{CaptureCommands, CaptureFormat, PreEncodedFactory};
 use crate::v4::frame_store::CompositorFrameStore;
 use crate::v4::host::{V4Event, V4Host, V4HostConfig, V4Server};
-use crate::v4::hybrid_factory::SourceMap;
+use crate::v4::hybrid_factory::{HybridFactory, SourceMap};
 use crate::v4::pixelforge_encoder::PixelforgeFactory;
 use crate::v4::window_ipc::{WindowIpcServer, window_ipc_loop};
 use nesprotocol::v4::codec::CODEC_ID_H264;
 use nesprotocol::{ALPNS, Carrier};
+use nessession::EncodeError;
 
 #[derive(Parser, Debug)]
 #[command(name = "neshub")]
@@ -389,12 +390,44 @@ async fn run_v4(args: Args) -> Result<()> {
     run_v4_compositor(args, max_encoders, max_bitrate_kbps).await
 }
 
+/// The layer command sink used when its socket cannot be opened.
+///
+/// The compositor catalog is still served: a layer window's session streams,
+/// but a keyframe or bitrate request is reported as failed instead of silently
+/// claimed to have been delivered. The layer never heard it, and a session that
+/// believes otherwise waits for a keyframe that is not coming. One unusable
+/// command socket must not refuse to start a host whose primary producer is the
+/// compositor.
+struct UnavailableLayerCommands {
+    reason: String,
+}
+
+impl CaptureCommands for UnavailableLayerCommands {
+    fn request_keyframe(&self) -> Result<(), EncodeError> {
+        Err(EncodeError::Failed {
+            reason: self.reason.clone(),
+        })
+    }
+
+    fn set_bitrate_kbps(&self, _kbps: u32) -> Result<(), EncodeError> {
+        Err(EncodeError::Failed {
+            reason: self.reason.clone(),
+        })
+    }
+}
+
 /// Serve the compositor catalog: nescope's windows, imported buffers, and one
 /// pixelforge encoder per client session.
 ///
 /// One `VideoContext` is the process's only one: the importer turns a
 /// committed DMA-BUF into an image on it, and the factory makes every encoder
 /// from it. That is what keeps the handoff a `vk::Image` instead of a copy.
+///
+/// The encoder factory is the hybrid one: the pixelforge pool for a window the
+/// compositor supplies, a pre-encoded adapter for a window whose layer carries
+/// the pixels. The layer branch starts empty because a layer window's codec and
+/// picture arrive with the compositor's `LayerStream`; `HostSession` registers
+/// them from there.
 async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u32) -> Result<()> {
     // H.264 in the reference configuration. A profile naming another codec is
     // refused by the factory rather than attached to a stream this host cannot
@@ -407,13 +440,34 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
         .context("create the pixelforge Vulkan context for compositor capture")?;
 
     let store: Arc<CompositorFrameStore> = Arc::new(CompositorFrameStore::new());
-    let factory = PixelforgeFactory::new(context.clone(), Arc::clone(&store), max_encoders)
+    let compositor = PixelforgeFactory::new(context.clone(), Arc::clone(&store), max_encoders)
         .with_bitrate_ceiling_kbps(max_bitrate_kbps);
     let importer = CompositorImporter::new(context);
-    // The source map the factory reads. The compositor host does not yet route
-    // layer frames, but the map is still what the host writes, so it is built
-    // here and handed to both sides once the hybrid factory lands.
+    // The layer branch's command sink. `DatagramCommands` is the layer's one
+    // way to learn about a keyframe or bitrate request, and it is a fallible
+    // constructor; a failure is reported and the compositor catalog still
+    // starts.
+    let layer = match DatagramCommands::new(DatagramCommands::DEFAULT_PATH) {
+        Ok(commands) => PreEncodedFactory::empty(commands),
+        Err(error) => {
+            tracing::warn!(
+                path = DatagramCommands::DEFAULT_PATH,
+                "could not open the layer command socket: layer keyframe and bitrate requests \
+                 will fail. The compositor catalog is still served: {error}"
+            );
+            PreEncodedFactory::empty(UnavailableLayerCommands {
+                reason: format!(
+                    "the layer command socket at {} could not be opened: {error}",
+                    DatagramCommands::DEFAULT_PATH
+                ),
+            })
+        }
+    };
+    // The source map the factory reads and the host writes. One `Arc` for both
+    // sides is what makes a catalog change or a layer binding reach the next
+    // subscription, and it is what routes a layer frame to the right window.
     let sources = Arc::new(SourceMap::new());
+    let factory = HybridFactory::new(compositor, layer, Arc::clone(&sources));
     // A catalog host's window and picture come from the compositor's records;
     // only the pinned codec describes this host, and the factory enforces it.
     let host = V4Host::new_with_catalog(

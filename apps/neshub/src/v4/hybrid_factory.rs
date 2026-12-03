@@ -304,6 +304,12 @@ impl<F: StoredFrame + 'static, B: EncodeBackend<F> + 'static> EncoderFactory
     fn clear_layer_frame(&mut self, window: WindowId) -> bool {
         self.layer.clear_slot(window)
     }
+
+    fn layer_slot(&self, window: WindowId) -> Option<EncodedSlot> {
+        // Forwarded to the layer branch: the compositor branch has no
+        // pre-encoded cell, and a window the layer does not carry has none.
+        self.layer.slot(window)
+    }
 }
 
 #[cfg(test)]
