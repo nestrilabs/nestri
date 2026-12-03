@@ -44,6 +44,15 @@ struct Args {
     #[arg(long)]
     v4: bool,
 
+    /// The most pixelforge encoders the compositor path may hold at once.
+    ///
+    /// One encoder per `(client, window, codec, profile)` session. Past this
+    /// cap a subscription is refused with `ENCODER_BUDGET_EXHAUSTED` instead of
+    /// being attached to another client's encoder. Zero is refused at startup:
+    /// it would make every subscription fail.
+    #[arg(long, env = "NESTRI_MAX_ENCODERS", default_value_t = DEFAULT_MAX_ENCODERS)]
+    max_encoders: usize,
+
     /// Path for the video IPC socket (nescapture → neshub).
     ///
     /// An explicit flag (or `NESTRI_VIDEO_IPC`) wins. When neither is given,
@@ -151,6 +160,29 @@ const DEFAULT_MAX_BITRATE_KBPS: u32 = 4_000;
 
 /// The video socket when neither the hub nor the layer was configured.
 const DEFAULT_VIDEO_IPC: &str = "/tmp/nestri-video.sock";
+
+/// How many pixelforge encoders a host holds with nobody's setting.
+///
+/// One per session: a 1080p H.264 encode session costs a device context, its
+/// DPB and its bitstream buffers, and 2B1 serves one client. Eight leaves room
+/// for a handful of windows without letting a pathological sequence of
+/// subscriptions exhaust the GPU.
+const DEFAULT_MAX_ENCODERS: usize = 8;
+
+/// The configured encoder budget, or why it cannot be used.
+///
+/// Zero is not a budget, it is a stream that can never start: every
+/// subscription would be refused with `ENCODER_BUDGET_EXHAUSTED` and the
+/// refusal named a limit the operator asked for. Refused here, where the
+/// setting can be named, rather than at the first client.
+fn resolve_max_encoders(configured: usize) -> Result<usize> {
+    if configured == 0 {
+        anyhow::bail!(
+            "--max-encoders 0 would refuse every subscription; name at least one encoder"
+        );
+    }
+    Ok(configured)
+}
 
 /// Precedence for the socket `--v4` binds: the hub's setting, then the layer's
 /// own `NESCAPTURE_IPC_PATH`, then the tagged default.
@@ -321,6 +353,14 @@ async fn window_ipc_loop(server: Arc<WindowIpcServer>, events: tokio::sync::mpsc
 /// the two modes share the endpoint type and nothing else, and running both
 /// listeners on one process would make "which client is this" ambiguous.
 async fn run_v4(args: Args) -> Result<()> {
+    // Checked before anything is bound: an encoder budget of zero is a
+    // configuration that can never serve a subscription.
+    let max_encoders = resolve_max_encoders(args.max_encoders)?;
+    tracing::info!(
+        max_encoders,
+        "compositor encoder budget: one pixelforge encoder per client session"
+    );
+
     // The layer's IPC frames are H.264 in the reference 2A configuration. A
     // profile naming any other codec is refused by the factory rather than
     // attached to bytes its client cannot decode. The same id is pinned in the
@@ -814,7 +854,7 @@ async fn main() -> Result<()> {
 mod tests {
     use super::{
         DEFAULT_VIDEO_IPC, FALLBACK_PYRO_PACKET_BYTES, fill_pyrowave_packet_size,
-        resolve_v4_video_ipc,
+        resolve_max_encoders, resolve_v4_video_ipc,
     };
     use std::path::PathBuf;
 
@@ -857,6 +897,19 @@ mod tests {
             resolve_v4_video_ipc(None, None),
             (PathBuf::from(DEFAULT_VIDEO_IPC), "default")
         );
+    }
+
+    /// A budget of zero is refused at startup, where the setting is named, not
+    /// at the first subscription that can never be served.
+    #[test]
+    fn a_zero_encoder_budget_is_refused() {
+        let err = resolve_max_encoders(0).expect_err("zero encoders cannot serve a client");
+        assert!(
+            err.to_string().contains("max-encoders"),
+            "the failure names the setting: {err}"
+        );
+        assert_eq!(resolve_max_encoders(1).expect("one is a budget"), 1);
+        assert_eq!(resolve_max_encoders(8).expect("eight is a budget"), 8);
     }
 
     #[test]

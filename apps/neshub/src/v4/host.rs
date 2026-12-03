@@ -40,6 +40,7 @@ use nessession::{CapturedFrame, EncodedFrame, HostError, HostInput, HostOutput, 
 use tokio::sync::mpsc;
 
 use super::encoded::{EncodedSlot, PreEncodedFactory};
+use super::frame_store::CompositorFrameStore;
 use super::window_ipc::WindowIpcServer;
 
 /// The one ALPN a Plan 2A connection speaks.
@@ -258,6 +259,12 @@ pub struct V4Host {
     /// compositor disconnect: it was not the compositor's to close. Only these
     /// ids are cleared when the window IPC connection ends.
     compositor_windows: BTreeSet<WindowId>,
+    /// The imported compositor frames, for a catalog host.
+    ///
+    /// The same store the factory's encoders read, so a frame the host imports
+    /// is the frame they encode. `None` for a 2A layer host: its frames are
+    /// already encoded when they arrive, and there is nothing to import.
+    frame_store: Option<Arc<CompositorFrameStore>>,
 }
 
 impl V4Host {
@@ -320,6 +327,7 @@ impl V4Host {
             slot: Some(slot),
             requested: BTreeSet::new(),
             compositor_windows: BTreeSet::new(),
+            frame_store: None,
         }
     }
 
@@ -330,6 +338,11 @@ impl V4Host {
     /// catalog over the window IPC, and until it does there is nothing to
     /// advertise. A missing compositor is therefore an empty catalog, not a
     /// construction failure.
+    ///
+    /// `store` is where the frame path imports compositor frames, and it is
+    /// the same store the factory's encoders read. One `Arc` for both is what
+    /// makes "the frame the host imported" and "the frame an encoder read" the
+    /// same object.
     ///
     /// `config` still names the pinned codec; its window and picture describe
     /// the 2A layer slot and are unused here, because the compositor's records
@@ -344,6 +357,7 @@ impl V4Host {
     #[allow(dead_code)]
     pub fn new_with_catalog(
         factory: impl nessession::EncoderFactory + 'static,
+        store: Arc<CompositorFrameStore>,
         config: V4HostConfig,
     ) -> Self {
         assert_ne!(config.codec_id, 0, "codec id 0 names no codec");
@@ -358,7 +372,18 @@ impl V4Host {
             slot: None,
             requested: BTreeSet::new(),
             compositor_windows: BTreeSet::new(),
+            frame_store: Some(store),
         }
+    }
+
+    /// The store this host imports compositor frames into.
+    ///
+    /// The same `Arc` its factory's encoders read, so the frame path has one
+    /// place to publish and the encoders have one place to look. `None` for a
+    /// layer host, which imports nothing.
+    #[allow(dead_code)]
+    pub fn frame_store(&self) -> Option<&Arc<CompositorFrameStore>> {
+        self.frame_store.as_ref()
     }
 
     /// How many windows the mirror holds.
@@ -2229,6 +2254,36 @@ mod tests {
         .await
         .expect("the host refuses one client without disturbing the other");
         server_result.expect("the host ends only when its endpoint closes");
+    }
+
+    /// The host that imports and the factory that encodes share one store: a
+    /// frame published by the host is the frame the encoders read. A layer host
+    /// imports nothing and has no store.
+    #[test]
+    fn the_host_and_its_factory_share_one_frame_store() {
+        let store: Arc<CompositorFrameStore> = Arc::new(CompositorFrameStore::new());
+        let (commands, _seen) = RecordingCommands::new();
+        let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, capture_format(), commands);
+        let catalog = V4Host::new_with_catalog(factory, Arc::clone(&store), config());
+
+        let shared = catalog
+            .frame_store()
+            .expect("a catalog host imports compositor frames");
+        assert!(
+            Arc::ptr_eq(shared, &store),
+            "the host imports into the store its encoders read"
+        );
+        assert_eq!(
+            catalog.window_count(),
+            0,
+            "a catalog host starts with no catalog and no synthetic window"
+        );
+
+        let (layer, _seen) = host();
+        assert!(
+            layer.frame_store().is_none(),
+            "a layer host's frames are already encoded; it imports nothing"
+        );
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {

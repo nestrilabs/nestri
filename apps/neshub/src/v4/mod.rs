@@ -11,7 +11,9 @@ pub mod compositor_import;
 #[cfg(test)]
 mod e2e_tests;
 pub mod encoded;
+pub mod frame_store;
 pub mod host;
+pub mod pixelforge_encoder;
 pub mod window_ipc;
 
 /// The one ALPN a v4 connection speaks, re-exported for the host binary.

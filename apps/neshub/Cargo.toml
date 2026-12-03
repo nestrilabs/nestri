@@ -29,6 +29,9 @@ thiserror.workspace = true
 # interchangeable with pixelforge's.
 pixelforge.workspace = true
 pf-ash.workspace = true
+# `FrameEncoder::encode` is synchronous, so the compositor path waits for one
+# pixelforge encode future inside the call.
+pollster.workspace = true
 
 bytes = "1"
 base64 = "0.22"
@@ -46,5 +49,3 @@ nesclient = { path = "../../crates/nesclient" }
 # client's own `FrameAssembler`, so the split and the reassembly seam are
 # tested against each other rather than against a test copy.
 nesvideo = { path = "../nesvideo" }
-# The hardware-gated compositor-import test blocks on one encode future.
-pollster.workspace = true
