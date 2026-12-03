@@ -156,6 +156,7 @@ git commit -m "feat(protocol): v4 IDs and TLV envelope"
 
 ```rust
 pub const FEC_SCHEME_RS: u16 = 1;
+pub const FEC_PREFIX_LEN: usize = 4;
 
 pub struct FecParams {
     pub scheme_id: u16,
@@ -168,7 +169,7 @@ pub fn encode_repair(data: &[Vec<u8>], repair: u16) -> Result<Vec<Vec<u8>>, FecE
 pub fn recover(shards: &mut [Option<Vec<u8>>], data: u16, repair: u16) -> Result<usize, FecError>;
 ```
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 
 ```rust
 #[test]
@@ -183,21 +184,21 @@ fn short_shards_are_padded_and_restored_exactly()
 fn more_losses_than_repair_packets_fails_without_panicking()
 ```
 
-- [ ] **Step 2: Run the tests**
+- [x] **Step 2: Run the tests**
 
 Run: `cargo test -p nesprotocol v4::fec`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
-Pad each shard to the maximum length; encode systematic data plus parity; restore original lengths on recovery. Reject `data == 0`, `data + repair > 256`, and recovery asked with `repair == 0`.
+Pad each shard to the maximum length; encode systematic data plus parity; restore original lengths on recovery. Each shard carries a `FEC_PREFIX_LEN` little-endian payload length so short packets restore exactly. Reject `data == 0`, `data + repair > 256`, and recovery asked with `repair == 0`.
 
-- [ ] **Step 4: Run the tests**
+- [x] **Step 4: Run the tests**
 
 Run: `cargo test -p nesprotocol v4::fec`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/nesprotocol/src/v4/fec.rs Cargo.toml crates/nesprotocol/Cargo.toml
@@ -296,8 +297,11 @@ pub struct MediaHeader {
     pub ext_len: u16,
 }
 pub const MEDIA_HEADER_LEN: usize = 24;
+pub const FEC_EXT_TAG: u16 = 0x8000;
 pub fn encode_media_header(out: &mut Vec<u8>, headers: &MediaHeader);
 pub fn decode_media_header(buf: &[u8]) -> Result<(MediaHeader, &[u8]), WireError>;
+pub fn encode_fec_extension(out: &mut Vec<u8>, fec: &FecParams);
+pub fn decode_fec_extension(value: &[u8]) -> Result<FecParams, WireError>;
 
 pub enum StreamDescriptor {
     Video(VideoStreamDescriptor),
@@ -327,6 +331,8 @@ fn a_media_header_round_trips_without_extensions()
 #[test]
 fn a_media_header_carries_extension_bytes()
 #[test]
+fn a_media_header_carries_per_frame_fec_params()
+#[test]
 fn a_header_with_a_packet_index_past_the_count_is_refused()
 #[test]
 fn a_zero_stream_id_is_refused()
@@ -339,7 +345,7 @@ Expected: FAIL.
 
 - [ ] **Step 3: Implement**
 
-Header is fixed at 24 bytes: `[version u8][kind u8][flags u8][reserved u8][stream u16][frame u32][index u16][count u16][sent_us u64][ext_len u16]`, little-endian, then `ext_len` bytes of TLV extensions, then payload. `decode_media_header` returns the remaining payload without copying.
+Header is fixed at 24 bytes: `[version u8][kind u8][flags u8][reserved u8][stream u16][frame u32][index u16][count u16][sent_us u64][ext_len u16]`, little-endian, then `ext_len` bytes of TLV extensions, then payload. `decode_media_header` returns the remaining payload without copying. `packet_count` is `K + R`; indices `0..K` are data and `K..K+R` are repair. The per-frame `FEC_EXT_TAG` extension carries `FecParams` (scheme u16, data u16, repair u16, group u32, 10 bytes); without it a packet is unprotected. A sender sizes data payloads to `MTU - MEDIA_HEADER_LEN - FEC_PREFIX_LEN`, so a repair packet (largest payload plus the FEC prefix) still fits the path MTU.
 
 - [ ] **Step 4: Run the tests**
 
