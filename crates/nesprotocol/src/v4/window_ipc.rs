@@ -250,12 +250,19 @@ pub enum WindowIpc {
         /// The frame sequence the ack is for.
         seq: u32,
     },
-    /// A capture layer in `pid` supplies this window's frames from now on.
+    /// A capture layer in `pid` supplies this window's frames.
     ///
-    /// The pid is the process whose layer datagrams carry the window, and it is
-    /// the credential pid the registry attributed the surface to — never a
-    /// value a client wrote for itself. The hub keys its layer attribution on
-    /// it until the matching [`Self::LayerGone`].
+    /// This is a **pid binding, not a source claim**: whether the window can be
+    /// encoded from the layer is the catalog's `sources`, and whether the hub
+    /// chooses it is `SourceMap`'s. This message only says whose layer
+    /// datagrams carry the window.
+    ///
+    /// Sent when the `LAYER` bit turns on, and re-sent whenever the hub asks for
+    /// the window with a [`Self::BufferRequest`] — a re-subscribe is what
+    /// produces one — so a datagram lost to a full socket heals without a new
+    /// catalog change. The pid is the credential pid the registry attributed
+    /// the surface to, never a value a client wrote for itself. It holds until
+    /// the matching [`Self::LayerGone`].
     LayerStream {
         /// The window the layer names.
         window: WindowId,

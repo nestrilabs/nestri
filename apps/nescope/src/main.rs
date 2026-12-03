@@ -444,7 +444,14 @@ fn main() {
                 let mut buf = [0u8; nesprotocol::v4::layer_ipc::LAYER_IPC_HEADER_LEN];
                 for _ in 0..layer_ipc::MESSAGES_PER_WAKE {
                     match server.recv(&mut buf) {
-                        Ok(Some((pid, message))) => data.state.note_layer_surface(pid, message),
+                        Ok(Some(layer_ipc::LayerIpcEvent::Message { pid, message })) => {
+                            data.state.note_layer_surface(pid, message);
+                        }
+                        // A client that exits before its windows open would
+                        // otherwise leave pending keys nothing can consume.
+                        Ok(Some(layer_ipc::LayerIpcEvent::PeerGone { pid })) => {
+                            data.state.forget_layer_peer(pid);
+                        }
                         Ok(None) => break,
                         Err(error) => {
                             tracing::debug!("layer registry — {error}");

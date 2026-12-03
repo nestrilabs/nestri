@@ -626,12 +626,14 @@ impl NescopeState {
         }
         // A window with no compositor buffer can still be shown by its layer:
         // hiding the window does not destroy the swapchain the layer reads, so
-        // the layer source survives. Without one there is nothing to capture.
-        let sources = if self.layer_map.has_layer(&identity) {
-            CaptureSources::LAYER
-        } else {
-            CaptureSources::NONE
-        };
+        // the layer source survives — unless an overlay suppresses it, which is
+        // the same rule every other writer uses. Without either there is
+        // nothing to capture.
+        let sources = layer_map::compose_sources(
+            CaptureSources::NONE,
+            self.layer_map.has_layer(&identity),
+            window_has_overlays(window),
+        );
         self.catalog.set_sources(&identity, sources);
     }
 
@@ -654,6 +656,24 @@ impl NescopeState {
         self.window_export.request(id);
     }
 
+    /// Re-send a window's layer binding to the hub.
+    ///
+    /// `LayerStream` is a pid binding, not a source claim, and it is the only
+    /// message that carries it. A hub that has asked for the window after a
+    /// re-subscribe must not be left depending on the one datagram that was
+    /// queued when the layer bit turned on.
+    pub(crate) fn rebind_layer_stream(&mut self, id: WindowId) {
+        let Some(window) = self.window_by_id(id) else {
+            return;
+        };
+        let Some(identity) = identity_of(&window) else {
+            return;
+        };
+        if let Some(pid) = self.layer_map.pid_of(&identity) {
+            self.catalog.announce_layer(&identity, pid);
+        }
+    }
+
     /// Offer the buffer the window already shows, without waiting for a commit.
     ///
     /// A commit is what normally drives [`publish_committed_buffer`], but a
@@ -671,15 +691,101 @@ impl NescopeState {
         true
     }
 
+    /// Write a window's record from the compositor answer and the layer map,
+    /// without exporting a frame.
+    ///
+    /// One composition rule (`compose_sources`) decides the sources, so no
+    /// writer can drop the layer bit or keep it behind an overlay. The
+    /// compositor answer comes from the buffer probe; when the probe *fails*,
+    /// nothing about the buffer was learned, so the compositor component is
+    /// the one the record already advertises — but the layer bit is recomposed
+    /// regardless, because a retraction must never be skipped by a probe error.
+    ///
+    /// `LayerStream` is a pid binding, not a source claim: it is sent here
+    /// whenever the layer bit turns on (a surface appearing, a popup closing),
+    /// so the hub learns whose frames carry the window at the moment the
+    /// catalog says it can be captured from the layer.
+    fn write_sources(
+        &mut self,
+        window: &Window,
+        buffer: Option<&smithay::backend::renderer::utils::Buffer>,
+    ) -> Option<CaptureSources> {
+        let identity = identity_of(window)?;
+        let id = self.catalog.window_id(&identity)?;
+        let current = self
+            .catalog
+            .sources(&identity)
+            .unwrap_or(CaptureSources::NONE);
+        let has_layer = self.layer_map.has_layer(&identity);
+        let has_overlays = window_has_overlays(window);
+        // A popup is not painted into the window's buffer, so only a mapped
+        // subsurface makes that buffer incomplete. `has_overlays` (above) also
+        // covers popups, and it is what suppresses `LAYER`.
+        let composite_overlays = window_has_subsurface_overlays(window);
+
+        let compositor = match self
+            .window_export
+            .sources_for(id, buffer, composite_overlays)
+        {
+            Ok(sources) => sources,
+            Err(SourceRefusal::ProbeFailed(error)) => {
+                tracing::debug!(
+                    window = id,
+                    %error,
+                    "readiness probe failed; keeping the compositor source for now"
+                );
+                current.without(CaptureSources::LAYER)
+            }
+            Err(refusal) => {
+                if current.intersects(CaptureSources::COMPOSITOR) {
+                    tracing::debug!(
+                        window = id,
+                        %refusal,
+                        "window is no longer a compositor source"
+                    );
+                }
+                CaptureSources::NONE
+            }
+        };
+
+        let sources = layer_map::compose_sources(compositor, has_layer, has_overlays);
+        let layer_turned_on =
+            sources.contains(CaptureSources::LAYER) && !current.contains(CaptureSources::LAYER);
+        self.catalog.set_sources(&identity, sources);
+        if layer_turned_on && let Some(pid) = self.layer_map.pid_of(&identity) {
+            tracing::debug!(
+                window = id,
+                pid,
+                ?sources,
+                "the layer bit is on; binding the window to the layer's process"
+            );
+            self.catalog.announce_layer(&identity, pid);
+        }
+        Some(sources)
+    }
+
+    /// Re-publish a window's metadata and sources without exporting a frame.
+    ///
+    /// A layer surface appearing, a popup mapping or a popup closing changes
+    /// what the catalog says about a window, not what the client has committed.
+    /// A real commit remains the only thing that offers a frame.
+    pub(crate) fn publish_sources_only(&mut self, window: &Window) {
+        let focused = self.window_has_keyboard_focus(window);
+        self.publish_changed(window, focused);
+        let buffer = window_export::committed_buffer(window);
+        self.write_sources(window, buffer.as_ref());
+    }
+
     /// Re-read a window's committed buffer, publish its sources, and export one
     /// frame when the hub has asked for that window.
     ///
     /// This is the whole export policy in one place:
     ///
-    /// - the source is a committed DMA-BUF with no overlays and an exportable
-    ///   read fence, or it is `NONE`;
-    /// - a frame is exported only for a requested window, and only when the
-    ///   previous frame has been acknowledged (the ack is the backpressure);
+    /// - the source set is [`Self::write_sources`]'s: a committed DMA-BUF with
+    ///   no covered overlay, plus `LAYER` when a layer names the window;
+    /// - a frame is exported only for a requested window with a `COMPOSITOR`
+    ///   source, and only when the previous frame has been acknowledged (the
+    ///   ack is the backpressure);
     /// - the frame's renderer `Buffer` is held until that ack, so the client is
     ///   not told it may reuse the buffer while the hub is still reading it.
     ///
@@ -689,9 +795,10 @@ impl NescopeState {
     /// hold. Dropping one on a commit would release a buffer the hub is still
     /// reading, which is the whole point of holding it.
     ///
-    /// A window that fails to *export* is marked `NONE` and its request is
-    /// dropped: retrying a buffer the kernel will not fence would log once per
-    /// commit and never succeed. The hub can ask again.
+    /// A window that fails to *export* keeps the sources it has — including
+    /// `LAYER` — and loses its request: retrying a buffer the kernel will not
+    /// fence would log once per commit and never succeed. The hub can ask
+    /// again.
     pub(crate) fn publish_committed_buffer(&mut self, window: &Window) {
         let Some(identity) = identity_of(window) else {
             return;
@@ -701,55 +808,13 @@ impl NescopeState {
         };
 
         let buffer = window_export::committed_buffer(window);
-        let had_source = self
-            .catalog
-            .sources(&identity)
-            .is_some_and(|current| !current.is_empty());
-        // Two different questions, deliberately. `has_overlays` is the record's
-        // field and covers popups too: a consumer selecting a capture source
-        // must not choose the layer for a window whose main swapchain cannot
-        // contain what is on screen. The compositor source is narrower — a
-        // popup is not painted into the window's buffer, so only a mapped
-        // *subsurface* makes that buffer incomplete.
-        let has_overlays = window_has_overlays(window);
-        let composite_overlays = window_has_subsurface_overlays(window);
-        let compositor =
-            match self
-                .window_export
-                .sources_for(id, buffer.as_ref(), composite_overlays)
-            {
-                Ok(sources) => sources,
-                // The question could not be asked, so nothing about the window has
-                // been learned. Keeping the source it had and asking again on the
-                // next commit is the only choice that cannot flap a live stream.
-                Err(SourceRefusal::ProbeFailed(error)) => {
-                    tracing::debug!(
-                        window = id,
-                        %error,
-                        "readiness probe failed; keeping the window's source for now"
-                    );
-                    return;
-                }
-                Err(refusal) => {
-                    if had_source {
-                        tracing::debug!(
-                            window = id,
-                            %refusal,
-                            "window is no longer a compositor source"
-                        );
-                    }
-                    CaptureSources::NONE
-                }
-            };
-        // A layer surface names the window, and nothing on screen is outside
-        // the swapchain: the window can also be captured from inside the
-        // client. `COMPOSITOR` is not removed by this — the hub prefers it
-        // while it is complete.
-        let layer = self.layer_map.has_layer(&identity) && !has_overlays;
-        let sources = layer_map::with_layer(compositor, layer);
-        self.catalog.set_sources(&identity, sources);
+        let Some(sources) = self.write_sources(window, buffer.as_ref()) else {
+            return;
+        };
 
-        if sources.is_empty() {
+        // Only a compositor buffer can be exported here. A layer-only window
+        // has no frame this path may read; its pixels arrive on the layer IPC.
+        if !sources.contains(CaptureSources::COMPOSITOR) {
             return;
         }
 
@@ -805,9 +870,23 @@ impl NescopeState {
                     "window buffer export refused — the window is not a compositor source"
                 );
                 self.window_export.cancel(id);
-                self.catalog.set_sources(&identity, CaptureSources::NONE);
+                self.publish_export_refusal(&identity, window_has_overlays(window));
             }
         }
+    }
+
+    /// The record an export refusal leaves.
+    ///
+    /// The buffer is not a compositor source — the probe passed and the export
+    /// still failed — but the window may still be captured from its layer, so
+    /// the composed record is kept rather than dropped to `NONE`.
+    fn publish_export_refusal(&mut self, identity: &WindowIdentity, has_overlays: bool) {
+        let sources = layer_map::compose_sources(
+            CaptureSources::NONE,
+            self.layer_map.has_layer(identity),
+            has_overlays,
+        );
+        self.catalog.set_sources(identity, sources);
     }
 
     /// Make a window the catalog's primary hint, when it is catalogued.
@@ -857,7 +936,7 @@ impl NescopeState {
             return;
         };
         if self.layer_map.resolve(pid, key, &identity).is_some() {
-            self.publish_layer_gained(&identity);
+            self.publish_layer_sources(&identity);
         }
     }
 
@@ -867,40 +946,75 @@ impl NescopeState {
             tracing::debug!(pid, ?key, "layer surface removed before it named a window");
             return;
         };
-        let still_layer = self.layer_map.has_layer(&identity);
-        self.publish_layer_sources(&identity);
-        if !still_layer {
-            // The window stays catalogued; only the layer attribution ends. A
-            // close needs no such message — `Closed` already retires the id.
-            self.catalog.announce_layer_gone(&identity);
-        }
+        self.publish_layer_retraction(&identity);
     }
 
-    /// A window gained its first layer surface: recompute its sources and tell
-    /// the hub whose datagrams now carry it.
-    fn publish_layer_gained(&mut self, identity: &WindowIdentity) {
-        self.publish_layer_sources(identity);
-        if let Some(pid) = self.layer_map.pid_of(identity) {
+    /// A client that announced layer surfaces has left.
+    ///
+    /// Its pending announcements can never resolve — the window they name would
+    /// have to open in a process that is gone — and its mappings name windows
+    /// whose layer frames have stopped. Both go, and every window it named is
+    /// recomputed; the ones that lost their last key stop advertising `LAYER`.
+    pub(crate) fn forget_layer_peer(&mut self, pid: u32) {
+        for identity in self.layer_map.forget_pid(pid) {
             tracing::debug!(
                 ?identity,
                 pid,
-                sources = ?self.catalog.sources(identity),
-                "a layer surface now supplies this window"
+                "layer registry — a departed client's keys are gone"
             );
-            self.catalog.announce_layer(identity, pid);
+            self.publish_layer_retraction(&identity);
+        }
+    }
+
+    /// Recompute a window's record and retract the binding if the last key went.
+    ///
+    /// The record is written before `LayerGone` so a hub that acts on the
+    /// message cannot see a catalog that still advertises `LAYER`.
+    fn publish_layer_retraction(&mut self, identity: &WindowIdentity) {
+        self.publish_layer_sources(identity);
+        if !self.layer_map.has_layer(identity) {
+            // The window stays catalogued; only the layer attribution ends. A
+            // close needs no such message — `Closed` already retires the id.
+            self.catalog.announce_layer_gone(identity);
         }
     }
 
     /// Recompute a window's sources after its layer mapping moved.
     ///
     /// The compositor decision is unchanged by a layer surface, so this reuses
-    /// the commit path: the buffer probe answers from its cache when it is the
-    /// same buffer, and the layer bit is composed on top.
+    /// the commit path's probe (which answers from its cache for the same
+    /// buffer) and writes the record without exporting: a layer surface
+    /// appearing or vanishing is not a frame.
+    ///
+    /// A window that is catalogued but not in the space — an unmapped X11
+    /// window, a toplevel whose entry has not closed yet — has no surface to
+    /// probe and no buffer to export, so its compositor component is `NONE`.
+    /// Writing that is what keeps a retraction from leaving `LAYER` in a record
+    /// nobody will refresh until the window comes back.
     fn publish_layer_sources(&mut self, identity: &WindowIdentity) {
-        let Some(window) = self.window_by_identity(identity) else {
-            return;
-        };
-        self.publish_committed_buffer(&window);
+        match self.window_by_identity(identity) {
+            Some(window) => {
+                let buffer = window_export::committed_buffer(&window);
+                if let Some(sources) = self.write_sources(&window, buffer.as_ref()) {
+                    tracing::debug!(
+                        ?identity,
+                        ?sources,
+                        "a window's layer sources were recomputed"
+                    );
+                }
+            }
+            None => {
+                // No overlays can be observed without a surface; the layer bit
+                // is the whole answer, and an overlay on a window that is not
+                // mapped cannot be presented anyway.
+                let sources = layer_map::compose_sources(
+                    CaptureSources::NONE,
+                    self.layer_map.has_layer(identity),
+                    false,
+                );
+                self.catalog.set_sources(identity, sources);
+            }
+        }
     }
 
     /// Consume the announcements that were waiting for a window that just
@@ -921,7 +1035,7 @@ impl NescopeState {
             }
         }
         if adopted {
-            self.publish_layer_gained(identity);
+            self.publish_layer_sources(identity);
         }
     }
 
@@ -1481,6 +1595,122 @@ where
 mod tests {
     use super::dmabuf_formats;
     use smithay::backend::allocator::{Fourcc, Modifier};
+
+    use super::*;
+    use crate::catalog::WindowMeta;
+    use calloop::EventLoop;
+
+    /// A headless compositor state with a live `Display` behind it.
+    ///
+    /// No client is connected and nothing is mapped: these tests drive the
+    /// record-keeping methods directly, which is where the layer retraction
+    /// rules live. The `Display` is returned because a `DisplayHandle` is only
+    /// valid while its display lives.
+    fn headless() -> (Display<NescopeState>, NescopeState) {
+        let mut display: Display<NescopeState> = Display::new().expect("a wayland display");
+        let event_loop: EventLoop<'static, CalloopData> =
+            EventLoop::try_new().expect("an event loop");
+        let (state, _input) = NescopeState::new(
+            display.handle(),
+            event_loop.handle(),
+            640,
+            480,
+            60,
+            false,
+            None,
+            CatalogPublisher::disabled(),
+        );
+        (display, state)
+    }
+
+    fn layer_key(id: u32) -> LayerSurfaceKey {
+        LayerSurfaceKey {
+            kind: LayerSurfaceKind::X11,
+            id,
+        }
+    }
+
+    /// The catalogued-but-unmapped case, which is where a retraction used to
+    /// leave `LAYER` in the record: there is no window in `space` to probe, and
+    /// a layer surface destroyed while a window is hidden (or after its
+    /// toplevel is gone but before the entry closes) must still move the
+    /// record before `LayerGone` is sent.
+    #[test]
+    fn a_hidden_unmapped_window_still_publishes_the_layer_removal() {
+        let (_display, mut state) = headless();
+        let identity = WindowIdentity::X11(0x2a);
+
+        state.catalog.open(&identity, WindowMeta::default(), false);
+        state.catalog.set_sources(
+            &identity,
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+        );
+        assert_eq!(
+            state.layer_map.note(4242, layer_key(0x2a)),
+            None,
+            "the announcement arrives before anything names it"
+        );
+        assert!(
+            state
+                .layer_map
+                .resolve(4242, layer_key(0x2a), &identity)
+                .is_some()
+        );
+
+        // The surface is destroyed while the window is not in the space: an X11
+        // unmap, or a toplevel whose entry is still open.
+        assert_eq!(
+            state.layer_map.forget(4242, layer_key(0x2a)),
+            Some(identity.clone())
+        );
+        assert!(
+            state.window_by_identity(&identity).is_none(),
+            "the bug was reachable only when the window was absent"
+        );
+        state.publish_layer_retraction(&identity);
+
+        assert_eq!(
+            state.catalog.sources(&identity),
+            Some(CaptureSources::NONE),
+            "the record must lose LAYER even with no window to probe"
+        );
+    }
+
+    /// An export refusal cancels the request; it does not erase a layer source
+    /// that can still carry the window.
+    #[test]
+    fn an_export_failure_keeps_the_layer_bit() {
+        let (_display, mut state) = headless();
+        let identity = WindowIdentity::X11(0x2b);
+
+        state.catalog.open(&identity, WindowMeta::default(), false);
+        state.catalog.set_sources(
+            &identity,
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+        );
+        state.layer_map.note(4242, layer_key(0x2b));
+        assert!(
+            state
+                .layer_map
+                .resolve(4242, layer_key(0x2b), &identity)
+                .is_some()
+        );
+
+        state.publish_export_refusal(&identity, false);
+        assert_eq!(
+            state.catalog.sources(&identity),
+            Some(CaptureSources::LAYER),
+            "the layer is the source the failed export does not touch"
+        );
+
+        // And the same rule with an overlay: nothing can carry the window.
+        state.publish_export_refusal(&identity, true);
+        assert_eq!(
+            state.catalog.sources(&identity),
+            Some(CaptureSources::NONE),
+            "an overlay suppresses the layer even after an export failure"
+        );
+    }
 
     /// The feedback is a promise: only a modifier the hub can import may be
     /// offered. `DRM_FORMAT_MOD_INVALID` is refused by the import path, so a

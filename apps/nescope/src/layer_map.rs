@@ -21,6 +21,14 @@
 //! compositor derives from a mapped window, and [`resolve_in`] is the matching
 //! rule applied to a set of them. `NescopeState` builds the facts and calls the
 //! rule; the tests build the facts by hand.
+//!
+//! # Lifetime
+//!
+//! Pending keys belong to the process that announced them: when that process's
+//! registry connection closes, [`LayerMap::forget_pid`] drops them all, because
+//! a window cannot open in a process that is gone. The pending set is also
+//! capped per process and overall, so a client that announces numbers rather
+//! than surfaces cannot grow it without bound — a backstop, not the mechanism.
 
 use std::collections::{HashMap, HashSet};
 
@@ -81,20 +89,43 @@ pub fn resolve_in(
         .map(|window| window.identity)
 }
 
-/// The catalog's source set: what the compositor can supply, plus `LAYER`
-/// when a layer surface names the window.
+/// The one source-composition rule: what the compositor can supply, plus
+/// `LAYER` when a layer surface names the window and nothing overlays it.
 ///
-/// Adding the bit never removes `COMPOSITOR`: both are advertised while the
-/// compositor source is complete, and the hub prefers it. A layer-only window
-/// is the case where the compositor answered `NONE` (exclusive fullscreen, a
-/// SHM client) and the layer is the only way to see it.
-pub(crate) fn with_layer(compositor: CaptureSources, layer: bool) -> CaptureSources {
-    if layer {
+/// Every writer of a record's sources — a commit, a hidden window, an export
+/// failure, a layer retraction — composes with this, so no path can drop the
+/// layer bit or resurrect it behind an overlay. Adding the bit never removes
+/// `COMPOSITOR`: both are advertised while the compositor source is complete,
+/// and the hub prefers it. A layer-only window is the case where the compositor
+/// answered `NONE` (exclusive fullscreen, a SHM client) and the layer is the
+/// only way to see it.
+pub fn compose_sources(
+    compositor: CaptureSources,
+    has_layer: bool,
+    has_overlays: bool,
+) -> CaptureSources {
+    if has_layer && !has_overlays {
         compositor | CaptureSources::LAYER
     } else {
         compositor
     }
 }
+
+/// The most announcements one process may have waiting for a window.
+///
+/// A capture layer names the surfaces it has, which is one per swapchain; eight
+/// is far past a game's real count and small enough that a buggy client cannot
+/// grow the map by announcing numbers. Past the cap the oldest announcement of
+/// that process is dropped, because a newer one is the one still likely to
+/// describe a live surface.
+const MAX_PENDING_PER_PID: usize = 8;
+
+/// The most announcements the whole map keeps waiting.
+///
+/// A backstop for the per-process cap: ten crashed-before-map layers are not a
+/// leak worth defending against, a thousand are. Past it the oldest
+/// announcement in the map is dropped, and the registry logs it at debug.
+const MAX_PENDING: usize = 64;
 
 /// `(pid, key) -> WindowIdentity`, plus the keys still waiting for a window.
 ///
@@ -107,7 +138,8 @@ pub(crate) fn with_layer(compositor: CaptureSources, layer: bool) -> CaptureSour
 pub struct LayerMap {
     /// Announced but not matched: the key names a surface no catalogued window
     /// shows yet. A `Vec`, not a set, so the order announcements arrived in is
-    /// the order `publish_opened` consumes them.
+    /// the order `publish_opened` consumes them, and the cap can drop the
+    /// oldest.
     pending: Vec<(u32, LayerSurfaceKey)>,
     /// Keys matched to the window that owns them.
     mapped: HashMap<(u32, LayerSurfaceKey), WindowIdentity>,
@@ -132,10 +164,43 @@ impl LayerMap {
         if let Some(identity) = self.mapped.get(&(pid, key)) {
             return Some(identity.clone());
         }
-        if !self.pending.iter().any(|(p, k)| *p == pid && *k == key) {
-            self.pending.push((pid, key));
+        if self.pending.iter().any(|(p, k)| *p == pid && *k == key) {
+            return None;
         }
+        self.remember_pending(pid, key);
         None
+    }
+
+    /// Add a pending announcement, dropping the oldest if a cap is reached.
+    ///
+    /// A process that exits before its window opens can never have its keys
+    /// consumed, so the registry's `PeerGone` is what normally empties them.
+    /// These caps are the backstop for a peer that is never reaped or a client
+    /// that announces numbers rather than surfaces: bounded, oldest-first, and
+    /// logged rather than silent.
+    fn remember_pending(&mut self, pid: u32, key: LayerSurfaceKey) {
+        if self.pending.len() >= MAX_PENDING
+            && let Some(dropped) = self.pending.first().copied()
+        {
+            tracing::debug!(
+                dropped_pid = dropped.0,
+                dropped_key = ?dropped.1,
+                "layer registry — the pending set is full; dropping the oldest announcement"
+            );
+            self.pending.remove(0);
+        }
+        let own = self.pending.iter().filter(|(p, _)| *p == pid).count();
+        if own >= MAX_PENDING_PER_PID
+            && let Some(index) = self.pending.iter().position(|(p, _)| *p == pid)
+        {
+            let dropped = self.pending.remove(index);
+            tracing::debug!(
+                dropped_key = ?dropped.1,
+                pid,
+                "layer registry — too many pending announcements from one process; dropping the oldest"
+            );
+        }
+        self.pending.push((pid, key));
     }
 
     /// Match `key` to the window that names it.
@@ -209,6 +274,39 @@ impl LayerMap {
             }
         }
         Some(identity)
+    }
+
+    /// Every key a process announced, dropped at once when its connection
+    /// closes.
+    ///
+    /// A pending key can never resolve once the process is gone — its window
+    /// cannot open — and a mapped one names a window whose layer frames have
+    /// stopped. Returns the windows that lost a key, so the caller can
+    /// recompute each record and retract the ones that lost their last.
+    pub fn forget_pid(&mut self, pid: u32) -> Vec<WindowIdentity> {
+        self.pending.retain(|(p, _)| *p != pid);
+
+        let keys: Vec<(u32, LayerSurfaceKey)> = self
+            .mapped
+            .keys()
+            .filter(|(p, _)| *p == pid)
+            .copied()
+            .collect();
+        let mut windows = Vec::new();
+        for (pid, key) in keys {
+            if let Some(identity) = self.mapped.remove(&(pid, key)) {
+                if let Some(entries) = self.by_window.get_mut(&identity) {
+                    entries.remove(&(pid, key));
+                    if entries.is_empty() {
+                        self.by_window.remove(&identity);
+                    }
+                }
+                if !windows.contains(&identity) {
+                    windows.push(identity);
+                }
+            }
+        }
+        windows
     }
 
     /// Every announcement still waiting for its window.
@@ -414,7 +512,7 @@ mod tests {
             Some(identity.clone())
         );
         assert_eq!(
-            with_layer(CaptureSources::COMPOSITOR, map.has_layer(&identity)),
+            compose_sources(CaptureSources::COMPOSITOR, map.has_layer(&identity), false),
             CaptureSources::COMPOSITOR | CaptureSources::LAYER,
             "a layer-backed window advertises both"
         );
@@ -426,7 +524,7 @@ mod tests {
         );
         assert!(!map.has_layer(&identity));
         assert_eq!(
-            with_layer(CaptureSources::COMPOSITOR, map.has_layer(&identity)),
+            compose_sources(CaptureSources::COMPOSITOR, map.has_layer(&identity), false),
             CaptureSources::COMPOSITOR,
             "the window keeps the compositor source; only the layer bit moves"
         );
@@ -453,13 +551,10 @@ mod tests {
         let meta = meta_from_facts(&facts, (1920, 1080), false);
         assert!(meta.has_overlays, "a mapped popup is an overlay");
 
-        // A layer surface names this window, and the popup keeps it off that
-        // path: the layer's frames would show a window missing its menu.
-        let layer_requested = true;
-        let advertised = with_layer(
-            CaptureSources::COMPOSITOR,
-            layer_requested && !meta.has_overlays,
-        );
+        // The production rule, with a layer surface naming this window: the
+        // popup keeps it off that path, because the layer's frames would show a
+        // window missing its menu.
+        let advertised = compose_sources(CaptureSources::COMPOSITOR, true, meta.has_overlays);
         assert_eq!(
             advertised,
             CaptureSources::COMPOSITOR,
@@ -477,13 +572,106 @@ mod tests {
     #[test]
     fn a_window_with_only_a_layer_advertises_layer() {
         assert_eq!(
-            with_layer(CaptureSources::NONE, true),
+            compose_sources(CaptureSources::NONE, true, false),
             CaptureSources::LAYER,
             "the layer is the only source a window without a compositor buffer has"
         );
         assert!(
-            with_layer(CaptureSources::NONE, false).is_empty(),
+            compose_sources(CaptureSources::NONE, false, false).is_empty(),
             "without either, the window has no source"
+        );
+    }
+
+    /// The four cases every writer of a record relies on. One rule, so a layer
+    /// cannot survive an overlay and cannot be dropped by an empty compositor.
+    #[test]
+    fn the_composition_rule_covers_every_combination() {
+        assert_eq!(
+            compose_sources(CaptureSources::NONE, true, false),
+            CaptureSources::LAYER
+        );
+        assert_eq!(
+            compose_sources(CaptureSources::NONE, true, true),
+            CaptureSources::NONE,
+            "an overlay suppresses the layer even with no compositor source"
+        );
+        assert_eq!(
+            compose_sources(CaptureSources::COMPOSITOR, true, false),
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER
+        );
+        assert_eq!(
+            compose_sources(CaptureSources::COMPOSITOR, true, true),
+            CaptureSources::COMPOSITOR,
+            "a popup keeps the compositor source and drops the layer"
+        );
+    }
+
+    /// A process that exits before its window opens leaves nothing behind: its
+    /// pending announcements cannot resolve and its mappings name a window whose
+    /// frames have stopped.
+    #[test]
+    fn a_dead_peer_pending_key_is_reclaimed() {
+        let mut map = LayerMap::new();
+
+        assert_eq!(map.note(4242, wayland_key(7)), None);
+        assert_eq!(map.note(4242, x11_key(0x2a)), None);
+        assert_eq!(map.note(5150, wayland_key(8)), None);
+
+        assert_eq!(
+            map.forget_pid(4242),
+            Vec::new(),
+            "nothing was mapped yet, so no window's record moves"
+        );
+        assert_eq!(
+            map.pending().collect::<Vec<_>>(),
+            vec![(5150, wayland_key(8))],
+            "only the live process's announcement is left"
+        );
+
+        // A mapped key goes with the same message, and names its window so the
+        // caller can retract the layer bit.
+        assert_eq!(map.note(9000, x11_key(0x2b)), None);
+        assert_eq!(
+            map.resolve(9000, x11_key(0x2b), &WindowIdentity::X11(0x2b)),
+            Some(WindowIdentity::X11(0x2b))
+        );
+        assert_eq!(
+            map.forget_pid(9000),
+            vec![WindowIdentity::X11(0x2b)],
+            "the window the dead process named is reported once"
+        );
+        assert!(!map.has_layer(&WindowIdentity::X11(0x2b)));
+        assert_eq!(
+            map.forget_pid(9000),
+            Vec::new(),
+            "a second peer-gone is a no-op"
+        );
+    }
+
+    /// The backstop: a process that announces numbers instead of surfaces
+    /// cannot grow the pending set without bound.
+    #[test]
+    fn a_flood_of_announcements_is_bounded() {
+        let mut map = LayerMap::new();
+        for id in 1..=(MAX_PENDING_PER_PID as u32 + 4) {
+            assert_eq!(map.note(4242, wayland_key(id)), None);
+        }
+        assert_eq!(
+            map.pending().count(),
+            MAX_PENDING_PER_PID,
+            "one process cannot hold more than its cap"
+        );
+        assert!(
+            map.pending().all(|(pid, _)| pid == 4242),
+            "the cap drops that process's oldest, not another's"
+        );
+
+        for pid in 1..=(MAX_PENDING as u32 + 4) {
+            map.note(pid, wayland_key(7));
+        }
+        assert!(
+            map.pending().count() <= MAX_PENDING,
+            "the map as a whole stays bounded"
         );
     }
 }

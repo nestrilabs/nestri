@@ -1012,10 +1012,9 @@ mod tests {
 
         // A layer-sourced catalog window is one the hub can serve: the
         // subscription is accepted, because a capture layer inside the client
-        // is a source with a producer. It is never requested from the
-        // compositor — a `LAYER` bit with no `COMPOSITOR` bit means nothing
-        // exports a buffer for it, and a request would collide with Plan 2A's
-        // layer window.
+        // is a source with a producer. The compositor is asked for the window
+        // all the same — it exports nothing for a `LAYER`-only window, and the
+        // request is what makes it re-send the `LayerStream` pid binding.
         host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
             sources: CaptureSources::LAYER,
             ..window(9)
@@ -1029,11 +1028,12 @@ mod tests {
             assigned_stream(&outputs, 9).is_some(),
             "a session was created for the layer stream"
         );
-        assert!(
-            window_messages(&outputs).is_empty(),
-            "a layer-sourced window is never requested from the compositor"
+        assert_eq!(
+            window_messages(&outputs),
+            vec![WindowIpc::BufferRequest(9)],
+            "the request is the layer binding's re-subscribe, not a frame ask"
         );
-        assert_eq!(host.requested_windows(), vec![7, 8]);
+        assert_eq!(host.requested_windows(), vec![7, 8, 9]);
 
         // A subscribed window that loses its compositor source stops being
         // requested; nescope would export nothing for it anyway. The plan
@@ -1045,7 +1045,7 @@ mod tests {
         })));
         assert_eq!(
             host.requested_windows(),
-            vec![7],
+            vec![7, 9],
             "the source-less window's request is cancelled"
         );
         assert_eq!(
@@ -1066,7 +1066,44 @@ mod tests {
         );
         let outputs = host.handle(control(CLIENT, &subscribe(8)));
         assert_eq!(window_messages(&outputs), vec![WindowIpc::BufferRequest(8)]);
-        assert_eq!(host.requested_windows(), vec![7, 8]);
+        assert_eq!(host.requested_windows(), vec![7, 8, 9]);
+    }
+
+    /// A window that stays layer-sourced across a metadata change keeps its
+    /// session. `LAYER` is a producer; the hub retires a session for a window
+    /// that has no source, not for one that changed how it is described.
+    #[test]
+    fn a_layer_changed_does_not_retire_the_live_session() {
+        let mut host = catalog_host();
+        host.handle(control(CLIENT, &hello()));
+        host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+            sources: CaptureSources::LAYER,
+            ..window(9)
+        })));
+
+        let outputs = host.handle(control(CLIENT, &subscribe(9)));
+        let stream = assigned_stream(&outputs, 9).expect("a layer window is subscribable");
+        assert_eq!(host.session_count(), 1);
+
+        // The same window, still layer-sourced, with a new title.
+        let outputs = host.handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
+            title: "window 9 — paused".to_owned(),
+            sources: CaptureSources::LAYER,
+            ..window(9)
+        })));
+        assert!(
+            error_codes(&outputs).is_empty(),
+            "a live layer source is not CAPTURE_UNAVAILABLE"
+        );
+        assert_eq!(host.session_count(), 1, "the session survives the change");
+        assert!(
+            window_messages(&outputs).is_empty(),
+            "the request is already in place, so nothing is re-asked"
+        );
+
+        // And a re-subscribe gets the existing stream rather than a new one.
+        let again = host.handle(control(CLIENT, &subscribe(9)));
+        assert_eq!(assigned_stream(&again, 9), Some(stream));
     }
 
     #[test]

@@ -48,6 +48,16 @@
 //! datagram that outgrows the buffer, and a datagram with no credentials are
 //! all dropped: the sender is another process's capture layer, and one bad
 //! message must not cost the compositor every surface announced after it.
+//!
+//! # Connection lifetime
+//!
+//! [`LayerIpcServer::recv`] yields [`LayerIpcEvent::Message`] for a datagram and
+//! [`LayerIpcEvent::PeerGone`] once for every accepted connection that closes —
+//! including one that never sent anything. The pid is captured at accept time
+//! from `SO_PEERCRED`, so a client that exits before its window opens is still
+//! named, and the keys it will never retract can be dropped. Without that a
+//! crashed capture layer would leave its pending announcements waiting for a
+//! window that is never going to open.
 
 use std::cell::{Cell, RefCell};
 use std::io;
@@ -93,11 +103,52 @@ const CONTROL_WORDS: usize = 8;
 /// the loop again straight away.
 pub const MESSAGES_PER_WAKE: usize = 64;
 
+/// One thing the registry produced.
+///
+/// A reader that attributes keys needs both events: a message names a surface,
+/// and a peer going away names every surface it will never retract. The second
+/// is what keeps a process that exits before its window opens from leaving
+/// pending keys behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerIpcEvent {
+    /// A datagram and the pid of the process that sent it, from
+    /// `SCM_CREDENTIALS` — never from the payload.
+    Message {
+        /// The announcing process.
+        pid: u32,
+        /// What it announced.
+        message: LayerMessage,
+    },
+    /// A client's connection ended, including one that never sent a datagram.
+    ///
+    /// Exactly one per accepted connection that closes, so a reader can drop
+    /// every key attributed to that pid.
+    PeerGone {
+        /// The process that was on the other end, from `SO_PEERCRED` at accept
+        /// time (or the credential of its last datagram, if the kernel would
+        /// not say then).
+        pid: u32,
+    },
+}
+
+/// One accepted client: its socket, and the pid on the other end.
+///
+/// The pid is captured at accept time with `SO_PEERCRED` so a client that
+/// connects and closes without ever announcing still produces an attributable
+/// [`LayerIpcEvent::PeerGone`].
+#[derive(Debug)]
+struct Connection {
+    socket: UnixDatagram,
+    /// The peer's pid. `None` only when the kernel refuses to name one, which
+    /// is also a connection whose datagrams would carry no usable credential.
+    pid: Option<u32>,
+}
+
 /// The registry, as one listening socket and the connections it accepted.
 ///
 /// One socket for every client: the pid of a message's sender is its
 /// credential, so there is nothing to track per connection beyond the socket
-/// itself and no protocol of its own.
+/// itself and the peer it names.
 #[derive(Debug)]
 pub struct LayerIpcServer {
     listener: UnixDatagram,
@@ -110,7 +161,7 @@ pub struct LayerIpcServer {
     /// event loop hands its source out as a shared reference, and accepting a
     /// connection is bookkeeping the reader owns. There is one reader — the
     /// event loop — so the borrow is never contended.
-    connections: RefCell<Vec<UnixDatagram>>,
+    connections: RefCell<Vec<Connection>>,
     /// Where the next [`LayerIpcServer::recv`] starts, so one chatty client
     /// cannot starve the others.
     next: Cell<usize>,
@@ -222,13 +273,18 @@ impl LayerIpcServer {
         self.connections.borrow().len()
     }
 
-    /// Read one message, with the pid of the process that sent it.
+    /// Read one event: a message with its sender's pid, or a peer that left.
     ///
-    /// `None` means nothing was read: no connection had a message, a peer hung
-    /// up, or a datagram was dropped as untrustworthy (no credentials,
-    /// truncated, or not a message). None of those is an error, so none of them
-    /// stops the caller's loop; a `Some` is always a message whose pid came
-    /// from the kernel.
+    /// `None` means nothing was read: no connection had a message, or a
+    /// datagram was dropped as untrustworthy (no credentials, truncated, or not
+    /// a message). None of those is an error, so none of them stops the
+    /// caller's loop; a `Some` always names a pid the kernel provided.
+    ///
+    /// A connection that closes produces exactly one
+    /// [`LayerIpcEvent::PeerGone`], and so does a connection that fails: a
+    /// reader that keys state by pid needs to hear both. A connection whose
+    /// peer pid was never available produces none, because there is nothing to
+    /// attribute it to.
     ///
     /// `buf` must hold at least [`LAYER_IPC_HEADER_LEN`] bytes. The socket is
     /// non-blocking, so a caller polls [`AsFd`] and drains until this returns
@@ -239,8 +295,9 @@ impl LayerIpcServer {
     /// [`io::ErrorKind::InvalidInput`] for a buffer shorter than one message,
     /// and whatever the socket reports for a failure that is not an empty
     /// queue. A failed connection is dropped and logged, not returned: one
-    /// client's socket must not stop the registry.
-    pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<(u32, LayerMessage)>> {
+    /// client's socket must not stop the registry — but it does produce a
+    /// `PeerGone` if the peer is known.
+    pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<LayerIpcEvent>> {
         if buf.len() < LAYER_IPC_HEADER_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -264,10 +321,15 @@ impl LayerIpcServer {
         while to_examine > 0 && !connections.is_empty() {
             let index = self.next.get() % connections.len();
             to_examine -= 1;
-            match read_connection(&connections[index], buf) {
+            match read_connection(&connections[index].socket, buf) {
                 Ok(Read::Message(pid, message)) => {
+                    // The datagram's credential and the accept-time peer
+                    // credential name the same process; keeping the one the
+                    // message proved means a `PeerGone` is still attributable
+                    // if `SO_PEERCRED` refused at accept.
+                    connections[index].pid = Some(pid);
                     self.next.set(index);
-                    return Ok(Some((pid, message)));
+                    return Ok(Some(LayerIpcEvent::Message { pid, message }));
                 }
                 Ok(Read::Nothing) => self.next.set(index + 1),
                 Ok(Read::Foreign(credentials)) => {
@@ -281,13 +343,22 @@ impl LayerIpcServer {
                     self.next.set(index + 1);
                 }
                 Ok(Read::Closed) => {
-                    connections.swap_remove(index);
+                    let connection = connections.swap_remove(index);
+                    self.next.set(index);
+                    if let Some(pid) = connection.pid {
+                        tracing::debug!(pid, "layer registry — a client disconnected");
+                        return Ok(Some(LayerIpcEvent::PeerGone { pid }));
+                    }
                 }
                 Err(error) => {
+                    let connection = connections.swap_remove(index);
+                    self.next.set(index);
                     tracing::debug!(
                         "layer registry — a connection failed and was dropped: {error}"
                     );
-                    connections.swap_remove(index);
+                    if let Some(pid) = connection.pid {
+                        return Ok(Some(LayerIpcEvent::PeerGone { pid }));
+                    }
                 }
             }
         }
@@ -336,8 +407,12 @@ impl LayerIpcServer {
                         tracing::debug!("layer registry — a connection is not watched: {error}");
                         continue;
                     }
-                    tracing::debug!("layer registry — a client connected");
-                    connections.push(connection);
+                    let pid = peer_pid(&connection);
+                    tracing::debug!(?pid, "layer registry — a client connected");
+                    connections.push(Connection {
+                        socket: connection,
+                        pid,
+                    });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -372,6 +447,33 @@ impl Drop for LayerIpcServer {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+/// The pid of the process on the other end of an accepted connection.
+///
+/// `SO_PEERCRED` is the kernel's answer at accept time, so it names a client
+/// that has not sent anything yet — which is what makes a [`LayerIpcEvent::PeerGone`]
+/// for a silent client attributable. A peer whose uid is not ours is not named:
+/// it could never have announced a surface this compositor trusts, so there is
+/// nothing of its to forget.
+fn peer_pid(socket: &UnixDatagram) -> Option<u32> {
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `credentials` is a live `ucred` and `length` its exact size;
+    // `getsockopt` writes at most that many bytes into it.
+    let asked = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credentials as *mut libc::ucred).cast(),
+            &mut length,
+        )
+    };
+    if asked != 0 || length as usize != size_of::<libc::ucred>() || !same_user(&credentials) {
+        return None;
+    }
+    u32::try_from(credentials.pid).ok().filter(|pid| *pid != 0)
 }
 
 /// What one read from one connection produced.
@@ -849,12 +951,18 @@ mod tests {
         }
     }
 
-    /// Read one message, failing the test if none arrives.
+    /// Read one message, failing the test if the next event is not one.
     fn next_message(server: &LayerIpcServer, buf: &mut [u8]) -> (u32, LayerMessage) {
-        server
+        match server
             .recv(buf)
             .expect("receives")
-            .expect("a message is queued")
+            .expect("an event is queued")
+        {
+            LayerIpcEvent::Message { pid, message } => (pid, message),
+            other @ LayerIpcEvent::PeerGone { .. } => {
+                panic!("expected a message, got {other:?}")
+            }
+        }
     }
 
     // ── The loopback ──────────────────────────────────────────────────────
@@ -915,9 +1023,14 @@ mod tests {
 
         let mut buf = [0u8; LAYER_IPC_HEADER_LEN];
         let mut seen = Vec::new();
-        while let Some((pid, message)) = server.recv(&mut buf).expect("receives") {
-            assert_eq!(pid, std::process::id());
-            seen.push(message);
+        while let Some(event) = server.recv(&mut buf).expect("receives") {
+            match event {
+                LayerIpcEvent::Message { pid, message } => {
+                    assert_eq!(pid, std::process::id());
+                    seen.push(message);
+                }
+                LayerIpcEvent::PeerGone { .. } => panic!("neither client has closed"),
+            }
         }
         seen.sort_by_key(|message| message.key().id);
         assert_eq!(
@@ -931,7 +1044,8 @@ mod tests {
     }
 
     /// A client that hangs up is forgotten, and the next client still works:
-    /// the registry keeps no slot for a process that is gone.
+    /// the registry keeps no slot for a process that is gone, and says which
+    /// pid left so its pending keys can be reclaimed.
     #[test]
     fn a_client_that_hangs_up_is_forgotten() {
         let dir = TempDir::new("hangup");
@@ -947,6 +1061,14 @@ mod tests {
             next_message(&server, &mut buf);
             // `client` closes here, which gives the server a zero-byte read.
         }
+        assert_eq!(
+            server.recv(&mut buf).expect("reads the close"),
+            Some(LayerIpcEvent::PeerGone {
+                pid: std::process::id()
+            }),
+            "the connection's end names the process whose keys are now dead"
+        );
+
         let second = connect(&path);
         second
             .send(&encode_layer_message(&LayerMessage::Added(wayland(2))))
@@ -959,6 +1081,60 @@ mod tests {
             server.connection_count(),
             1,
             "the hung-up connection was dropped, not kept"
+        );
+    }
+
+    /// A client that connects and closes without announcing is still named, so
+    /// the compositor can reclaim anything a previous connection from the same
+    /// pid left pending.
+    #[test]
+    fn a_connection_that_never_sent_reports_its_pid() {
+        let dir = TempDir::new("silent");
+        let path = dir.socket();
+        let server = LayerIpcServer::bind(&path).expect("binds");
+        let mut buf = [0u8; LAYER_IPC_HEADER_LEN];
+
+        drop(connect(&path));
+        assert_eq!(
+            server.recv(&mut buf).expect("reads"),
+            Some(LayerIpcEvent::PeerGone {
+                pid: std::process::id()
+            }),
+            "SO_PEERCRED names a peer that never sent a datagram"
+        );
+        assert_eq!(server.connection_count(), 0);
+        assert_eq!(server.recv(&mut buf).expect("reads"), None);
+    }
+
+    /// A message is followed by exactly one `PeerGone`, so a reader can consume
+    /// the announcement and then drop the keys it created.
+    #[test]
+    fn a_peer_gone_follows_its_last_message() {
+        let dir = TempDir::new("last-message");
+        let path = dir.socket();
+        let server = LayerIpcServer::bind(&path).expect("binds");
+        let mut buf = [0u8; LAYER_IPC_HEADER_LEN];
+
+        {
+            let client = connect(&path);
+            client
+                .send(&encode_layer_message(&LayerMessage::Added(wayland(3))))
+                .expect("announces");
+        }
+        assert_eq!(
+            next_message(&server, &mut buf).1,
+            LayerMessage::Added(wayland(3))
+        );
+        assert_eq!(
+            server.recv(&mut buf).expect("reads"),
+            Some(LayerIpcEvent::PeerGone {
+                pid: std::process::id()
+            })
+        );
+        assert_eq!(
+            server.recv(&mut buf).expect("reads"),
+            None,
+            "one PeerGone per connection, not one per read"
         );
     }
 

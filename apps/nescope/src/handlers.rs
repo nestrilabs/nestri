@@ -147,9 +147,17 @@ impl CompositorHandler for NescopeState {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.hdr.surface_destroyed(surface);
-        // A destroyed popup must not keep its window off the layer path, and
-        // only the tracker knows which surface was a popup.
+        // A destroyed popup must not keep its window off the layer path. The
+        // root is read before `cleanup` drops the tracker's copy: after it the
+        // popup is no longer findable, and the window's record would stay stale
+        // until its next commit.
+        let popup_root = (smithay::wayland::compositor::get_role(surface) == Some(XDG_POPUP_ROLE))
+            .then(|| popup_root_surface(surface))
+            .flatten();
         self.popups.cleanup();
+        if let Some(root) = popup_root {
+            self.refresh_window_at_root(&root);
+        }
     }
 }
 
@@ -733,10 +741,6 @@ impl NescopeState {
     /// toplevel the window was built from. A popup whose first commit is the
     /// one that tracks it is already in the tracker here, because the commit
     /// handler above runs it first.
-    ///
-    /// Only the mapping direction needs this. A destroyed popup is removed by
-    /// `cleanup`, and a window that keeps an overlay bit until its next commit
-    /// is conservative: it stays off the layer path, which is the safe side.
     fn refresh_popup_owner(&mut self, surface: &WlSurface) {
         let Some(popup) = self.popups.find_popup(surface) else {
             return;
@@ -744,18 +748,52 @@ impl NescopeState {
         let Ok(root) = find_popup_root_surface(&popup) else {
             return;
         };
+        self.refresh_window_at_root(&root);
+    }
+
+    /// Recompute the record of the window built from `root`.
+    ///
+    /// Sources and metadata only: a popup mapping or leaving changes what the
+    /// catalog says, not what the client committed, so no frame is offered. The
+    /// layer bit follows the composed record, which is also how a window returns
+    /// to the layer path when its last popup closes.
+    fn refresh_window_at_root(&mut self, root: &WlSurface) {
         let Some(window) = self
             .space
             .elements()
-            .find(|window| shows_surface(window, &root))
+            .find(|window| shows_surface(window, root))
             .cloned()
         else {
             return;
         };
-        let focused = self.window_has_keyboard_focus(&window);
-        self.publish_changed(&window, focused);
-        self.publish_committed_buffer(&window);
+        self.publish_sources_only(&window);
     }
+}
+
+/// The root surface of the toplevel `surface`'s popup belongs to.
+///
+/// Read from the popup's own role data rather than the tracker, so it still
+/// answers while the surface is being destroyed — [`find_popup_root_surface`]
+/// takes a tracked [`PopupKind`] and the tracker drops dead surfaces in
+/// `cleanup`.
+fn popup_root_surface(surface: &WlSurface) -> Option<WlSurface> {
+    use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
+
+    let parent_of = |surface: &WlSurface| {
+        with_states(surface, |states| {
+            states
+                .data_map
+                .get::<XdgPopupSurfaceData>()
+                .and_then(|data| data.lock().ok())
+                .and_then(|attributes| attributes.parent.clone())
+        })
+    };
+
+    let mut parent = parent_of(surface)?;
+    while smithay::wayland::compositor::get_role(&parent) == Some(XDG_POPUP_ROLE) {
+        parent = parent_of(&parent)?;
+    }
+    Some(parent)
 }
 
 // ===========================================================================

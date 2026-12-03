@@ -904,8 +904,14 @@ impl<F: StoredFrame + 'static> V4Host<F> {
 
                 // A source that disappeared is not a stream: retire what was
                 // watching it and tell those clients why, rather than leaving a
-                // frameless session holding an encoder slot.
-                let clients = if info.sources.intersects(CaptureSources::COMPOSITOR) {
+                // frameless session holding an encoder slot. `LAYER` counts as
+                // a source here — the layer path is a producer too — and which
+                // of the two a window uses is `SourceMap`'s decision, made
+                // later than this catalog.
+                let clients = if info
+                    .sources
+                    .intersects(CaptureSources::COMPOSITOR | CaptureSources::LAYER)
+                {
                     Vec::new()
                 } else {
                     let clients = self.clients_watching(info.id);
@@ -1040,19 +1046,32 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     /// would export every window on the desktop.
     ///
     /// A session alone is not enough: only a window that advertises
-    /// [`CaptureSources::COMPOSITOR`] can answer a buffer request. Plan 2A's
-    /// synthetic layer window has the same id space as the compositor's and
-    /// must never be asked for, or the compositor would export one of its own
-    /// windows under an id the layer owns.
+    /// [`CaptureSources::COMPOSITOR`] or [`CaptureSources::LAYER`] has a
+    /// producer. A `LAYER`-only window cannot answer a buffer request, but the
+    /// request is still what re-sends its `LayerStream` pid binding, so it is
+    /// asked for like any other. Plan 2A's synthetic layer window has the same
+    /// id space as the compositor's and has no session here, so it is never
+    /// asked for.
     fn reconcile_requests(&mut self) -> Vec<V4Output> {
+        // A session wants its window from whichever path exists. For a
+        // `LAYER`-only window the compositor has nothing to export, but the
+        // request still reaches it — and that is the re-subscribe that
+        // re-sends `LayerStream`, the pid binding a lost datagram would
+        // otherwise leave the hub without.
         let wanted: BTreeSet<WindowId> = self
             .host
             .sessions()
             .iter()
             .filter(|session| {
-                self.host
-                    .window(session.window)
-                    .is_some_and(|info| info.sources.intersects(CaptureSources::COMPOSITOR))
+                // In a 2A host the layer window's id collides with the
+                // compositor's id space. The slot is its producer, so a
+                // request would make nescope export one of its own windows
+                // under the id the layer owns.
+                !self.is_layer_window(session.window)
+                    && self.host.window(session.window).is_some_and(|info| {
+                        info.sources
+                            .intersects(CaptureSources::COMPOSITOR | CaptureSources::LAYER)
+                    })
             })
             .map(|session| session.window)
             .collect();

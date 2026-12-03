@@ -94,6 +94,12 @@ pub(crate) trait HubWindowTarget {
 impl HubWindowTarget for NescopeState {
     fn request_buffer(&mut self, window: WindowId) {
         self.record_buffer_request(window);
+        // `BufferRequest` is the only per-window message the hub has, so it is
+        // also the re-subscribe: a hub that lost the `LayerStream` datagram (a
+        // full socket, a connection that came back) gets the pid binding again
+        // the next time it asks for the window. The request itself exports
+        // nothing for a layer-only window — there is no compositor buffer.
+        self.rebind_layer_stream(window);
     }
 
     fn offer_committed_buffer(&mut self, window: WindowId) {
