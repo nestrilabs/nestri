@@ -23,12 +23,14 @@ pub mod control;
 pub mod errors;
 pub mod fec;
 pub mod ids;
+pub mod layer_ipc;
 pub mod media;
 pub mod report;
 pub mod window_ipc;
 pub mod wire;
 
 pub use ids::{ClientId, SessionId, StreamId, WIRE_VERSION, WindowId};
+pub use layer_ipc::{LayerSurfaceKey, LayerSurfaceKind};
 
 /// The ALPN of a v4 connection.
 ///

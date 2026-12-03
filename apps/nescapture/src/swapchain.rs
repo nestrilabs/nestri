@@ -70,6 +70,15 @@ pub unsafe extern "system" fn vkCreateSwapchainKHR(
     crate::capture::invalidate_recorded_blits(&ds);
 
     *ds.swapchain.lock().unwrap() = Some(unsafe { *p_swapchain });
+    // The window this swapchain presents to, when the surface was created
+    // through one of the layer's native hooks. Read from `ci.surface` because
+    // the swapchain descriptor is the only place the surface is named once
+    // capture starts.
+    let layer_surface = crate::layer_surface::surface_key(ci.surface);
+    if let Some(key) = layer_surface {
+        log::debug!("swapchain surface — {:?} id {}", key.kind, key.id);
+    }
+    *ds.layer_surface.lock().unwrap() = layer_surface;
     *ds.swapchain_format.lock().unwrap() = ci.image_format;
     *ds.swapchain_extent.lock().unwrap() = ci.image_extent;
     // The colour space the layer below us was asked for, which is the one the
@@ -149,6 +158,12 @@ pub unsafe extern "system" fn vkDestroySwapchainKHR(
         if is_current(*current, swapchain) {
             *current = None;
             *ds.swapchain_images.lock().unwrap() = Vec::new();
+            // The window belongs to the surface, not the swapchain, but the
+            // catalog name is only useful while this layer captures this
+            // swapchain. A replacement swapchain stores the name again from
+            // its own `ci.surface`; one destroyed in passing must not outlive
+            // it.
+            *ds.layer_surface.lock().unwrap() = None;
         }
         drop(current);
         if let Some(destroy_fn) = ds.fp.destroy_swapchain_khr {

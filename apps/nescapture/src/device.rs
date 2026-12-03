@@ -252,6 +252,7 @@ pub unsafe extern "system" fn vkCreateDevice(
         capture_ring: std::sync::Mutex::new(None),
         capture_slots: crate::slots::SlotPool::new(crate::state::CAPTURE_SLOTS),
         swapchain: std::sync::Mutex::new(None),
+        layer_surface: std::sync::Mutex::new(None),
         swapchain_images: std::sync::Mutex::new(Vec::new()),
         swapchain_format: std::sync::Mutex::new(vk::Format::UNDEFINED),
         swapchain_transfer_src: std::sync::atomic::AtomicBool::new(false),

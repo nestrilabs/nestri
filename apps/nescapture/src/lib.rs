@@ -30,6 +30,7 @@ mod dispatch;
 mod encode;
 mod framebuffer;
 mod instance;
+mod layer_surface;
 mod memory;
 mod pacing;
 mod pipeline;
@@ -54,6 +55,9 @@ use framebuffer::{
     vkDestroyImageView, vkFreeCommandBuffers,
 };
 use instance::{vkCreateInstance, vkDestroyInstance};
+use layer_surface::{
+    vkCreateWaylandSurfaceKHR, vkCreateXcbSurfaceKHR, vkCreateXlibSurfaceKHR, vkDestroySurfaceKHR,
+};
 use pipeline::{vkCreateGraphicsPipelines, vkDestroyPipeline};
 use present::vkQueuePresentKHR;
 use shader::{vkCreateShaderModule, vkDestroyShaderModule};
@@ -225,6 +229,34 @@ pub unsafe extern "system" fn vkGetInstanceProcAddr(
 
     if let Some(f) = unsafe { match_device_fn(name) } {
         return Some(f);
+    }
+
+    // Surface creation is instance-level. Answer only for an instance whose
+    // dispatch table is known, and only for an entry point the next layer
+    // actually resolved: a null-instance or unsupported query must not be
+    // answered with a hook that cannot forward.
+    if instance.as_raw() != 0 {
+        let ikey = unsafe { dispatch_key(instance.as_raw() as *const c_void) };
+        if let Some(istate) = INSTANCE_STATE.get(&ikey) {
+            let hook = match name {
+                b"vkCreateWaylandSurfaceKHR" if istate.create_wayland_surface_khr.is_some() => {
+                    Some(unsafe { to_raw(vkCreateWaylandSurfaceKHR as *const () as usize) })
+                }
+                b"vkCreateXcbSurfaceKHR" if istate.create_xcb_surface_khr.is_some() => {
+                    Some(unsafe { to_raw(vkCreateXcbSurfaceKHR as *const () as usize) })
+                }
+                b"vkCreateXlibSurfaceKHR" if istate.create_xlib_surface_khr.is_some() => {
+                    Some(unsafe { to_raw(vkCreateXlibSurfaceKHR as *const () as usize) })
+                }
+                b"vkDestroySurfaceKHR" if istate.destroy_surface_khr.is_some() => {
+                    Some(unsafe { to_raw(vkDestroySurfaceKHR as *const () as usize) })
+                }
+                _ => None,
+            };
+            if hook.is_some() {
+                return hook;
+            }
+        }
     }
 
     if instance.as_raw() == 0 {

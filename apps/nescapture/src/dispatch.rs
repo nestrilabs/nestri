@@ -32,6 +32,36 @@ pub type PFN_vkCreateDevice = unsafe extern "system" fn(
     *mut vk::Device,
 ) -> vk::Result;
 
+// ── Surface naming ────────────────────────────────────────────────────────────
+//
+// The one place the layer learns which native window a Vulkan surface belongs
+// to. Loaded optionally: a process that never uses the extension does not have
+// it, and neither does a loader without the corresponding WSI extension.
+
+pub type PFN_vkCreateWaylandSurfaceKHR = unsafe extern "system" fn(
+    vk::Instance,
+    *const vk::WaylandSurfaceCreateInfoKHR<'_>,
+    *const vk::AllocationCallbacks,
+    *mut vk::SurfaceKHR,
+) -> vk::Result;
+
+pub type PFN_vkCreateXcbSurfaceKHR = unsafe extern "system" fn(
+    vk::Instance,
+    *const vk::XcbSurfaceCreateInfoKHR<'_>,
+    *const vk::AllocationCallbacks,
+    *mut vk::SurfaceKHR,
+) -> vk::Result;
+
+pub type PFN_vkCreateXlibSurfaceKHR = unsafe extern "system" fn(
+    vk::Instance,
+    *const vk::XlibSurfaceCreateInfoKHR<'_>,
+    *const vk::AllocationCallbacks,
+    *mut vk::SurfaceKHR,
+) -> vk::Result;
+
+pub type PFN_vkDestroySurfaceKHR =
+    unsafe extern "system" fn(vk::Instance, vk::SurfaceKHR, *const vk::AllocationCallbacks);
+
 // ── Device infrastructure ─────────────────────────────────────────────────────
 
 pub type PFN_vkDestroyDevice =
@@ -355,6 +385,13 @@ pub struct NextInstanceFn {
     pub get_physical_device_queue_family_properties:
         Option<PFN_vkGetPhysicalDeviceQueueFamilyProperties>,
     pub create_device: PFN_vkCreateDevice,
+    /// Native surface creation, hooked only to name the surface. Optional
+    /// because the WSI extension is the application's to enable, and the
+    /// layer must not advertise a hook it cannot forward.
+    pub create_wayland_surface_khr: Option<PFN_vkCreateWaylandSurfaceKHR>,
+    pub create_xcb_surface_khr: Option<PFN_vkCreateXcbSurfaceKHR>,
+    pub create_xlib_surface_khr: Option<PFN_vkCreateXlibSurfaceKHR>,
+    pub destroy_surface_khr: Option<PFN_vkDestroySurfaceKHR>,
 }
 
 #[derive(Clone, Copy)]

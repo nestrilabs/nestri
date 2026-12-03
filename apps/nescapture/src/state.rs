@@ -7,6 +7,7 @@ use crate::dispatch::NextDeviceFn;
 use crate::encode::PipelineHandle;
 use ash::vk;
 use dashmap::DashMap;
+use nesprotocol::v4::layer_ipc::LayerSurfaceKey;
 use once_cell::sync::Lazy;
 use std::sync::Arc;
 
@@ -217,6 +218,13 @@ pub struct DeviceState {
 
     // Phase 4: swapchain tracking
     pub swapchain: std::sync::Mutex<Option<vk::SwapchainKHR>>,
+    /// The native window the tracked swapchain presents to, when the surface
+    /// was created through one of the layer's surface hooks.
+    ///
+    /// `None` when the surface is unnamed — a platform the layer does not
+    /// hook, or a process that created the surface before the layer saw it.
+    /// The layer fallback cannot describe such a window to the compositor.
+    pub layer_surface: std::sync::Mutex<Option<LayerSurfaceKey>>,
     pub swapchain_images: std::sync::Mutex<Vec<vk::Image>>,
     pub swapchain_format: std::sync::Mutex<vk::Format>,
     /// Raw `VkColorSpaceKHR` value, captured from vkCreateSwapchainKHR.

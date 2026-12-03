@@ -111,6 +111,18 @@ pub unsafe extern "system" fn vkCreateInstance(
             )
         },
         create_device: unsafe { load_instance_fn(next_gipa, instance, b"vkCreateDevice\0") },
+        create_wayland_surface_khr: unsafe {
+            crate::try_load_instance_fn(next_gipa, instance, b"vkCreateWaylandSurfaceKHR\0")
+        },
+        create_xcb_surface_khr: unsafe {
+            crate::try_load_instance_fn(next_gipa, instance, b"vkCreateXcbSurfaceKHR\0")
+        },
+        create_xlib_surface_khr: unsafe {
+            crate::try_load_instance_fn(next_gipa, instance, b"vkCreateXlibSurfaceKHR\0")
+        },
+        destroy_surface_khr: unsafe {
+            crate::try_load_instance_fn(next_gipa, instance, b"vkDestroySurfaceKHR\0")
+        },
     });
 
     INSTANCE_STATE.insert(key, istate);
