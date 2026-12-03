@@ -13,6 +13,7 @@
 
 pub mod audio;
 pub mod clock;
+pub mod control;
 pub mod fec;
 pub mod ids;
 pub mod media;
@@ -120,6 +121,69 @@ pub enum WireError {
     /// Stream id 0 names no stream.
     #[error("stream id 0 is not a stream")]
     ZeroStreamId,
+
+    /// Window id 0 names no window.
+    ///
+    /// The catalog never mints 0, and a subscription to it would address
+    /// nothing, so a message that carries it is refused rather than silently
+    /// attached to no window.
+    #[error("window id 0 is not a window")]
+    ZeroWindowId,
+
+    /// A required control-message field did not arrive.
+    #[error("control message is missing the {field} field")]
+    MissingControlField { field: &'static str },
+
+    /// A fixed-width control-message field arrived with the wrong width.
+    #[error("control message {field} is {len} bytes; expected {expected}")]
+    BadControlFieldLength {
+        field: &'static str,
+        len: usize,
+        expected: usize,
+    },
+
+    /// A one-byte control field carried a value this build does not define.
+    ///
+    /// Flags are 0 or 1, and the audio-layout mask has no bit for layout id 0.
+    /// Reading such a byte as either state would invent a meaning the sender
+    /// did not have.
+    #[error("control message {field} is {value:#x}, which is not a value this field defines")]
+    BadControlField { field: &'static str, value: u64 },
+
+    /// A control text field is not UTF-8.
+    ///
+    /// Titles and error messages are text on the wire. Replacing invalid bytes
+    /// would show the user a title nobody sent, so the message is refused.
+    #[error("control message {field} is not valid UTF-8")]
+    BadControlText { field: &'static str },
+
+    /// A control message kind this build does not define.
+    ///
+    /// Unknown tags are skipped, but an unknown *message* has no fields to
+    /// skip: the whole body is unreadable, and guessing at it is how a session
+    /// acts on something it never understood.
+    #[error("control message kind {kind:#06x} is not one this build defines")]
+    UnknownControlMessage { kind: u16 },
+
+    /// A client profile field that names no picture.
+    #[error("client profile {field} is zero")]
+    ZeroProfileField { field: &'static str },
+
+    /// A nested control value is longer than one TLV can carry.
+    #[error("nested control value {field} is {len} bytes; a TLV value holds at most {max}")]
+    ControlValueTooLong {
+        field: &'static str,
+        len: usize,
+        max: usize,
+    },
+
+    /// A stream assignment's descriptor names a different stream.
+    ///
+    /// The assignment names the stream the client should expect; the descriptor
+    /// names the stream the host will send. If they disagree, one of the two is
+    /// wrong and the client cannot tell which.
+    #[error("stream assignment names stream {stream} but its descriptor names {descriptor}")]
+    StreamAssignmentMismatch { stream: u16, descriptor: u16 },
 
     /// A packet index at or past the frame's packet count. The last index is
     /// `count - 1`, so a count of zero refuses every index.

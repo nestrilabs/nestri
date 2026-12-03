@@ -1,0 +1,1600 @@
+//! Control messages and the window catalog.
+//!
+//! Everything that is not media travels here: the handshake's `Hello`, catalog
+//! updates (`WindowOpened`, `WindowChanged`, `WindowClosed`, `PrimaryChanged`),
+//! subscriptions, stream assignments, receiver reports, bitrate requests, clock
+//! probes and typed errors. It is the reliable side of the session; no media
+//! payload belongs in any of it.
+//!
+//! # Envelope
+//!
+//! A control message is one [`Envelope`] whose `kind` is the message's
+//! discriminator from `0x0100..=0x01FF` and whose body is a TLV list:
+//!
+//! ```text
+//! kind = 0x0100..=0x01FF      one per ControlMessage variant
+//! flags                       request/response, set by the caller
+//! body                        tag: u16, length: u16, value
+//! ```
+//!
+//! A request and its response share a kind and differ in the envelope's
+//! [`FLAG_REQUEST`](super::wire::FLAG_REQUEST) /
+//! [`FLAG_RESPONSE`](super::wire::FLAG_RESPONSE) bits. That is why
+//! [`encode_control_message`] writes flags 0 and returns the envelope: whether
+//! a message is a request or an answer is the caller's question, not a
+//! property of the body.
+//!
+//! # Tag blocks
+//!
+//! Every top-level body field is in the general control block
+//! `0x0262..=0x7FFF`. Nested records keep their own tags inside one
+//! length-delimited value, so nothing from a descriptor, report or audio block
+//! is ever spliced into the outer body:
+//!
+//! ```text
+//! 0x0262  Hello::version (u16)
+//! 0x0263  Hello::features (u64)
+//! 0x0264  Hello::profile (nested ClientProfile)
+//! 0x0265  ClientProfile::codec_id (u16)
+//! 0x0266  ClientProfile::bit_depth (u8)
+//! 0x0267  ClientProfile::chroma (u8)
+//! 0x0268  ClientProfile::width (u32)
+//! 0x0269  ClientProfile::height (u32)
+//! 0x026A  ClientProfile::fps (u16)
+//! 0x026B  ClientProfile::initial_bitrate_kbps (u32)
+//! 0x026C  ClientProfile::audio_layouts (u16 bitmask)
+//! 0x026D  WindowInfo record (nested TLV list)
+//! 0x026E  WindowInfo::id (u64)
+//! 0x026F  WindowInfo::title (UTF-8)
+//! 0x0270  WindowInfo::app_id (UTF-8, absent for none)
+//! 0x0271  WindowInfo::role (u8)
+//! 0x0272  WindowInfo::width (u32)
+//! 0x0273  WindowInfo::height (u32)
+//! 0x0274  WindowInfo::focused (flag)
+//! 0x0275  WindowInfo::fullscreen (flag)
+//! 0x0276  WindowInfo::primary (flag)
+//! 0x0277  WindowInfo::sources (u8 bitmask)
+//! 0x0278  WindowInfo::has_overlays (flag)
+//! 0x0279  PrimaryChanged::window (u64, absent for none)
+//! 0x027A  the window a message is about (u64)
+//! 0x027B  Subscribe::profile (nested ClientProfile)
+//! 0x027C  StreamAssigned::stream (u16)
+//! 0x027D  StreamAssigned::descriptor (nested StreamDescriptor)
+//! 0x027E  BitrateUpdate::bitrate_kbps (u32)
+//! 0x027F  Error::code (u16)
+//! 0x0280  Error::message (UTF-8)
+//! 0x0281  ReceiverReport (nested body from `v4::report`)
+//! 0x0282  ClockProbe (fixed 40-byte value from `v4::clock`)
+//! ```
+//!
+//! [`TAG_STREAM_DESCRIPTOR`] is one length-delimited TLV value holding the
+//! descriptor's own TLV list. The descriptor's wrapper tags
+//! (`0x0260..=0x0261`) and its audio/video fields stay inside that value; a
+//! reader that flattened them into this body would let a descriptor field
+//! collide with a control field.
+//!
+//! # What is refused
+//!
+//! Window id 0 and stream id 0 name nothing, so a message that carries either
+//! is refused on encode and decode. A [`ClientProfile`] with zero width, height
+//! or FPS describes no picture and is refused. A stream assignment whose
+//! descriptor names a different stream is contradictory and refused. Flags are
+//! 0 or 1 only. A message kind this build does not define is refused rather
+//! than read as a shorter message.
+//!
+//! Unknown *tags* are still skipped: a later peer's field is not a reason to
+//! refuse a message whose known fields are all present.
+
+use super::WireError;
+use super::clock::{CLOCK_PROBE_LEN, ClockProbe, decode_clock_probe, encode_clock_probe};
+use super::ids::{StreamId, WindowId};
+use super::media::{StreamDescriptor, decode_stream_descriptor, encode_stream_descriptor};
+use super::report::{ReceiverReport, decode_receiver_report, encode_receiver_report};
+use super::wire::{Envelope, MAX_CONTROL_BODY, Tlv, find_tlv, put_tlv, read_tlvs};
+
+// ── Message discriminators, 0x0100..=0x01FF ─────────────────────
+
+/// `Hello`: the handshake's version, feature mask and decode profile.
+pub const KIND_HELLO: u16 = 0x0100;
+/// `WindowOpened`: a window entered the catalog.
+pub const KIND_WINDOW_OPENED: u16 = 0x0101;
+/// `WindowChanged`: a catalogued window's metadata changed.
+pub const KIND_WINDOW_CHANGED: u16 = 0x0102;
+/// `WindowClosed`: a window left the catalog.
+pub const KIND_WINDOW_CLOSED: u16 = 0x0103;
+/// `PrimaryChanged`: the host's primary-window hint moved or cleared.
+pub const KIND_PRIMARY_CHANGED: u16 = 0x0104;
+/// `Subscribe`: a client wants a window at a profile.
+pub const KIND_SUBSCRIBE: u16 = 0x0105;
+/// `Unsubscribe`: a client no longer wants a window.
+pub const KIND_UNSUBSCRIBE: u16 = 0x0106;
+/// `StreamAssigned`: a window's stream and its descriptor.
+pub const KIND_STREAM_ASSIGNED: u16 = 0x0107;
+/// `ReceiverReport`: measured per-stream levels.
+pub const KIND_RECEIVER_REPORT: u16 = 0x0108;
+/// `BitrateUpdate`: a new bitrate target for one window's stream.
+pub const KIND_BITRATE_UPDATE: u16 = 0x0109;
+/// `ClockProbe`: four timestamps for a one-way delay bound.
+pub const KIND_CLOCK_PROBE: u16 = 0x010A;
+/// `Error`: a typed refusal with a human-readable message.
+pub const KIND_ERROR: u16 = 0x010B;
+
+// ── General control fields, 0x0262..=0x7FFF ─────────────────────
+
+/// Tag for [`ControlMessage::Hello`]'s wire version (`u16`).
+pub const TAG_HELLO_VERSION: u16 = 0x0262;
+/// Tag for `Hello`'s required-feature mask (`u64`).
+pub const TAG_HELLO_FEATURES: u16 = 0x0263;
+/// Tag wrapping the handshake's [`ClientProfile`] as one nested TLV list.
+pub const TAG_HELLO_PROFILE: u16 = 0x0264;
+
+/// Tag for [`ClientProfile::codec_id`] (`u16`).
+pub const TAG_PROFILE_CODEC: u16 = 0x0265;
+/// Tag for [`ClientProfile::bit_depth`] (`u8`).
+pub const TAG_PROFILE_BIT_DEPTH: u16 = 0x0266;
+/// Tag for [`ClientProfile::chroma`] (`u8`).
+pub const TAG_PROFILE_CHROMA: u16 = 0x0267;
+/// Tag for [`ClientProfile::width`] (`u32`). Never zero.
+pub const TAG_PROFILE_WIDTH: u16 = 0x0268;
+/// Tag for [`ClientProfile::height`] (`u32`). Never zero.
+pub const TAG_PROFILE_HEIGHT: u16 = 0x0269;
+/// Tag for [`ClientProfile::fps`] (`u16`). Never zero.
+pub const TAG_PROFILE_FPS: u16 = 0x026A;
+/// Tag for [`ClientProfile::initial_bitrate_kbps`] (`u32`).
+pub const TAG_PROFILE_BITRATE: u16 = 0x026B;
+/// Tag for [`ClientProfile::audio_layouts`] (`u16` bitmask).
+pub const TAG_PROFILE_AUDIO_LAYOUTS: u16 = 0x026C;
+
+/// Tag wrapping one [`WindowInfo`] as a nested TLV list.
+///
+/// Both `WindowOpened` and `WindowChanged` carry the record this way, so the
+/// catalog's fields cannot be mistaken for the fields of the message around
+/// them.
+pub const TAG_WINDOW_RECORD: u16 = 0x026D;
+/// Tag for [`WindowInfo::id`] (`u64`). Never zero.
+pub const TAG_WINDOW_ID: u16 = 0x026E;
+/// Tag for [`WindowInfo::title`] (UTF-8).
+pub const TAG_WINDOW_TITLE: u16 = 0x026F;
+/// Tag for [`WindowInfo::app_id`] (UTF-8; absent when the host has none).
+pub const TAG_WINDOW_APP_ID: u16 = 0x0270;
+/// Tag for [`WindowInfo::role`] (`u8`, a [`WindowRole`]).
+pub const TAG_WINDOW_ROLE: u16 = 0x0271;
+/// Tag for [`WindowInfo::width`] (`u32`).
+pub const TAG_WINDOW_WIDTH: u16 = 0x0272;
+/// Tag for [`WindowInfo::height`] (`u32`).
+pub const TAG_WINDOW_HEIGHT: u16 = 0x0273;
+/// Tag for [`WindowInfo::focused`] (flag).
+pub const TAG_WINDOW_FOCUSED: u16 = 0x0274;
+/// Tag for [`WindowInfo::fullscreen`] (flag).
+pub const TAG_WINDOW_FULLSCREEN: u16 = 0x0275;
+/// Tag for [`WindowInfo::primary`] (flag).
+pub const TAG_WINDOW_PRIMARY: u16 = 0x0276;
+/// Tag for [`WindowInfo::sources`] (`u8` bitmask).
+pub const TAG_WINDOW_SOURCES: u16 = 0x0277;
+/// Tag for [`WindowInfo::has_overlays`] (flag).
+pub const TAG_WINDOW_HAS_OVERLAYS: u16 = 0x0278;
+
+/// Tag for the window `PrimaryChanged` points at (`u64`).
+///
+/// Absent means "no primary hint", which is [`ControlMessage::PrimaryChanged`]
+/// with `None`. An absent tag is not window 0.
+pub const TAG_PRIMARY_WINDOW: u16 = 0x0279;
+
+/// Tag for the window a subscription or stream message is about (`u64`).
+pub const TAG_MESSAGE_WINDOW: u16 = 0x027A;
+/// Tag wrapping a subscribe request's [`ClientProfile`] as one nested TLV list.
+pub const TAG_SUBSCRIBE_PROFILE: u16 = 0x027B;
+
+/// Tag for [`ControlMessage::StreamAssigned`]'s stream id (`u16`). Never zero.
+pub const TAG_MESSAGE_STREAM: u16 = 0x027C;
+/// Tag wrapping a [`StreamDescriptor`] as one nested, length-delimited TLV list.
+pub const TAG_STREAM_DESCRIPTOR: u16 = 0x027D;
+
+/// Tag for `BitrateUpdate`'s target (`u32`, kbit/s).
+pub const TAG_BITRATE_KBPS: u16 = 0x027E;
+/// Tag for `Error`'s code (`u16`).
+pub const TAG_ERROR_CODE: u16 = 0x027F;
+/// Tag for `Error`'s human-readable message (UTF-8).
+pub const TAG_ERROR_MESSAGE: u16 = 0x0280;
+
+/// Tag wrapping a [`ReceiverReport`] as one nested TLV list.
+pub const TAG_RECEIVER_REPORT: u16 = 0x0281;
+/// Tag carrying a [`ClockProbe`]'s fixed 40-byte value.
+pub const TAG_CLOCK_PROBE: u16 = 0x0282;
+
+// ── Audio layout capabilities ───────────────────────────────────
+
+/// [`ClientProfile::audio_layouts`] bit for layout id 1 (stereo).
+///
+/// The mask's bit N means "layout id N is supported". Bit 0 is unused because
+/// layout id 0 is not defined; a mask with bit 0 set is refused.
+pub const AUDIO_LAYOUT_STEREO: u16 = 1 << 1;
+/// Bit for layout id 2 (5.1).
+pub const AUDIO_LAYOUT_SURROUND_51: u16 = 1 << 2;
+/// Bit for layout id 3 (7.1).
+pub const AUDIO_LAYOUT_SURROUND_71: u16 = 1 << 3;
+
+/// The mask bit for a speaker-layout id, or `None` when no bit exists.
+///
+/// Layout ids are 1-based and 16 bits wide, so only ids 1..=15 have a place in
+/// the `u16` mask. The custom layout id (`0xFFFF`) cannot be expressed as a
+/// capability bit; a client that needs it negotiates through its codec config,
+/// not this mask.
+pub const fn audio_layout_bit(layout_id: u16) -> Option<u16> {
+    if layout_id == 0 || layout_id > 15 {
+        None
+    } else {
+        Some(1 << layout_id)
+    }
+}
+
+/// Whether a client's `audio_layouts` mask includes the given layout id.
+pub const fn supports_audio_layout(mask: u16, layout_id: u16) -> bool {
+    match audio_layout_bit(layout_id) {
+        Some(bit) => mask & bit != 0,
+        None => false,
+    }
+}
+
+// ── Catalog types ───────────────────────────────────────────────
+
+/// Where a window's pixels can be captured from.
+///
+/// A bitmask because a window may offer both sources and the broker chooses by
+/// completeness. Bits this build does not know are preserved rather than
+/// cleared: a future source must survive a client that does not use it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct CaptureSources(u8);
+
+impl CaptureSources {
+    /// No usable source. A catalogued window can still be in this state.
+    pub const NONE: Self = Self(0);
+    /// The compositor holds a committed buffer for the window.
+    pub const COMPOSITOR: Self = Self(0b0000_0001);
+    /// The implicit capture layer can intercept the window's swapchain.
+    pub const LAYER: Self = Self(0b0000_0010);
+    /// Every source this build names.
+    pub const KNOWN: Self = Self(Self::COMPOSITOR.0 | Self::LAYER.0);
+
+    /// A mask from its wire byte. Unknown bits are kept.
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    /// The mask as its wire byte.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Whether every bit of `other` is set here.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether any bit of `other` is set here.
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    /// Whether no source is set.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The union of two masks.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl core::ops::BitOr for CaptureSources {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        self.union(rhs)
+    }
+}
+
+/// A window's role, as the compositor reports it.
+///
+/// Roles this build does not name decode as [`WindowRole::Unknown`] carrying
+/// the original byte. A later role is therefore visible to a forwarding peer
+/// instead of being dropped or guessed into `Regular`.
+///
+/// `Unknown(0)`, `Unknown(1)` and `Unknown(2)` are not stable states: those
+/// bytes are the three named roles, so constructing one and encoding it
+/// decodes back as `Regular`, `Dialog` or `Popup`. `from_byte` never produces
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WindowRole {
+    /// An ordinary application window.
+    Regular,
+    /// A dialog owned by another window.
+    Dialog,
+    /// A popup, menu or tooltip.
+    Popup,
+    /// A role this build does not name, as its wire byte.
+    Unknown(u8),
+}
+
+impl WindowRole {
+    /// The role's wire byte: 0 regular, 1 dialog, 2 popup, otherwise verbatim.
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            Self::Regular => 0,
+            Self::Dialog => 1,
+            Self::Popup => 2,
+            Self::Unknown(byte) => byte,
+        }
+    }
+
+    /// The role a byte names; 0, 1 and 2 are named, everything else is
+    /// [`WindowRole::Unknown`] with that byte.
+    pub const fn from_byte(byte: u8) -> Self {
+        match byte {
+            0 => Self::Regular,
+            1 => Self::Dialog,
+            2 => Self::Popup,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// One catalog entry: identity, display metadata and capture availability.
+///
+/// This is a hint for selection and a source of titles. Pixels never travel on
+/// it; the catalog says which sources exist, not what they contain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// Stable for the session. Never zero, never reused.
+    pub id: WindowId,
+    /// The window's title, as UTF-8. May be empty before the first frame.
+    pub title: String,
+    /// The application id, when the host has one.
+    pub app_id: Option<String>,
+    /// The window's role.
+    pub role: WindowRole,
+    /// The window's logical width in pixels.
+    pub width: u32,
+    /// The window's logical height in pixels.
+    pub height: u32,
+    /// Whether the window currently has focus.
+    pub focused: bool,
+    /// Whether the window is fullscreen.
+    pub fullscreen: bool,
+    /// Whether the host currently considers this its primary candidate.
+    pub primary: bool,
+    /// Which capture sources are available.
+    pub sources: CaptureSources,
+    /// Whether the window has subsurfaces, popups or overlays.
+    ///
+    /// When true the compositor buffer is the complete picture and the layer
+    /// path must not be chosen for the main surface alone.
+    pub has_overlays: bool,
+}
+
+/// What a client can decode, negotiated once per session.
+///
+/// Every field is one fixed-width TLV, so a reader that knows the field knows
+/// its width; a width that disagrees is refused rather than reinterpreted.
+/// Codec, bit depth and chroma are ids, not interpretations: this module does
+/// not know what a codec id means.
+///
+/// The profile is fixed for the session once negotiated. Only the bitrate
+/// target moves, and it moves through [`ControlMessage::BitrateUpdate`], never
+/// by re-sending a profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientProfile {
+    /// The client's chosen codec id.
+    pub codec_id: u16,
+    /// Bits per component the client decodes: 8, 10, 12.
+    pub bit_depth: u8,
+    /// The chroma format id the client decodes, opaque here.
+    pub chroma: u8,
+    /// Decode width in pixels. Never zero.
+    pub width: u32,
+    /// Decode height in pixels. Never zero.
+    pub height: u32,
+    /// Decode frame rate. Never zero.
+    pub fps: u16,
+    /// The bitrate the client proposes to start at, in kbit/s.
+    pub initial_bitrate_kbps: u32,
+    /// A bitmask of supported audio layout ids: bit N means layout id N.
+    ///
+    /// The host picks a layout from this mask instead of downmixing silently.
+    pub audio_layouts: u16,
+}
+
+/// One control message.
+///
+/// Media never travels in one of these. The variants cover the handshake, the
+/// window catalog, subscriptions, assignments, measurements, bitrate requests,
+/// clock probes and typed errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlMessage {
+    /// The handshake's opening message: version, required features, profile.
+    Hello {
+        /// The wire version the client speaks.
+        version: u16,
+        /// The feature mask the client implements.
+        features: u64,
+        /// The client's decode profile.
+        profile: ClientProfile,
+    },
+    /// A window entered the catalog.
+    WindowOpened(WindowInfo),
+    /// A catalogued window's metadata changed.
+    WindowChanged(WindowInfo),
+    /// A window left the catalog.
+    WindowClosed(WindowId),
+    /// The host's primary-window hint moved, or was cleared.
+    PrimaryChanged(Option<WindowId>),
+    /// A client wants a window encoded at a profile.
+    Subscribe {
+        /// The window to subscribe to.
+        window: WindowId,
+        /// The profile to encode it at.
+        profile: ClientProfile,
+    },
+    /// A client no longer wants a window.
+    Unsubscribe {
+        /// The window to stop.
+        window: WindowId,
+    },
+    /// A window's stream and the descriptor that describes it.
+    StreamAssigned {
+        /// The window the stream shows.
+        window: WindowId,
+        /// The stream id the client should expect in media headers.
+        stream: StreamId,
+        /// The stream's codec, profile and FEC, as one nested value.
+        descriptor: StreamDescriptor,
+    },
+    /// Measured per-stream levels. Never a decision.
+    ReceiverReport(ReceiverReport),
+    /// A new bitrate target for one window's stream.
+    ///
+    /// The profile — codec, depth, chroma, resolution, FPS — does not move with
+    /// it. There is no variant here that changes a profile mid-session.
+    BitrateUpdate {
+        /// The window whose stream changes.
+        window: WindowId,
+        /// The new target in kbit/s.
+        bitrate_kbps: u32,
+    },
+    /// Four timestamps for a one-way delay bound.
+    ClockProbe(ClockProbe),
+    /// A typed refusal with a human-readable message.
+    Error {
+        /// The refusal's code.
+        code: u16,
+        /// The message, as UTF-8.
+        message: String,
+    },
+}
+
+impl ControlMessage {
+    /// This message's envelope kind, from `0x0100..=0x01FF`.
+    pub const fn kind(&self) -> u16 {
+        match self {
+            Self::Hello { .. } => KIND_HELLO,
+            Self::WindowOpened(_) => KIND_WINDOW_OPENED,
+            Self::WindowChanged(_) => KIND_WINDOW_CHANGED,
+            Self::WindowClosed(_) => KIND_WINDOW_CLOSED,
+            Self::PrimaryChanged(_) => KIND_PRIMARY_CHANGED,
+            Self::Subscribe { .. } => KIND_SUBSCRIBE,
+            Self::Unsubscribe { .. } => KIND_UNSUBSCRIBE,
+            Self::StreamAssigned { .. } => KIND_STREAM_ASSIGNED,
+            Self::ReceiverReport(_) => KIND_RECEIVER_REPORT,
+            Self::BitrateUpdate { .. } => KIND_BITRATE_UPDATE,
+            Self::ClockProbe(_) => KIND_CLOCK_PROBE,
+            Self::Error { .. } => KIND_ERROR,
+        }
+    }
+
+    /// Encode this message into an envelope with flags 0.
+    ///
+    /// Set [`FLAG_REQUEST`](super::wire::FLAG_REQUEST) or
+    /// [`FLAG_RESPONSE`](super::wire::FLAG_RESPONSE) on the returned envelope
+    /// to say which side of a request this is.
+    pub fn encode(&self) -> Result<Envelope, WireError> {
+        encode_control_message(self)
+    }
+
+    /// Decode this kind of message from an envelope.
+    pub fn decode(envelope: &Envelope) -> Result<Self, WireError> {
+        decode_control_message(envelope)
+    }
+}
+
+/// Encode one control message into an envelope.
+///
+/// The envelope's kind is the message discriminator and its flags are 0: a
+/// request and its response carry the same kind and are told apart by the
+/// flags the caller sets. Nothing about direction is in the body.
+///
+/// # Errors
+///
+/// Any refusal from the variant's encoder — a zero window or stream id, a
+/// profile with no picture, an invalid audio-layout mask, a descriptor the
+/// media codec refuses, a contradictory stream assignment, a text field too
+/// long for one TLV — or a body that would exceed the control-message ceiling.
+/// A refused message returns no envelope at all.
+pub fn encode_control_message(message: &ControlMessage) -> Result<Envelope, WireError> {
+    let body = message_body(message)?;
+    if body.len() > MAX_CONTROL_BODY {
+        return Err(WireError::BodyTooLarge {
+            len: body.len(),
+            max: MAX_CONTROL_BODY,
+        });
+    }
+    Ok(Envelope {
+        kind: message.kind(),
+        flags: 0,
+        body,
+    })
+}
+
+/// Decode one control message from an envelope.
+///
+/// The kind selects the variant; unknown tags inside a known message are
+/// skipped. A kind this build does not define is refused, because there are no
+/// known fields to read and guessing at the body would act on a message nobody
+/// understood. Envelope flags are not part of the message and are ignored here.
+///
+/// # Errors
+///
+/// [`WireError::UnknownControlMessage`] for an undefined kind, plus every
+/// refusal of the selected variant: missing or wrong-width fields, zero window
+/// or stream ids, invalid flags or masks, invalid UTF-8, a contradictory
+/// stream assignment, and the nested descriptor/report/probe codecs' refusals.
+pub fn decode_control_message(envelope: &Envelope) -> Result<ControlMessage, WireError> {
+    let tlvs = read_tlvs(&envelope.body)?;
+    match envelope.kind {
+        KIND_HELLO => Ok(ControlMessage::Hello {
+            version: u16_field(&tlvs, TAG_HELLO_VERSION, "version")?,
+            features: u64_field(&tlvs, TAG_HELLO_FEATURES, "features")?,
+            profile: decode_profile(nested(&tlvs, TAG_HELLO_PROFILE, "profile")?)?,
+        }),
+        KIND_WINDOW_OPENED => Ok(ControlMessage::WindowOpened(decode_window_info(nested(
+            &tlvs,
+            TAG_WINDOW_RECORD,
+            "window record",
+        )?)?)),
+        KIND_WINDOW_CHANGED => Ok(ControlMessage::WindowChanged(decode_window_info(nested(
+            &tlvs,
+            TAG_WINDOW_RECORD,
+            "window record",
+        )?)?)),
+        KIND_WINDOW_CLOSED => Ok(ControlMessage::WindowClosed(window_field(
+            &tlvs,
+            TAG_MESSAGE_WINDOW,
+            "window",
+        )?)),
+        KIND_PRIMARY_CHANGED => match find_tlv(&tlvs, TAG_PRIMARY_WINDOW) {
+            None => Ok(ControlMessage::PrimaryChanged(None)),
+            Some(_) => Ok(ControlMessage::PrimaryChanged(Some(window_field(
+                &tlvs,
+                TAG_PRIMARY_WINDOW,
+                "primary window",
+            )?))),
+        },
+        KIND_SUBSCRIBE => Ok(ControlMessage::Subscribe {
+            window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
+            profile: decode_profile(nested(&tlvs, TAG_SUBSCRIBE_PROFILE, "profile")?)?,
+        }),
+        KIND_UNSUBSCRIBE => Ok(ControlMessage::Unsubscribe {
+            window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
+        }),
+        KIND_STREAM_ASSIGNED => {
+            let window = window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?;
+            let stream = u16_field(&tlvs, TAG_MESSAGE_STREAM, "stream")?;
+            if stream == 0 {
+                return Err(WireError::ZeroStreamId);
+            }
+            let descriptor =
+                decode_stream_descriptor(nested(&tlvs, TAG_STREAM_DESCRIPTOR, "descriptor")?)?;
+            check_stream_match(stream, &descriptor)?;
+            Ok(ControlMessage::StreamAssigned {
+                window,
+                stream,
+                descriptor,
+            })
+        }
+        KIND_RECEIVER_REPORT => Ok(ControlMessage::ReceiverReport(decode_receiver_report(
+            nested(&tlvs, TAG_RECEIVER_REPORT, "receiver report")?,
+        )?)),
+        KIND_BITRATE_UPDATE => Ok(ControlMessage::BitrateUpdate {
+            window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
+            bitrate_kbps: u32_field(&tlvs, TAG_BITRATE_KBPS, "bitrate_kbps")?,
+        }),
+        KIND_CLOCK_PROBE => Ok(ControlMessage::ClockProbe(decode_clock_probe(nested(
+            &tlvs,
+            TAG_CLOCK_PROBE,
+            "clock probe",
+        )?)?)),
+        KIND_ERROR => Ok(ControlMessage::Error {
+            code: u16_field(&tlvs, TAG_ERROR_CODE, "code")?,
+            message: text_field(&tlvs, TAG_ERROR_MESSAGE, "message")?,
+        }),
+        kind => Err(WireError::UnknownControlMessage { kind }),
+    }
+}
+
+/// One variant's body, before the envelope frames it.
+fn message_body(message: &ControlMessage) -> Result<Vec<u8>, WireError> {
+    let mut body = Vec::new();
+    match message {
+        ControlMessage::Hello {
+            version,
+            features,
+            profile,
+        } => {
+            let profile = client_profile_value(profile)?;
+            put_tlv(&mut body, TAG_HELLO_VERSION, &version.to_le_bytes());
+            put_tlv(&mut body, TAG_HELLO_FEATURES, &features.to_le_bytes());
+            put_nested(&mut body, TAG_HELLO_PROFILE, "profile", &profile)?;
+        }
+        ControlMessage::WindowOpened(info) | ControlMessage::WindowChanged(info) => {
+            let record = window_info_value(info)?;
+            put_nested(&mut body, TAG_WINDOW_RECORD, "window record", &record)?;
+        }
+        ControlMessage::WindowClosed(window) => {
+            check_window_id(*window)?;
+            put_tlv(&mut body, TAG_MESSAGE_WINDOW, &window.to_le_bytes());
+        }
+        ControlMessage::PrimaryChanged(window) => {
+            if let Some(window) = window {
+                check_window_id(*window)?;
+                put_tlv(&mut body, TAG_PRIMARY_WINDOW, &window.to_le_bytes());
+            }
+        }
+        ControlMessage::Subscribe { window, profile } => {
+            check_window_id(*window)?;
+            let profile = client_profile_value(profile)?;
+            put_tlv(&mut body, TAG_MESSAGE_WINDOW, &window.to_le_bytes());
+            put_nested(&mut body, TAG_SUBSCRIBE_PROFILE, "profile", &profile)?;
+        }
+        ControlMessage::Unsubscribe { window } => {
+            check_window_id(*window)?;
+            put_tlv(&mut body, TAG_MESSAGE_WINDOW, &window.to_le_bytes());
+        }
+        ControlMessage::StreamAssigned {
+            window,
+            stream,
+            descriptor,
+        } => {
+            check_window_id(*window)?;
+            if *stream == 0 {
+                return Err(WireError::ZeroStreamId);
+            }
+            check_stream_match(*stream, descriptor)?;
+            let descriptor = descriptor_value(descriptor)?;
+            put_tlv(&mut body, TAG_MESSAGE_WINDOW, &window.to_le_bytes());
+            put_tlv(&mut body, TAG_MESSAGE_STREAM, &stream.to_le_bytes());
+            put_nested(&mut body, TAG_STREAM_DESCRIPTOR, "descriptor", &descriptor)?;
+        }
+        ControlMessage::ReceiverReport(report) => {
+            let report = report_value(report)?;
+            put_nested(&mut body, TAG_RECEIVER_REPORT, "receiver report", &report)?;
+        }
+        ControlMessage::BitrateUpdate {
+            window,
+            bitrate_kbps,
+        } => {
+            check_window_id(*window)?;
+            put_tlv(&mut body, TAG_MESSAGE_WINDOW, &window.to_le_bytes());
+            put_tlv(&mut body, TAG_BITRATE_KBPS, &bitrate_kbps.to_le_bytes());
+        }
+        ControlMessage::ClockProbe(probe) => {
+            let mut value = Vec::new();
+            encode_clock_probe(&mut value, probe)?;
+            debug_assert_eq!(value.len(), CLOCK_PROBE_LEN);
+            put_tlv(&mut body, TAG_CLOCK_PROBE, &value);
+        }
+        ControlMessage::Error { code, message } => {
+            check_text_len("message", message)?;
+            put_tlv(&mut body, TAG_ERROR_CODE, &code.to_le_bytes());
+            put_tlv(&mut body, TAG_ERROR_MESSAGE, message.as_bytes());
+        }
+    }
+    Ok(body)
+}
+
+/// Build one [`WindowInfo`]'s nested value.
+fn window_info_value(info: &WindowInfo) -> Result<Vec<u8>, WireError> {
+    check_window_id(info.id)?;
+    check_text_len("title", &info.title)?;
+    if let Some(app_id) = &info.app_id {
+        check_text_len("app_id", app_id)?;
+    }
+
+    let mut value = Vec::new();
+    put_tlv(&mut value, TAG_WINDOW_ID, &info.id.to_le_bytes());
+    put_tlv(&mut value, TAG_WINDOW_TITLE, info.title.as_bytes());
+    if let Some(app_id) = &info.app_id {
+        put_tlv(&mut value, TAG_WINDOW_APP_ID, app_id.as_bytes());
+    }
+    put_tlv(&mut value, TAG_WINDOW_ROLE, &[info.role.to_byte()]);
+    put_tlv(&mut value, TAG_WINDOW_WIDTH, &info.width.to_le_bytes());
+    put_tlv(&mut value, TAG_WINDOW_HEIGHT, &info.height.to_le_bytes());
+    put_tlv(&mut value, TAG_WINDOW_FOCUSED, &[u8::from(info.focused)]);
+    put_tlv(
+        &mut value,
+        TAG_WINDOW_FULLSCREEN,
+        &[u8::from(info.fullscreen)],
+    );
+    put_tlv(&mut value, TAG_WINDOW_PRIMARY, &[u8::from(info.primary)]);
+    put_tlv(&mut value, TAG_WINDOW_SOURCES, &[info.sources.bits()]);
+    put_tlv(
+        &mut value,
+        TAG_WINDOW_HAS_OVERLAYS,
+        &[u8::from(info.has_overlays)],
+    );
+    Ok(value)
+}
+
+/// Build one [`ClientProfile`]'s nested value.
+fn client_profile_value(profile: &ClientProfile) -> Result<Vec<u8>, WireError> {
+    check_profile(profile)?;
+
+    let mut value = Vec::new();
+    put_tlv(
+        &mut value,
+        TAG_PROFILE_CODEC,
+        &profile.codec_id.to_le_bytes(),
+    );
+    put_tlv(&mut value, TAG_PROFILE_BIT_DEPTH, &[profile.bit_depth]);
+    put_tlv(&mut value, TAG_PROFILE_CHROMA, &[profile.chroma]);
+    put_tlv(&mut value, TAG_PROFILE_WIDTH, &profile.width.to_le_bytes());
+    put_tlv(
+        &mut value,
+        TAG_PROFILE_HEIGHT,
+        &profile.height.to_le_bytes(),
+    );
+    put_tlv(&mut value, TAG_PROFILE_FPS, &profile.fps.to_le_bytes());
+    put_tlv(
+        &mut value,
+        TAG_PROFILE_BITRATE,
+        &profile.initial_bitrate_kbps.to_le_bytes(),
+    );
+    put_tlv(
+        &mut value,
+        TAG_PROFILE_AUDIO_LAYOUTS,
+        &profile.audio_layouts.to_le_bytes(),
+    );
+    Ok(value)
+}
+
+/// The [`StreamDescriptor`] codec's own body, as one value.
+fn descriptor_value(descriptor: &StreamDescriptor) -> Result<Vec<u8>, WireError> {
+    let mut value = Vec::new();
+    encode_stream_descriptor(&mut value, descriptor)?;
+    Ok(value)
+}
+
+/// The [`ReceiverReport`] codec's own body, as one value.
+fn report_value(report: &ReceiverReport) -> Result<Vec<u8>, WireError> {
+    let mut value = Vec::new();
+    encode_receiver_report(&mut value, report)?;
+    Ok(value)
+}
+
+/// A profile must describe a picture. A stream with no width, height or frame
+/// rate is not a profile anyone negotiated and cannot be encoded.
+fn check_profile(profile: &ClientProfile) -> Result<(), WireError> {
+    if profile.width == 0 {
+        return Err(WireError::ZeroProfileField { field: "width" });
+    }
+    if profile.height == 0 {
+        return Err(WireError::ZeroProfileField { field: "height" });
+    }
+    if profile.fps == 0 {
+        return Err(WireError::ZeroProfileField { field: "fps" });
+    }
+    check_audio_layouts(profile.audio_layouts)
+}
+
+/// The mask's bit N means layout id N, and layout id 0 does not exist.
+fn check_audio_layouts(mask: u16) -> Result<(), WireError> {
+    if mask & 1 != 0 {
+        return Err(WireError::BadControlField {
+            field: "audio_layouts",
+            value: u64::from(mask),
+        });
+    }
+    Ok(())
+}
+
+/// Window id 0 names nothing.
+fn check_window_id(window: WindowId) -> Result<(), WireError> {
+    if window == 0 {
+        Err(WireError::ZeroWindowId)
+    } else {
+        Ok(())
+    }
+}
+
+/// The assignment and the descriptor must name the same stream.
+fn check_stream_match(stream: StreamId, descriptor: &StreamDescriptor) -> Result<(), WireError> {
+    let named = match descriptor {
+        StreamDescriptor::Video(video) => video.stream_id,
+        StreamDescriptor::Audio(audio) => audio.stream_id,
+    };
+    if named != stream {
+        return Err(WireError::StreamAssignmentMismatch {
+            stream,
+            descriptor: named,
+        });
+    }
+    Ok(())
+}
+
+/// A text field longer than one TLV can carry has no wire form.
+fn check_text_len(field: &'static str, text: &str) -> Result<(), WireError> {
+    if text.len() > u16::MAX as usize {
+        return Err(WireError::ControlValueTooLong {
+            field,
+            len: text.len(),
+            max: u16::MAX as usize,
+        });
+    }
+    Ok(())
+}
+
+/// Wrap a nested value, refusing one that no TLV can carry.
+fn put_nested(
+    out: &mut Vec<u8>,
+    tag: u16,
+    field: &'static str,
+    value: &[u8],
+) -> Result<(), WireError> {
+    if value.len() > u16::MAX as usize {
+        return Err(WireError::ControlValueTooLong {
+            field,
+            len: value.len(),
+            max: u16::MAX as usize,
+        });
+    }
+    put_tlv(out, tag, value);
+    Ok(())
+}
+
+/// Read one [`WindowInfo`] from its nested value.
+fn decode_window_info(value: &[u8]) -> Result<WindowInfo, WireError> {
+    let tlvs = read_tlvs(value)?;
+    let id = u64_field(&tlvs, TAG_WINDOW_ID, "window id")?;
+    check_window_id(id)?;
+
+    Ok(WindowInfo {
+        id,
+        title: text_field(&tlvs, TAG_WINDOW_TITLE, "title")?,
+        app_id: match find_tlv(&tlvs, TAG_WINDOW_APP_ID) {
+            Some(value) => Some(text("app_id", value)?),
+            None => None,
+        },
+        role: WindowRole::from_byte(u8_field(&tlvs, TAG_WINDOW_ROLE, "role")?),
+        width: u32_field(&tlvs, TAG_WINDOW_WIDTH, "width")?,
+        height: u32_field(&tlvs, TAG_WINDOW_HEIGHT, "height")?,
+        focused: flag_field(&tlvs, TAG_WINDOW_FOCUSED, "focused")?,
+        fullscreen: flag_field(&tlvs, TAG_WINDOW_FULLSCREEN, "fullscreen")?,
+        primary: flag_field(&tlvs, TAG_WINDOW_PRIMARY, "primary")?,
+        sources: CaptureSources::from_bits(u8_field(&tlvs, TAG_WINDOW_SOURCES, "sources")?),
+        has_overlays: flag_field(&tlvs, TAG_WINDOW_HAS_OVERLAYS, "has_overlays")?,
+    })
+}
+
+/// Read one [`ClientProfile`] from its nested value.
+fn decode_profile(value: &[u8]) -> Result<ClientProfile, WireError> {
+    let tlvs = read_tlvs(value)?;
+    let profile = ClientProfile {
+        codec_id: u16_field(&tlvs, TAG_PROFILE_CODEC, "profile codec")?,
+        bit_depth: u8_field(&tlvs, TAG_PROFILE_BIT_DEPTH, "profile bit_depth")?,
+        chroma: u8_field(&tlvs, TAG_PROFILE_CHROMA, "profile chroma")?,
+        width: u32_field(&tlvs, TAG_PROFILE_WIDTH, "profile width")?,
+        height: u32_field(&tlvs, TAG_PROFILE_HEIGHT, "profile height")?,
+        fps: u16_field(&tlvs, TAG_PROFILE_FPS, "profile fps")?,
+        initial_bitrate_kbps: u32_field(
+            &tlvs,
+            TAG_PROFILE_BITRATE,
+            "profile initial_bitrate_kbps",
+        )?,
+        audio_layouts: u16_field(&tlvs, TAG_PROFILE_AUDIO_LAYOUTS, "profile audio_layouts")?,
+    };
+    check_profile(&profile)?;
+    Ok(profile)
+}
+
+/// The value of a required fixed-width field.
+fn fixed<'a>(
+    tlvs: &[Tlv<'a>],
+    tag: u16,
+    field: &'static str,
+    expected: usize,
+) -> Result<&'a [u8], WireError> {
+    let value = find_tlv(tlvs, tag).ok_or(WireError::MissingControlField { field })?;
+    if value.len() != expected {
+        return Err(WireError::BadControlFieldLength {
+            field,
+            len: value.len(),
+            expected,
+        });
+    }
+    Ok(value)
+}
+
+fn u8_field(tlvs: &[Tlv<'_>], tag: u16, field: &'static str) -> Result<u8, WireError> {
+    Ok(fixed(tlvs, tag, field, 1)?[0])
+}
+
+fn u16_field(tlvs: &[Tlv<'_>], tag: u16, field: &'static str) -> Result<u16, WireError> {
+    let value = fixed(tlvs, tag, field, 2)?;
+    Ok(u16::from_le_bytes([value[0], value[1]]))
+}
+
+fn u32_field(tlvs: &[Tlv<'_>], tag: u16, field: &'static str) -> Result<u32, WireError> {
+    let value = fixed(tlvs, tag, field, 4)?;
+    Ok(u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
+}
+
+fn u64_field(tlvs: &[Tlv<'_>], tag: u16, field: &'static str) -> Result<u64, WireError> {
+    let value = fixed(tlvs, tag, field, 8)?;
+    Ok(u64::from_le_bytes([
+        value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
+    ]))
+}
+
+/// A required flag, which is exactly 0 or 1.
+fn flag_field(tlvs: &[Tlv<'_>], tag: u16, field: &'static str) -> Result<bool, WireError> {
+    match u8_field(tlvs, tag, field)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        value => Err(WireError::BadControlField {
+            field,
+            value: u64::from(value),
+        }),
+    }
+}
+
+/// A required window id. Zero names no window.
+fn window_field(tlvs: &[Tlv<'_>], tag: u16, field: &'static str) -> Result<WindowId, WireError> {
+    let window = u64_field(tlvs, tag, field)?;
+    check_window_id(window)?;
+    Ok(window)
+}
+
+/// A required nested value.
+fn nested<'a>(tlvs: &[Tlv<'a>], tag: u16, field: &'static str) -> Result<&'a [u8], WireError> {
+    find_tlv(tlvs, tag).ok_or(WireError::MissingControlField { field })
+}
+
+/// A required UTF-8 text field.
+fn text_field(tlvs: &[Tlv<'_>], tag: u16, field: &'static str) -> Result<String, WireError> {
+    let value = find_tlv(tlvs, tag).ok_or(WireError::MissingControlField { field })?;
+    text(field, value)
+}
+
+fn text(field: &'static str, value: &[u8]) -> Result<String, WireError> {
+    core::str::from_utf8(value)
+        .map(str::to_owned)
+        .map_err(|_| WireError::BadControlText { field })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::v4::audio::{AudioStreamDescriptor, CODEC_OPUS, ChannelLayout};
+    use crate::v4::clock::ClockProbe;
+    use crate::v4::fec::{FEC_SCHEME_RS, FecParams};
+    use crate::v4::ids::{StreamId, WIRE_VERSION, WindowId};
+    use crate::v4::media::{StreamDescriptor, VideoStreamDescriptor};
+    use crate::v4::report::{PathKind, ReceiverReport, StreamSample};
+    use crate::v4::wire::{Envelope, read_tlvs};
+
+    /// The wire's block for general control-message fields. A top-level body
+    /// tag outside it would be a field from a narrower block spliced flat into
+    /// a message that does not own it.
+    const OUTER_TAG_MIN: u16 = 0x0262;
+    const OUTER_TAG_MAX: u16 = 0x7FFF;
+
+    /// The wire's block for control-message discriminators.
+    const KIND_MIN: u16 = 0x0100;
+    const KIND_MAX: u16 = 0x01FF;
+
+    fn body_of(entries: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (tag, value) in entries {
+            put_tlv(&mut body, *tag, value);
+        }
+        body
+    }
+
+    fn encoded(message: &ControlMessage) -> Envelope {
+        encode_control_message(message).expect("message encodes")
+    }
+
+    fn round_trip(message: &ControlMessage) -> ControlMessage {
+        decode_control_message(&encoded(message)).expect("message decodes")
+    }
+
+    fn profile() -> ClientProfile {
+        ClientProfile {
+            codec_id: 1,
+            bit_depth: 10,
+            chroma: 1,
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            initial_bitrate_kbps: 25_000,
+            audio_layouts: AUDIO_LAYOUT_STEREO | AUDIO_LAYOUT_SURROUND_51,
+        }
+    }
+
+    fn profile_with(change: impl FnOnce(&mut ClientProfile)) -> ClientProfile {
+        let mut profile = profile();
+        change(&mut profile);
+        profile
+    }
+
+    fn window(id: WindowId) -> WindowInfo {
+        WindowInfo {
+            id,
+            title: "Blender".to_string(),
+            app_id: Some("org.blender.Blender".to_string()),
+            role: WindowRole::Regular,
+            width: 1920,
+            height: 1080,
+            focused: true,
+            fullscreen: false,
+            primary: true,
+            sources: CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+            has_overlays: true,
+        }
+    }
+
+    fn video_descriptor(stream: StreamId) -> StreamDescriptor {
+        StreamDescriptor::Video(VideoStreamDescriptor {
+            stream_id: stream,
+            window: 0x0102_0304_0506_0708,
+            session_id: 0x1122_3344_5566_7788,
+            codec_id: 7,
+            bit_depth: 10,
+            chroma: 1,
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate_kbps: 25_000,
+            fec: FecParams {
+                scheme_id: FEC_SCHEME_RS,
+                data_packets: 24,
+                repair_packets: 4,
+                group: 0,
+            },
+        })
+    }
+
+    fn audio_descriptor(stream: StreamId) -> StreamDescriptor {
+        StreamDescriptor::Audio(AudioStreamDescriptor {
+            stream_id: stream,
+            codec_id: CODEC_OPUS,
+            sample_rate: 48_000,
+            channels: 2,
+            layout: ChannelLayout::Stereo,
+            frame_duration_us: 20_000,
+            config: vec![0x01, 0x00, 0x02],
+            fec: vec![0x01, 0x0A],
+        })
+    }
+
+    fn report() -> ReceiverReport {
+        ReceiverReport {
+            sample_seq: 0x0102_0304_0506_0708,
+            samples: vec![
+                StreamSample {
+                    stream_id: 3,
+                    frames: 90,
+                    bytes: 4_500_000,
+                    lost_packets: 3,
+                    repaired_packets: 2,
+                    queue_delay_us: 1_250,
+                    rtt_us: 18_000,
+                    path: PathKind::Direct,
+                    decode_fps: 60,
+                },
+                StreamSample {
+                    stream_id: 4,
+                    frames: 10,
+                    bytes: 2_000,
+                    lost_packets: 0,
+                    repaired_packets: 0,
+                    queue_delay_us: 400,
+                    rtt_us: 19_000,
+                    path: PathKind::Relay,
+                    decode_fps: 0,
+                },
+            ],
+        }
+    }
+
+    fn clock_probe() -> ClockProbe {
+        ClockProbe {
+            nonce: 0x0102_0304_0506_0708,
+            client_send_us: 1_700_000_000_000_001,
+            host_recv_us: 1_700_000_000_012_345,
+            host_send_us: 1_700_000_000_012_999,
+            client_recv_us: 1_700_000_000_045_678,
+        }
+    }
+
+    /// One of every variant. `StreamAssigned` appears twice because its
+    /// descriptor has two branches; `PrimaryChanged` twice because the hint can
+    /// be absent.
+    fn every_message() -> Vec<ControlMessage> {
+        vec![
+            ControlMessage::Hello {
+                version: WIRE_VERSION,
+                features: 0x0000_0000_0000_00A5,
+                profile: profile(),
+            },
+            ControlMessage::WindowOpened(window(0x0102_0304_0506_0708)),
+            ControlMessage::WindowChanged(WindowInfo {
+                role: WindowRole::Unknown(9),
+                app_id: None,
+                focused: false,
+                fullscreen: true,
+                primary: false,
+                sources: CaptureSources::LAYER,
+                has_overlays: false,
+                ..window(7)
+            }),
+            ControlMessage::WindowClosed(9),
+            ControlMessage::PrimaryChanged(Some(11)),
+            ControlMessage::PrimaryChanged(None),
+            ControlMessage::Subscribe {
+                window: 7,
+                profile: profile(),
+            },
+            ControlMessage::Unsubscribe { window: 7 },
+            ControlMessage::StreamAssigned {
+                window: 7,
+                stream: 9,
+                descriptor: video_descriptor(9),
+            },
+            ControlMessage::StreamAssigned {
+                window: 7,
+                stream: 11,
+                descriptor: audio_descriptor(11),
+            },
+            ControlMessage::ReceiverReport(report()),
+            ControlMessage::BitrateUpdate {
+                window: 7,
+                bitrate_kbps: 8_000,
+            },
+            ControlMessage::ClockProbe(clock_probe()),
+            ControlMessage::Error {
+                code: 0x0007,
+                message: "encoder budget exhausted".to_string(),
+            },
+        ]
+    }
+
+    /// Hand-built window record fields, so decode is exercised without going
+    /// through encode.
+    fn window_record(info: &WindowInfo) -> Vec<u8> {
+        body_of(&[
+            (TAG_WINDOW_ID, &info.id.to_le_bytes()),
+            (TAG_WINDOW_TITLE, info.title.as_bytes()),
+            (TAG_WINDOW_ROLE, &[info.role.to_byte()]),
+            (TAG_WINDOW_WIDTH, &info.width.to_le_bytes()),
+            (TAG_WINDOW_HEIGHT, &info.height.to_le_bytes()),
+            (TAG_WINDOW_FOCUSED, &[u8::from(info.focused)]),
+            (TAG_WINDOW_FULLSCREEN, &[u8::from(info.fullscreen)]),
+            (TAG_WINDOW_PRIMARY, &[u8::from(info.primary)]),
+            (TAG_WINDOW_SOURCES, &[info.sources.bits()]),
+            (TAG_WINDOW_HAS_OVERLAYS, &[u8::from(info.has_overlays)]),
+        ])
+    }
+
+    fn profile_body(profile: &ClientProfile) -> Vec<u8> {
+        body_of(&[
+            (TAG_PROFILE_CODEC, &profile.codec_id.to_le_bytes()),
+            (TAG_PROFILE_BIT_DEPTH, &[profile.bit_depth]),
+            (TAG_PROFILE_CHROMA, &[profile.chroma]),
+            (TAG_PROFILE_WIDTH, &profile.width.to_le_bytes()),
+            (TAG_PROFILE_HEIGHT, &profile.height.to_le_bytes()),
+            (TAG_PROFILE_FPS, &profile.fps.to_le_bytes()),
+            (
+                TAG_PROFILE_BITRATE,
+                &profile.initial_bitrate_kbps.to_le_bytes(),
+            ),
+            (
+                TAG_PROFILE_AUDIO_LAYOUTS,
+                &profile.audio_layouts.to_le_bytes(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn every_control_message_round_trips() {
+        let messages = every_message();
+        assert_eq!(messages.len(), 14, "one of every variant and branch");
+
+        for message in &messages {
+            let envelope = encoded(message);
+            assert!(
+                (KIND_MIN..=KIND_MAX).contains(&envelope.kind),
+                "{message:?} used kind {:#06x}, outside the control block",
+                envelope.kind
+            );
+            assert_eq!(envelope.flags, 0, "flags are the caller's, not the body's");
+
+            for tlv in read_tlvs(&envelope.body).expect("body is a TLV list") {
+                assert!(
+                    (OUTER_TAG_MIN..=OUTER_TAG_MAX).contains(&tlv.tag),
+                    "{message:?} put tag {:#06x} in its top-level body",
+                    tlv.tag
+                );
+            }
+
+            assert_eq!(
+                &decode_control_message(&envelope).expect("message decodes"),
+                message,
+                "every field of {message:?} survives"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stream_descriptor_is_one_length_delimited_value() {
+        let message = ControlMessage::StreamAssigned {
+            window: 7,
+            stream: 9,
+            descriptor: video_descriptor(9),
+        };
+        let envelope = encoded(&message);
+        let outer = read_tlvs(&envelope.body).expect("body is a list");
+
+        assert!(
+            outer
+                .iter()
+                .all(|tlv| tlv.tag != 0x0260 && tlv.tag != 0x0261),
+            "descriptor-scoped wrapper tags never reach the outer body"
+        );
+        let descriptor = find_tlv(&outer, TAG_STREAM_DESCRIPTOR).expect("descriptor is carried");
+        let inner = read_tlvs(descriptor).expect("descriptor value is its own TLV list");
+        assert_eq!(
+            inner[0].tag, 0x0260,
+            "the discriminator is inside the descriptor value"
+        );
+        assert!(
+            inner
+                .iter()
+                .all(|tlv| (0x0220..=0x023F).contains(&tlv.tag)
+                    || (0x0260..=0x0261).contains(&tlv.tag)),
+            "the descriptor's own wrapper and video fields are the only tags inside its value"
+        );
+        assert_eq!(round_trip(&message), message);
+    }
+
+    #[test]
+    fn a_window_id_of_zero_is_refused() {
+        for message in [
+            ControlMessage::WindowOpened(window(0)),
+            ControlMessage::WindowChanged(window(0)),
+            ControlMessage::WindowClosed(0),
+            ControlMessage::PrimaryChanged(Some(0)),
+            ControlMessage::Subscribe {
+                window: 0,
+                profile: profile(),
+            },
+            ControlMessage::Unsubscribe { window: 0 },
+            ControlMessage::StreamAssigned {
+                window: 0,
+                stream: 9,
+                descriptor: video_descriptor(9),
+            },
+            ControlMessage::BitrateUpdate {
+                window: 0,
+                bitrate_kbps: 8_000,
+            },
+        ] {
+            assert_eq!(
+                encode_control_message(&message),
+                Err(WireError::ZeroWindowId),
+                "{message:?}"
+            );
+        }
+
+        // The decode side refuses it too, both flat and inside the record.
+        let flat = Envelope {
+            kind: KIND_WINDOW_CLOSED,
+            flags: 0,
+            body: body_of(&[(TAG_MESSAGE_WINDOW, &0u64.to_le_bytes())]),
+        };
+        assert_eq!(decode_control_message(&flat), Err(WireError::ZeroWindowId));
+
+        let record = window_record(&window(0));
+        let nested = Envelope {
+            kind: KIND_WINDOW_OPENED,
+            flags: 0,
+            body: body_of(&[(TAG_WINDOW_RECORD, &record)]),
+        };
+        assert_eq!(
+            decode_control_message(&nested),
+            Err(WireError::ZeroWindowId)
+        );
+
+        // A window that does exist is accepted.
+        assert!(encode_control_message(&ControlMessage::WindowClosed(1)).is_ok());
+    }
+
+    #[test]
+    fn a_profile_with_zero_size_or_fps_is_refused() {
+        let cases: [(&'static str, ClientProfile); 3] = [
+            ("width", profile_with(|profile| profile.width = 0)),
+            ("height", profile_with(|profile| profile.height = 0)),
+            ("fps", profile_with(|profile| profile.fps = 0)),
+        ];
+
+        for (field, broken) in cases {
+            for message in [
+                ControlMessage::Hello {
+                    version: WIRE_VERSION,
+                    features: 0,
+                    profile: broken.clone(),
+                },
+                ControlMessage::Subscribe {
+                    window: 7,
+                    profile: broken.clone(),
+                },
+            ] {
+                assert_eq!(
+                    encode_control_message(&message),
+                    Err(WireError::ZeroProfileField { field }),
+                    "{message:?}"
+                );
+            }
+
+            let envelope = Envelope {
+                kind: KIND_SUBSCRIBE,
+                flags: 0,
+                body: body_of(&[
+                    (TAG_MESSAGE_WINDOW, &7u64.to_le_bytes()),
+                    (TAG_SUBSCRIBE_PROFILE, &profile_body(&broken)),
+                ]),
+            };
+            assert_eq!(
+                decode_control_message(&envelope),
+                Err(WireError::ZeroProfileField { field }),
+                "decode names {field}"
+            );
+        }
+
+        assert!(
+            encode_control_message(&ControlMessage::Subscribe {
+                window: 7,
+                profile: profile(),
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_unknown_window_role_survives_as_unknown() {
+        let info = WindowInfo {
+            role: WindowRole::Unknown(42),
+            ..window(5)
+        };
+        let message = ControlMessage::WindowOpened(info.clone());
+        assert_eq!(round_trip(&message), message);
+
+        // The byte travels verbatim, not normalized to a named role.
+        let envelope = encoded(&message);
+        let outer = read_tlvs(&envelope.body).expect("body is a list");
+        let record =
+            read_tlvs(find_tlv(&outer, TAG_WINDOW_RECORD).expect("window record")).expect("record");
+        assert_eq!(
+            find_tlv(&record, TAG_WINDOW_ROLE),
+            Some(&[42u8][..]),
+            "an unnameable role is preserved byte for byte"
+        );
+
+        for (byte, role) in [
+            (0u8, WindowRole::Regular),
+            (1, WindowRole::Dialog),
+            (2, WindowRole::Popup),
+            (3, WindowRole::Unknown(3)),
+            (255, WindowRole::Unknown(255)),
+        ] {
+            assert_eq!(WindowRole::from_byte(byte), role, "byte {byte}");
+            let info = WindowInfo { role, ..window(5) };
+            let message = ControlMessage::WindowChanged(info.clone());
+            assert_eq!(round_trip(&message), message, "role {role:?}");
+        }
+    }
+
+    #[test]
+    fn a_control_message_kind_this_build_does_not_define_is_refused() {
+        let envelope = Envelope {
+            kind: 0x7E01,
+            flags: 0,
+            body: Vec::new(),
+        };
+        assert_eq!(
+            decode_control_message(&envelope),
+            Err(WireError::UnknownControlMessage { kind: 0x7E01 })
+        );
+    }
+
+    #[test]
+    fn a_missing_or_missized_control_field_is_named() {
+        let missing = Envelope {
+            kind: KIND_HELLO,
+            flags: 0,
+            body: body_of(&[(TAG_HELLO_VERSION, &1u16.to_le_bytes())]),
+        };
+        assert_eq!(
+            decode_control_message(&missing),
+            Err(WireError::MissingControlField { field: "features" })
+        );
+
+        let missized = Envelope {
+            kind: KIND_HELLO,
+            flags: 0,
+            body: body_of(&[
+                (TAG_HELLO_VERSION, &[1, 0, 0]),
+                (TAG_HELLO_FEATURES, &0u64.to_le_bytes()),
+                (TAG_HELLO_PROFILE, &profile_body(&profile())),
+            ]),
+        };
+        assert_eq!(
+            decode_control_message(&missized),
+            Err(WireError::BadControlFieldLength {
+                field: "version",
+                len: 3,
+                expected: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn a_control_flag_accepts_only_zero_or_one() {
+        let record = window_record(&window(5));
+        let fields = read_tlvs(&record).expect("record");
+        let mut rewritten = Vec::new();
+        for tlv in &fields {
+            let value: &[u8] = if tlv.tag == TAG_WINDOW_FOCUSED {
+                &[2]
+            } else {
+                tlv.value
+            };
+            put_tlv(&mut rewritten, tlv.tag, value);
+        }
+
+        let envelope = Envelope {
+            kind: KIND_WINDOW_OPENED,
+            flags: 0,
+            body: body_of(&[(TAG_WINDOW_RECORD, &rewritten)]),
+        };
+        assert_eq!(
+            decode_control_message(&envelope),
+            Err(WireError::BadControlField {
+                field: "focused",
+                value: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn a_control_text_field_that_is_not_utf8_is_refused() {
+        let record = body_of(&[
+            (TAG_WINDOW_ID, &5u64.to_le_bytes()),
+            (TAG_WINDOW_TITLE, &[0xFF, 0xFE]),
+            (TAG_WINDOW_ROLE, &[0]),
+            (TAG_WINDOW_WIDTH, &100u32.to_le_bytes()),
+            (TAG_WINDOW_HEIGHT, &100u32.to_le_bytes()),
+            (TAG_WINDOW_FOCUSED, &[0]),
+            (TAG_WINDOW_FULLSCREEN, &[0]),
+            (TAG_WINDOW_PRIMARY, &[0]),
+            (TAG_WINDOW_SOURCES, &[1]),
+            (TAG_WINDOW_HAS_OVERLAYS, &[0]),
+        ]);
+        let envelope = Envelope {
+            kind: KIND_WINDOW_OPENED,
+            flags: 0,
+            body: body_of(&[(TAG_WINDOW_RECORD, &record)]),
+        };
+        assert_eq!(
+            decode_control_message(&envelope),
+            Err(WireError::BadControlText { field: "title" })
+        );
+    }
+
+    #[test]
+    fn a_stream_assignment_requires_a_nonzero_matching_stream() {
+        let zero = ControlMessage::StreamAssigned {
+            window: 7,
+            stream: 0,
+            descriptor: video_descriptor(9),
+        };
+        assert_eq!(encode_control_message(&zero), Err(WireError::ZeroStreamId));
+
+        let mismatched = ControlMessage::StreamAssigned {
+            window: 7,
+            stream: 5,
+            descriptor: video_descriptor(6),
+        };
+        assert_eq!(
+            encode_control_message(&mismatched),
+            Err(WireError::StreamAssignmentMismatch {
+                stream: 5,
+                descriptor: 6,
+            })
+        );
+    }
+
+    #[test]
+    fn a_primary_change_carries_a_window_only_when_it_has_one() {
+        let none = encoded(&ControlMessage::PrimaryChanged(None));
+        let tlvs = read_tlvs(&none.body).expect("body");
+        assert!(
+            find_tlv(&tlvs, TAG_PRIMARY_WINDOW).is_none(),
+            "an absent primary hint is an absent tag"
+        );
+
+        let some = encoded(&ControlMessage::PrimaryChanged(Some(11)));
+        let tlvs = read_tlvs(&some.body).expect("body");
+        assert_eq!(
+            find_tlv(&tlvs, TAG_PRIMARY_WINDOW),
+            Some(&11u64.to_le_bytes()[..])
+        );
+
+        // Decoding an absent tag is `None`, not window 0.
+        assert_eq!(
+            round_trip(&ControlMessage::PrimaryChanged(None)),
+            ControlMessage::PrimaryChanged(None)
+        );
+    }
+
+    #[test]
+    fn an_audio_layout_mask_names_layout_ids_not_bit_positions() {
+        assert_eq!(AUDIO_LAYOUT_STEREO, 1 << 1);
+        assert_eq!(AUDIO_LAYOUT_SURROUND_51, 1 << 2);
+        assert_eq!(AUDIO_LAYOUT_SURROUND_71, 1 << 3);
+        assert!(supports_audio_layout(AUDIO_LAYOUT_STEREO, 1));
+        assert!(supports_audio_layout(
+            AUDIO_LAYOUT_STEREO | AUDIO_LAYOUT_SURROUND_51,
+            2
+        ));
+        assert!(!supports_audio_layout(AUDIO_LAYOUT_STEREO, 3));
+        assert!(!supports_audio_layout(0, 1));
+
+        // Bit 0 would name layout id 0, which does not exist.
+        let broken = profile_with(|profile| profile.audio_layouts = 1);
+        assert_eq!(
+            encode_control_message(&ControlMessage::Hello {
+                version: WIRE_VERSION,
+                features: 0,
+                profile: broken,
+            }),
+            Err(WireError::BadControlField {
+                field: "audio_layouts",
+                value: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn a_nested_report_is_still_validated() {
+        let empty = body_of(&[(0x0240, &0u64.to_le_bytes())]);
+        let envelope = Envelope {
+            kind: KIND_RECEIVER_REPORT,
+            flags: 0,
+            body: body_of(&[(TAG_RECEIVER_REPORT, &empty)]),
+        };
+        assert_eq!(
+            decode_control_message(&envelope),
+            Err(WireError::EmptyReceiverReport)
+        );
+    }
+}

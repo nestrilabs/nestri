@@ -75,8 +75,8 @@ pub const KNOWN_FEATURES: FeatureSet = 0;
 //   0x0001..=0x00FF  envelope-level. Constrains how the whole message is
 //                    read, whatever its kind. `TAG_REQUIRED_FEATURES` is
 //                    0x0001.
-//   0x0100..=0x01FF  control message discriminators, where a message carries
-//                    a sub-type inside its body.
+//   0x0100..=0x01FF  control message discriminators: the envelope kinds of the
+//                    control messages, one per message type.
 //   0x0200..=0x021F  audio descriptor fields, read inside the audio
 //                    descriptor's own length-delimited TLV value.
 //   0x0220..=0x023F  video descriptor fields, read inside the video
@@ -418,8 +418,9 @@ mod tests {
     /// A tag no version of this wire defines. Anything the reader does not
     /// recognise must survive a round trip untouched.
     const UNKNOWN_TAG: u16 = 0xEE01;
-    /// A message type no version of this wire defines either.
-    const UNKNOWN_KIND: u16 = 0x0101;
+    /// A message type no version of this wire defines either. Chosen outside
+    /// every assigned block so it stays unknown as modules claim kinds.
+    const UNKNOWN_KIND: u16 = 0x7E01;
 
     fn body_of(entries: &[(u16, &[u8])]) -> Vec<u8> {
         let mut body = Vec::new();
