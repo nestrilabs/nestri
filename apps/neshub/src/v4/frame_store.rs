@@ -22,10 +22,8 @@
 //! is reading, so the store and each in-flight encode hold the same `Arc`; the
 //! image is freed when the last of them is done with it.
 
-// Nothing in the binary imports a compositor frame yet: Task 8 wires the host's
-// frame path and constructs the pool. Each item with no caller until then is
-// marked where it is defined, so an item that becomes dead for another reason
-// is still reported.
+// The store is what the host imports into and the encoders read; Task 8 wires
+// both sides, so these items have callers in the binary.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -171,6 +169,17 @@ impl<F: StoredFrame> CompositorFrameStore<F> {
     /// which is not an error — a close may arrive before any buffer did.
     pub fn remove(&self, window: WindowId) -> Option<Arc<F>> {
         self.lock().remove(&window).map(|(_, frame)| frame)
+    }
+
+    /// Forget every window's frame.
+    ///
+    /// Used when the compositor that produced them restarts: its window ids
+    /// and per-window sequences start again at 1, and a store that kept the
+    /// old session's sequences would reject every frame of the new one under
+    /// the `seq <=` rule. Dropping the entries frees each image as soon as the
+    /// last encode reading it is done.
+    pub fn clear(&self) {
+        self.lock().clear();
     }
 
     /// The frame for exactly `(window, seq)`, or `None`.

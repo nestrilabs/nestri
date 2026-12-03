@@ -475,9 +475,26 @@ mod tests {
         }
     }
 
+    /// These tests exercise the catalog and the request set, never a frame; an
+    /// importer that refuses everything keeps them off the GPU.
+    struct NoFrames;
+
+    impl crate::v4::host::FrameImporter<crate::v4::compositor_import::ImportedWindow> for NoFrames {
+        fn import(
+            &self,
+            _frame: &nesprotocol::v4::window_ipc::BufferFrame,
+            _fds: &[std::os::fd::OwnedFd],
+        ) -> Result<
+            Arc<crate::v4::compositor_import::ImportedWindow>,
+            crate::v4::compositor_import::ImportError,
+        > {
+            Err(crate::v4::compositor_import::ImportError::NoPlanes)
+        }
+    }
+
     fn catalog_host() -> V4Host {
         let store = Arc::new(crate::v4::frame_store::CompositorFrameStore::new());
-        V4Host::new_with_catalog(AnyWindowFactory, store, config())
+        V4Host::new_with_catalog(AnyWindowFactory, store, Box::new(NoFrames), config())
     }
 
     /// A command sink that pretends the layer is listening.
@@ -566,7 +583,7 @@ mod tests {
             .iter()
             .filter_map(|output| match output {
                 V4Output::Control { bytes, .. } => Some(decode(bytes)),
-                V4Output::Video { .. } | V4Output::Close { .. } | V4Output::Window(_) => None,
+                V4Output::Video { .. } | V4Output::Close { .. } | V4Output::WindowIpc(_) => None,
             })
             .collect()
     }
@@ -576,7 +593,7 @@ mod tests {
         outputs
             .iter()
             .filter_map(|output| match output {
-                V4Output::Window(message) => Some(message.clone()),
+                V4Output::WindowIpc(message) => Some(message.clone()),
                 _ => None,
             })
             .collect()
@@ -1075,16 +1092,6 @@ mod tests {
             vec![ControlMessage::WindowOpened(window(11))]
         );
         assert_eq!(host.window_count(), 1);
-    }
-
-    #[test]
-    fn a_window_frame_ack_is_forwarded_to_the_compositor() {
-        let mut host = catalog_host();
-        let outputs = host.handle(V4Event::WindowFrameAck { window: 7, seq: 42 });
-        assert_eq!(
-            window_messages(&outputs),
-            vec![WindowIpc::BufferAck { window: 7, seq: 42 }]
-        );
     }
 
     /// A connected `SOCK_SEQPACKET` socket, the way nescope dials the hub.

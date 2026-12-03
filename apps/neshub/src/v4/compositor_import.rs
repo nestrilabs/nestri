@@ -30,6 +30,7 @@
 //! info, and the driver is told the modifier rather than left to infer rows.
 
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::Arc;
 
 use nesprotocol::v4::ids::WindowId;
 use nesprotocol::v4::window_ipc::BufferFrame;
@@ -37,6 +38,8 @@ use pf_ash::vk;
 use pf_ash::vk::TaggedStructure;
 use pixelforge::Codec;
 use pixelforge::vulkan::VideoContext;
+
+use crate::v4::host::FrameImporter;
 
 /// `DRM_FORMAT_MOD_LINEAR`: rows one after another, `stride` bytes apart.
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
@@ -123,6 +126,33 @@ impl Drop for ImportedWindow {
             device.destroy_image(self.image, None);
             device.free_memory(self.memory, None);
         }
+    }
+}
+
+/// The process's compositor importer: one [`VideoContext`], one import path.
+///
+/// The host holds this behind its [`FrameImporter`] seam, so the frame path
+/// never handles Vulkan directly. The context is shared with the encoder pool:
+/// importing and encoding on the same device is what makes the handoff a
+/// `vk::Image` rather than a copy.
+pub struct CompositorImporter {
+    context: VideoContext,
+}
+
+impl CompositorImporter {
+    /// An importer that turns compositor buffers into images on `context`.
+    pub fn new(context: VideoContext) -> Self {
+        Self { context }
+    }
+}
+
+impl FrameImporter<ImportedWindow> for CompositorImporter {
+    fn import(
+        &self,
+        frame: &BufferFrame,
+        fds: &[OwnedFd],
+    ) -> Result<Arc<ImportedWindow>, ImportError> {
+        import_window_frame(&self.context, frame, fds).map(Arc::new)
     }
 }
 

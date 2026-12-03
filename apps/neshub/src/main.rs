@@ -17,17 +17,21 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::Parser;
 use iroh::endpoint::presets;
+use nessession::CapturedFrame;
 
 use crate::session::SessionManager;
 use crate::ticket::NestriTicket;
 use crate::v4::ALPN_V4;
 use crate::v4::capture::SYNTHETIC_WINDOW;
 use crate::v4::capture_loop::{CaptureLoop, DatagramCommands};
+use crate::v4::compositor_import::CompositorImporter;
 use crate::v4::encoded::{CaptureFormat, PreEncodedFactory};
+use crate::v4::frame_store::CompositorFrameStore;
 use crate::v4::host::{V4Event, V4Host, V4HostConfig, V4Server};
+use crate::v4::pixelforge_encoder::PixelforgeFactory;
 use crate::v4::window_ipc::{WindowIpcServer, peer_lost};
 use nesprotocol::v4::codec::CODEC_ID_H264;
-use nesprotocol::v4::window_ipc::MAX_WINDOW_IPC;
+use nesprotocol::v4::window_ipc::{MAX_WINDOW_IPC, WindowIpc};
 use nesprotocol::{ALPNS, Carrier};
 
 #[derive(Parser, Debug)]
@@ -43,6 +47,14 @@ struct Args {
     /// is untouched when this is absent.
     #[arg(long)]
     v4: bool,
+
+    /// Use the Plan 2A implicit-layer capture instead of the compositor catalog.
+    ///
+    /// Only meaningful with `--v4`. Kept for the 2A loopback and for a host
+    /// whose compositor cannot supply buffers; the default is the compositor
+    /// catalog, which is the path Plan 2B is built on.
+    #[arg(long)]
+    layer_capture: bool,
 
     /// The most pixelforge encoders the compositor path may hold at once.
     ///
@@ -111,7 +123,11 @@ struct Args {
     /// not a licence to send whatever the encoder defaults to, since that is
     /// precisely how every session came to offer 10 Mbps regardless of what the
     /// path could carry. Unset is reported, and a conservative ceiling is used.
-    #[arg(long, env = "NESTRI_MAX_BITRATE")]
+    #[arg(
+        long = "max-bitrate",
+        alias = "max-bitrate-kbps",
+        env = "NESTRI_MAX_BITRATE"
+    )]
     max_bitrate_kbps: Option<u32>,
 
     /// The PyroWave rate, in kbps, for a client that asks for PyroWave without
@@ -182,6 +198,32 @@ fn resolve_max_encoders(configured: usize) -> Result<usize> {
         );
     }
     Ok(configured)
+}
+
+/// The video bitrate ceiling placed on every compositor encoder.
+///
+/// Zero is not a ceiling, it is a stream that can never start: `PixelforgeFactory`
+/// refuses any profile whose negotiated rate is above it, so every subscription
+/// would fail with a limit the operator asked for. Refused here, where the
+/// setting is still a name in an argument.
+///
+/// Absent is reported and answered with the conservative default: nobody naming
+/// a ceiling is not a licence for the encoder's own default, which is how every
+/// session came to offer 10 Mbps regardless of the path.
+fn resolve_max_bitrate(configured: Option<u32>) -> Result<u32> {
+    match configured {
+        Some(0) => anyhow::bail!(
+            "--max-bitrate 0 would refuse every subscription; name a positive ceiling in kbit/s"
+        ),
+        Some(kbps) => Ok(kbps),
+        None => {
+            tracing::warn!(
+                ceiling_kbps = DEFAULT_MAX_BITRATE_KBPS,
+                "no video ceiling was configured; using the conservative default"
+            );
+            Ok(DEFAULT_MAX_BITRATE_KBPS)
+        }
+    }
 }
 
 /// Precedence for the socket `--v4` binds: the hub's setting, then the layer's
@@ -311,27 +353,54 @@ fn apply_relay(
 /// message and is logged, not a reason to stop reading; only a lost connection
 /// produces [`V4Event::CompositorGone`], after which the server accepts a fresh
 /// compositor and its catalog from scratch.
+///
+/// A `BufferFrame` travels as [`V4Event::CompositorFrame`] with its descriptors
+/// and a capture record; every other message carries no descriptors. The frame
+/// is not imported here: the host owns the import, the store and the ack
+/// ordering, and this task must not learn how a DMA-BUF becomes an image.
 async fn window_ipc_loop(server: Arc<WindowIpcServer>, events: tokio::sync::mpsc::Sender<V4Event>) {
     let mut buf = vec![0u8; MAX_WINDOW_IPC];
     loop {
         match server.recv(&mut buf).await {
-            Ok((message, fds)) => {
-                if !fds.is_empty() {
-                    // A frame is only ever sent after this hub asked for that
-                    // window. Nothing imports buffers yet, so a frame here is
-                    // either a stale request or a compositor bug; its plane
-                    // descriptors are closed by dropping them.
-                    tracing::debug!(
-                        kind = message.kind(),
-                        fds = fds.len(),
-                        "dropping descriptors on a window IPC message that carries none"
-                    );
-                    continue;
+            Ok((message, fds)) => match message {
+                WindowIpc::BufferFrame(frame) => {
+                    // The v4 wire has one clock: `sent_us` is when the host
+                    // observed the frame, and the client compares it with the
+                    // other timestamps this host sent.
+                    let captured = CapturedFrame {
+                        window: frame.window,
+                        seq: frame.seq,
+                        width: frame.width,
+                        height: frame.height,
+                        sent_us: now_us(),
+                        // The pixels are the imported image, not a byte array.
+                        bytes: Vec::new(),
+                    };
+                    let event = V4Event::CompositorFrame {
+                        frame,
+                        fds,
+                        captured,
+                    };
+                    if events.send(event).await.is_err() {
+                        return;
+                    }
                 }
-                if events.send(V4Event::Window(message)).await.is_err() {
-                    return;
+                message => {
+                    if !fds.is_empty() {
+                        // Only a frame owns descriptors. A stale request or a
+                        // compositor bug leaves them to be closed by dropping
+                        // them here.
+                        tracing::warn!(
+                            kind = message.kind(),
+                            fds = fds.len(),
+                            "dropping descriptors on a window IPC message that carries none"
+                        );
+                    }
+                    if events.send(V4Event::Window(message)).await.is_err() {
+                        return;
+                    }
                 }
-            }
+            },
             Err(error) if peer_lost(&error) => {
                 tracing::warn!("compositor window IPC disconnected: {error}; clearing the catalog");
                 if events.send(V4Event::CompositorGone).await.is_err() {
@@ -347,18 +416,151 @@ async fn window_ipc_loop(server: Arc<WindowIpcServer>, events: tokio::sync::mpsc
     }
 }
 
-/// Serve the Plan 2A v4 host.
+/// The host's clock for a compositor frame, in microseconds.
 ///
-/// One ALPN, one synthetic window, one client. The v2 stack is not started:
-/// the two modes share the endpoint type and nothing else, and running both
-/// listeners on one process would make "which client is this" ambiguous.
+/// The wire's `sent_us` is only compared with other values from this host, so
+/// a wall-clock epoch is enough; the client does not compare it across hosts.
+fn now_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_micros().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+/// Serve the v4 host on one ALPN.
+///
+/// The v2 stack is not started: the two modes share the endpoint type and
+/// nothing else, and running both listeners on one process would make "which
+/// client is this" ambiguous.
+///
+/// The default is the compositor catalog host — real windows, imported buffers,
+/// one encoder per session — because that is the path Plan 2B is built on.
+/// `--layer-capture` keeps the Plan 2A implicit-layer host for a host whose
+/// compositor cannot supply buffers and for the 2A loopback tests.
 async fn run_v4(args: Args) -> Result<()> {
-    // Checked before anything is bound: an encoder budget of zero is a
-    // configuration that can never serve a subscription.
+    // Checked before anything is bound: a zero budget and a zero ceiling are
+    // configurations that can never serve a subscription.
     let max_encoders = resolve_max_encoders(args.max_encoders)?;
+    let max_bitrate_kbps = resolve_max_bitrate(args.max_bitrate_kbps)?;
     tracing::info!(
         max_encoders,
+        ceiling_kbps = max_bitrate_kbps,
         "compositor encoder budget: one pixelforge encoder per client session"
+    );
+
+    if args.layer_capture {
+        tracing::warn!(
+            "--layer-capture: serving the Plan 2A synthetic window, not the compositor catalog"
+        );
+        return run_v4_layer(args, max_encoders).await;
+    }
+    run_v4_compositor(args, max_encoders, max_bitrate_kbps).await
+}
+
+/// Serve the compositor catalog: nescope's windows, imported buffers, and one
+/// pixelforge encoder per client session.
+///
+/// One `VideoContext` is the process's only one: the importer turns a
+/// committed DMA-BUF into an image on it, and the factory makes every encoder
+/// from it. That is what keeps the handoff a `vk::Image` instead of a copy.
+async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u32) -> Result<()> {
+    // H.264 in the reference configuration. A profile naming another codec is
+    // refused by the factory rather than attached to a stream this host cannot
+    // produce.
+    let codec_id = CODEC_ID_H264;
+    let context = pixelforge::VideoContextBuilder::new()
+        .app_name("neshub-v4-compositor")
+        .require_encode(pixelforge::Codec::H264)
+        .build()
+        .context("create the pixelforge Vulkan context for compositor capture")?;
+
+    let store: Arc<CompositorFrameStore> = Arc::new(CompositorFrameStore::new());
+    let factory = PixelforgeFactory::new(context.clone(), Arc::clone(&store), max_encoders)
+        .with_bitrate_ceiling_kbps(max_bitrate_kbps);
+    let importer = CompositorImporter::new(context);
+    // A catalog host's window and picture come from the compositor's records;
+    // only the pinned codec describes this host, and the factory enforces it.
+    let host = V4Host::new_with_catalog(
+        factory,
+        Arc::clone(&store),
+        Box::new(importer),
+        V4HostConfig {
+            window: 0,
+            width: 0,
+            height: 0,
+            fps: 0,
+            codec_id,
+        },
+    );
+
+    let (events, events_rx) = tokio::sync::mpsc::channel::<V4Event>(64);
+    // The compositor's catalog socket. A missing or unbindable path is not
+    // fatal — `neshub` serves an empty catalog and accepts a compositor later
+    // — but it is worth saying, because no window will ever be advertised.
+    let window_socket = args.window_ipc.clone();
+    let window = match WindowIpcServer::bind(&window_socket) {
+        Ok(server) => {
+            let server = Arc::new(server);
+            let reader = tokio::spawn(window_ipc_loop(Arc::clone(&server), events.clone()));
+            tracing::info!(
+                socket = %window_socket.display(),
+                "listening for the compositor catalog"
+            );
+            Some((server, reader))
+        }
+        Err(error) => {
+            tracing::warn!(
+                socket = %window_socket.display(),
+                "window IPC unavailable ({error}); serving an empty catalog"
+            );
+            None
+        }
+    };
+    // Held for the life of the host. The reader also holds a sender; this one
+    // keeps the channel open when the socket could not be bound, so the server
+    // still accepts clients into an (empty) catalog instead of exiting.
+    let _events = events;
+
+    let builder = iroh::Endpoint::builder(presets::N0)
+        .alpns(vec![ALPN_V4.to_vec()])
+        .transport_config(crate::dgram::media_transport_config());
+    let builder = apply_relay(builder, &args.relay)?;
+    let endpoint = builder.bind().await?;
+    let addr = endpoint.addr();
+    tracing::info!("v4 endpoint online: {}", addr.id.fmt_short());
+    tracing::info!(
+        "v4 ticket: {}",
+        NestriTicket::new(addr, ticket::generate_stream_name())
+    );
+
+    tracing::info!(
+        codec_id,
+        ceiling_kbps = max_bitrate_kbps,
+        max_encoders,
+        "v4 compositor host ready: catalog windows, one client, no FEC and no audio"
+    );
+    let server = V4Server::new(endpoint, host, events_rx);
+    let server = match &window {
+        Some((window, _)) => server.with_window_ipc(Arc::clone(window)),
+        None => server,
+    };
+    let outcome = server.run().await;
+
+    if let Some((_, reader)) = &window {
+        reader.abort();
+        let _ = std::fs::remove_file(&window_socket);
+    }
+    outcome
+}
+
+/// Serve the Plan 2A synthetic layer host.
+///
+/// Kept behind `--layer-capture`: one synthetic window, one client, frames
+/// encoded by `nescapture` before they reach this process.
+async fn run_v4_layer(args: Args, max_encoders: usize) -> Result<()> {
+    tracing::info!(
+        max_encoders,
+        "layer-capture host: the compositor encoder budget does not apply"
     );
 
     // The layer's IPC frames are H.264 in the reference 2A configuration. A
@@ -489,6 +691,12 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+
+    if args.layer_capture && !args.v4 {
+        tracing::warn!(
+            "--layer-capture has no effect without --v4; it only selects the v4 host's source"
+        );
+    }
 
     if args.v4 {
         return run_v4(args).await;
@@ -854,7 +1062,7 @@ async fn main() -> Result<()> {
 mod tests {
     use super::{
         DEFAULT_VIDEO_IPC, FALLBACK_PYRO_PACKET_BYTES, fill_pyrowave_packet_size,
-        resolve_max_encoders, resolve_v4_video_ipc,
+        resolve_max_bitrate, resolve_max_encoders, resolve_v4_video_ipc,
     };
     use std::path::PathBuf;
 
@@ -910,6 +1118,23 @@ mod tests {
         );
         assert_eq!(resolve_max_encoders(1).expect("one is a budget"), 1);
         assert_eq!(resolve_max_encoders(8).expect("eight is a budget"), 8);
+    }
+
+    /// A ceiling of zero would make the encoder factory refuse every profile;
+    /// it is refused before anything is bound, where the setting has a name.
+    #[test]
+    fn a_zero_bitrate_ceiling_is_refused() {
+        let err = resolve_max_bitrate(Some(0)).expect_err("zero is not a ceiling");
+        assert!(
+            err.to_string().contains("max-bitrate"),
+            "the failure names the setting: {err}"
+        );
+        assert_eq!(resolve_max_bitrate(Some(8_000)).expect("a ceiling"), 8_000);
+        assert_eq!(
+            resolve_max_bitrate(None).expect("the default stands in"),
+            super::DEFAULT_MAX_BITRATE_KBPS,
+            "nobody naming a ceiling gets the conservative default"
+        );
     }
 
     #[test]

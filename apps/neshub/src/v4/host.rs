@@ -1,24 +1,36 @@
-//! The v4 host: one synthetic window on one ALPN.
+//! The v4 host: a compositor catalog (or Plan 2A's synthetic layer window).
 //!
-//! Plan 2A is a single window over a single connection: the implicit layer
-//! captures one Vulkan surface, `neshub` advertises it as
-//! [`super::capture::SYNTHETIC_WINDOW`], and one client reaches it over
-//! [`ALPN_V4`]. This module is the seam between that connection and
-//! [`nessession::HostSession`].
+//! Plan 2A was a single window over a single connection: the implicit layer
+//! captured one Vulkan surface, `neshub` advertised it as
+//! [`super::capture::SYNTHETIC_WINDOW`], and one client reached it over
+//! [`ALPN_V4`]. Plan 2B keeps that host for its loopback tests and adds the
+//! production one: the compositor publishes a catalog over the window IPC, the
+//! host imports each requested window's committed buffer, and one pixelforge
+//! encoder per client session reads it.
 //!
-//! It deliberately owns no transport policy beyond framing. [`V4Host::handle`]
-//! turns one event into control envelopes and media datagrams; [`V4Server`]
-//! moves those bytes onto one iroh connection. That split is what makes the
-//! host testable without a socket: every decision is an input record and its
-//! outputs are bytes.
+//! This module is the seam between those connections and
+//! [`nessession::HostSession`]. It owns no transport policy beyond framing.
+//! [`V4Host::handle`] turns one event into control envelopes, media datagrams
+//! and window IPC messages; [`V4Server`] moves those bytes onto one iroh
+//! connection. That split is what makes the host testable without a socket:
+//! every decision is an input record and its outputs are bytes.
 //!
-//! The slot rule is the important one. A captured frame and the bytes it was
-//! encoded into arrive together as [`V4Event::Frame`]; both the publish into
-//! the window's [`EncodedSlot`] and the [`HostInput::Frame`] happen in one
-//! call, with no await between them. There is therefore no window in which a
-//! newer publish can be packetised under an older capture event's timestamp.
+//! # The slot rule and the ack rule
+//!
+//! A 2A captured frame and the bytes it was encoded into arrive together as
+//! [`V4Event::Frame`]; both the publish into the window's [`EncodedSlot`] and
+//! the [`HostInput::Frame`] happen in one call, with no await between them.
+//!
+//! A 2B frame arrives as [`V4Event::CompositorFrame`] with its descriptors.
+//! The host imports it into the [`CompositorFrameStore`] its encoders read,
+//! calls [`HostSession::handle`] in the same call, and only then emits
+//! [`WindowIpc::BufferAck`]. The ack is what releases nescope's held
+//! `wl_buffer`, so every path — including a failed import and a window with no
+//! subscriber — acknowledges; withholding one stalls that window's export
+//! forever.
 
 use std::collections::BTreeSet;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,7 +43,7 @@ use nesprotocol::v4::control::{
 use nesprotocol::v4::errors;
 use nesprotocol::v4::ids::{ClientId, WindowId};
 use nesprotocol::v4::media::MAX_MEDIA_DATAGRAM_BYTES;
-use nesprotocol::v4::window_ipc::WindowIpc;
+use nesprotocol::v4::window_ipc::{BufferFrame, WindowIpc};
 use nesprotocol::v4::wire::{
     CONTROL_FRAME_PREFIX_LEN, FLAG_REQUEST, control_frame_len, decode_envelope,
     encode_control_frame, encode_envelope,
@@ -39,8 +51,9 @@ use nesprotocol::v4::wire::{
 use nessession::{CapturedFrame, EncodedFrame, HostError, HostInput, HostOutput, HostSession};
 use tokio::sync::mpsc;
 
+use super::compositor_import::{ImportError, ImportedWindow};
 use super::encoded::{EncodedSlot, PreEncodedFactory};
-use super::frame_store::CompositorFrameStore;
+use super::frame_store::{CompositorFrameStore, StoredFrame};
 use super::window_ipc::WindowIpcServer;
 
 /// The one ALPN a Plan 2A connection speaks.
@@ -138,7 +151,7 @@ impl V4HostConfig {
 }
 
 /// One input to the v4 host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum V4Event {
     /// Envelope bytes from a client's reliable control stream.
     Control {
@@ -174,30 +187,41 @@ pub enum V4Event {
     Window(WindowIpc),
     /// The compositor's window IPC connection ended.
     ///
-    /// Not fatal: the mirror is cleared so no client is told about a catalog
-    /// that no longer has a producer, and the server accepts a fresh
-    /// connection when the compositor comes back.
+    /// Not fatal: the mirror and the frame store are cleared so no client is
+    /// told about a catalog that no longer has a producer, and the server
+    /// accepts a fresh connection when the compositor comes back.
     CompositorGone,
-    /// One imported compositor frame, already in the encoder's input layout.
+    /// One committed compositor buffer, with its descriptors and the capture
+    /// record to hand the sessions once it is imported.
     ///
-    /// Plan 2B1 Task 6 owns the import and encoding path; until it lands no
-    /// producer exists for this variant, and the host refuses to guess what
-    /// raw bytes would mean.
-    // `allow`: the producer is Task 6. Keeping the variant here fixes the seam
-    // now rather than making the later task renumber the event enum.
-    #[allow(dead_code)]
-    CompositorFrame(CapturedFrame),
-    /// Every subscribed encoder finished reading one exported frame.
-    ///
-    /// The ack's producer is the encoder worker in a later task; the forwarder
-    /// exists here so `BufferAck` has one code path to the compositor.
-    #[allow(dead_code)]
-    WindowFrameAck {
-        /// The window the frame showed.
-        window: WindowId,
-        /// The compositor's per-window frame sequence.
-        seq: u32,
+    /// The descriptors are the wire's list: one per plane, in order, then the
+    /// mandatory sync fd. The host imports them into the store its encoders
+    /// read, handles `captured` in the same task, and only then acknowledges
+    /// `(frame.window, frame.seq)`.
+    CompositorFrame {
+        /// The buffer and its geometry.
+        frame: BufferFrame,
+        /// The plane descriptors followed by the sync fd.
+        fds: Vec<OwnedFd>,
+        /// The capture record the sessions encode for this frame.
+        captured: CapturedFrame,
     },
+}
+
+/// Imports one compositor plane list into the frame a store holds.
+///
+/// Production is [`super::compositor_import::CompositorImporter`], which owns
+/// the process's [`pixelforge::vulkan::VideoContext`](pixelforge::vulkan::VideoContext);
+/// the host does not know how a DMA-BUF becomes an image. The seam is a trait
+/// so the frame path's ordering — import, store, encode, ack — is testable
+/// without a GPU.
+pub trait FrameImporter<F: StoredFrame> {
+    /// Import `frame`, whose descriptors are `fds` (planes in order, then the
+    /// sync fd).
+    ///
+    /// The returned frame is shared: the store and every encode reading it hold
+    /// the same `Arc`.
+    fn import(&self, frame: &BufferFrame, fds: &[OwnedFd]) -> Result<Arc<F>, ImportError>;
 }
 
 /// One output from the v4 host.
@@ -233,13 +257,13 @@ pub enum V4Output {
     /// One message for the compositor's window IPC, not for a client.
     ///
     /// `BufferRequest` when a client subscribes, `BufferCancel` when the last
-    /// subscription for a window ends, and `BufferAck` when an encoder has
+    /// subscription for a window ends, and `BufferAck` after the sessions have
     /// finished with an exported frame.
-    Window(WindowIpc),
+    WindowIpc(WindowIpc),
 }
 
 /// The host side of one v4 session: a catalog, sessions and the slot they read.
-pub struct V4Host {
+pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     host: HostSession,
     config: V4HostConfig,
     /// The layer's slot, for a Plan 2A host. A catalog host has none: its
@@ -264,10 +288,23 @@ pub struct V4Host {
     /// The same store the factory's encoders read, so a frame the host imports
     /// is the frame they encode. `None` for a 2A layer host: its frames are
     /// already encoded when they arrive, and there is nothing to import.
-    frame_store: Option<Arc<CompositorFrameStore>>,
+    frame_store: Option<Arc<CompositorFrameStore<F>>>,
+    /// How a committed buffer becomes the frame this host stores.
+    ///
+    /// `None` for a 2A layer host. A catalog host is built with one, so it
+    /// never has to guess what raw descriptors mean.
+    importer: Option<Box<dyn FrameImporter<F>>>,
+    /// Compositor frames whose import failed, since start.
+    import_failures: u64,
+    /// `(window, modifier)` pairs already reported at `warn`.
+    ///
+    /// An unsupported buffer fails on every frame; logging each one at warn
+    /// would bury the first and only actionable line. The count above keeps the
+    /// rate visible.
+    import_warned: BTreeSet<(WindowId, u64)>,
 }
 
-impl V4Host {
+impl V4Host<ImportedWindow> {
     /// A host offering one synthetic window.
     ///
     /// # Panics
@@ -328,12 +365,17 @@ impl V4Host {
             requested: BTreeSet::new(),
             compositor_windows: BTreeSet::new(),
             frame_store: None,
+            importer: None,
+            import_failures: 0,
+            import_warned: BTreeSet::new(),
         }
     }
+}
 
+impl<F: StoredFrame + 'static> V4Host<F> {
     /// A host whose catalog comes from the compositor, starting empty.
     ///
-    /// Plan 2A's [`Self::new`] advertises one synthetic window the layer
+    /// Plan 2A's [`V4Host::new`] advertises one synthetic window the layer
     /// captures. A 2B host has no such window: the compositor publishes the
     /// catalog over the window IPC, and until it does there is nothing to
     /// advertise. A missing compositor is therefore an empty catalog, not a
@@ -344,6 +386,11 @@ impl V4Host {
     /// makes "the frame the host imported" and "the frame an encoder read" the
     /// same object.
     ///
+    /// `importer` turns one committed buffer into the frame `store` holds.
+    /// Production is [`super::compositor_import::CompositorImporter`]; tests
+    /// use a stand-in so the import/store/encode/ack order is provable without
+    /// a GPU.
+    ///
     /// `config` still names the pinned codec; its window and picture describe
     /// the 2A layer slot and are unused here, because the compositor's records
     /// are the authority for every catalog field.
@@ -352,12 +399,10 @@ impl V4Host {
     ///
     /// When `config.codec_id` is zero. That is a construction bug: every frame
     /// would be dropped as a codec mismatch.
-    // `allow`: the catalog host is the 2B1 seam the import/encoder tasks build
-    // on; this task's binary still constructs the 2A host.
-    #[allow(dead_code)]
     pub fn new_with_catalog(
         factory: impl nessession::EncoderFactory + 'static,
-        store: Arc<CompositorFrameStore>,
+        store: Arc<CompositorFrameStore<F>>,
+        importer: Box<dyn FrameImporter<F>>,
         config: V4HostConfig,
     ) -> Self {
         assert_ne!(config.codec_id, 0, "codec id 0 names no codec");
@@ -373,6 +418,9 @@ impl V4Host {
             requested: BTreeSet::new(),
             compositor_windows: BTreeSet::new(),
             frame_store: Some(store),
+            importer: Some(importer),
+            import_failures: 0,
+            import_warned: BTreeSet::new(),
         }
     }
 
@@ -381,33 +429,37 @@ impl V4Host {
     /// The same `Arc` its factory's encoders read, so the frame path has one
     /// place to publish and the encoders have one place to look. `None` for a
     /// layer host, which imports nothing.
-    #[allow(dead_code)]
-    pub fn frame_store(&self) -> Option<&Arc<CompositorFrameStore>> {
+    #[allow(dead_code)] // Read by the frame-path tests and the capture broker.
+    pub fn frame_store(&self) -> Option<&Arc<CompositorFrameStore<F>>> {
         self.frame_store.as_ref()
     }
 
+    /// How many compositor frames failed to import, since start.
+    #[allow(dead_code)] // Read by the frame-path tests; the rate is logged there.
+    pub fn import_failures(&self) -> u64 {
+        self.import_failures
+    }
+
     /// How many windows the mirror holds.
-    // The mirror's read side is exercised by this module's tests and by the
-    // capture broker that arrives with the compositor import.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // The mirror's read side is exercised by the catalog tests.
     pub fn window_count(&self) -> usize {
         self.host.window_count()
     }
 
     /// One mirrored catalog entry.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // The mirror's read side is exercised by the catalog tests.
     pub fn window(&self, window: WindowId) -> Option<&WindowInfo> {
         self.host.window(window)
     }
 
     /// The windows the compositor has been asked for buffers of.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // Read by the request-set tests.
     pub fn requested_windows(&self) -> Vec<WindowId> {
         self.requested.iter().copied().collect()
     }
 
     /// How many encode sessions exist.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // Read by the catalog and frame-path tests.
     pub fn session_count(&self) -> usize {
         self.host.session_count()
     }
@@ -448,22 +500,194 @@ impl V4Host {
             }
             V4Event::Window(message) => self.on_window(message),
             V4Event::CompositorGone => self.on_compositor_gone(),
-            V4Event::CompositorFrame(frame) => {
-                // The compositor's frames are imported and encoded in Task 6.
-                // Until that exists there is no encoder that can take them, and
-                // pretending these bytes are a layer frame would send a client
-                // a picture it cannot decode.
-                tracing::warn!(
-                    window = frame.window,
-                    seq = frame.seq,
-                    "dropping a compositor frame: the import path is not wired yet"
+            V4Event::CompositorFrame {
+                frame,
+                fds,
+                captured,
+            } => self.on_compositor_frame(frame, fds, captured),
+        }
+    }
+
+    /// One committed compositor buffer.
+    ///
+    /// The order is the contract:
+    ///
+    /// 1. a buffer whose pixel size differs from the catalog updates the entry
+    ///    and broadcasts `WindowChanged` first, retiring the sessions that were
+    ///    negotiated for the old picture;
+    /// 2. a window with no subscriber is acknowledged without importing
+    ///    anything;
+    /// 3. otherwise the buffer is imported and published into the store, the
+    ///    capture is handed to [`HostSession`] in this same call, and the ack is
+    ///    emitted **after** that returns.
+    ///
+    /// Every path acknowledges, including a failed import: nescope holds the
+    /// renderer buffer that produced the frame until the ack arrives, so a
+    /// withheld ack stalls the compositor's export for that window forever.
+    fn on_compositor_frame(
+        &mut self,
+        frame: BufferFrame,
+        fds: Vec<OwnedFd>,
+        captured: CapturedFrame,
+    ) -> Vec<V4Output> {
+        let window = frame.window;
+        let seq = frame.seq;
+        let ack = V4Output::WindowIpc(WindowIpc::BufferAck { window, seq });
+
+        let Some(info) = self.host.window(window).cloned() else {
+            tracing::warn!(
+                window,
+                seq,
+                "acknowledging a compositor frame for a window the catalog does not hold"
+            );
+            return vec![ack];
+        };
+
+        let mut outputs = Vec::new();
+        // The catalog promises the buffer's pixel size, not the compositor's
+        // logical size: a HiDPI or scaled window commits more pixels than its
+        // logical geometry, and a client cannot negotiate a profile for the
+        // wrong one. The record is updated before the frame is handed to any
+        // session, so a client that reacts to `WindowChanged` subscribes at the
+        // size the next frame will be.
+        //
+        // The store is part of the same authority: an encoder was made for the
+        // picture the store held, so a buffer of another size retires it for
+        // the same reason. The stale frame is dropped too — leaving it would
+        // make the next subscription's profile check refuse against a picture
+        // no session will ever encode.
+        let stored = self
+            .frame_store
+            .as_ref()
+            .and_then(|store| store.picture(window));
+        let size_changed = info.width != frame.width
+            || info.height != frame.height
+            || stored.is_some_and(|picture| {
+                picture.width != frame.width || picture.height != frame.height
+            });
+        if size_changed {
+            if info.width != frame.width || info.height != frame.height {
+                let resized = WindowInfo {
+                    width: frame.width,
+                    height: frame.height,
+                    ..info
+                };
+                outputs.extend(
+                    self.host
+                        .window_changed(resized)
+                        .into_iter()
+                        .filter_map(encode_output),
                 );
-                Vec::new()
             }
-            V4Event::WindowFrameAck { window, seq } => {
-                vec![V4Output::Window(WindowIpc::BufferAck { window, seq })]
+            if let Some(store) = &self.frame_store {
+                store.remove(window);
+            }
+            let retired = self.host.retire_window(window);
+            tracing::info!(
+                window,
+                seq,
+                width = frame.width,
+                height = frame.height,
+                retired,
+                "catalog geometry follows the committed buffer; sessions for the old picture are retired"
+            );
+            // A retired session is not a subscriber: if that was the last one,
+            // the compositor should stop exporting this window until the client
+            // subscribes again at the new size.
+            outputs.extend(self.reconcile_requests());
+        }
+
+        // The capture record and the buffer must name the same frame: a
+        // mismatch would encode one picture under another's timestamp.
+        if captured.window != window || captured.seq != seq {
+            tracing::error!(
+                window,
+                seq,
+                captured_window = captured.window,
+                captured_seq = captured.seq,
+                "acknowledging a compositor frame whose capture record names another frame"
+            );
+            outputs.push(ack);
+            return outputs;
+        }
+
+        // Nobody is watching this window. There is no media to produce, and the
+        // compositor must still get its buffer back.
+        if !self
+            .host
+            .sessions()
+            .iter()
+            .any(|session| session.window == window)
+        {
+            tracing::debug!(window, seq, "acknowledging a frame with no subscriber");
+            outputs.push(ack);
+            return outputs;
+        }
+
+        let Some(store) = self.frame_store.as_ref() else {
+            tracing::error!(
+                window,
+                seq,
+                "dropping a compositor frame: this host has no frame store"
+            );
+            outputs.push(ack);
+            return outputs;
+        };
+        let Some(importer) = self.importer.as_ref() else {
+            tracing::error!(
+                window,
+                seq,
+                "dropping a compositor frame: this host has no importer"
+            );
+            self.import_failures += 1;
+            outputs.push(ack);
+            return outputs;
+        };
+
+        match importer.import(&frame, &fds) {
+            Ok(imported) => {
+                store.insert(imported);
+                tracing::debug!(window, seq, "imported a compositor frame");
+            }
+            Err(error) => {
+                self.import_failures += 1;
+                // One warning per window and modifier: an unsupported buffer
+                // fails on every frame, and the first line is the one that
+                // says why. The count keeps the rate visible.
+                if self.import_warned.insert((window, frame.modifier)) {
+                    tracing::warn!(
+                        window,
+                        seq,
+                        fourcc = format_args!("{:#010x}", frame.fourcc),
+                        modifier = format_args!("{:#018x}", frame.modifier),
+                        "compositor frame import failed; the window has no picture: {error}"
+                    );
+                } else {
+                    tracing::debug!(window, seq, "compositor frame import failed again: {error}");
+                }
+                outputs.push(ack);
+                return outputs;
             }
         }
+
+        // The encode happens here, in this task, between the insert above and
+        // the ack below. No await is possible, so no newer frame can replace
+        // this one under the session's timestamp.
+        let encoded: Vec<V4Output> = self
+            .host
+            .handle(HostInput::Frame(captured))
+            .into_iter()
+            .filter_map(encode_output)
+            .collect();
+        tracing::debug!(
+            window,
+            seq,
+            datagrams = encoded.len(),
+            "encoded a compositor frame for its sessions; acknowledging it"
+        );
+        outputs.extend(encoded);
+        outputs.push(ack);
+        outputs
     }
 
     /// One message from the compositor's window IPC.
@@ -541,6 +765,12 @@ impl V4Host {
                 // longer knows. Forget the request here instead.
                 self.requested.remove(&window);
                 self.compositor_windows.remove(&window);
+                // A frame left in the store belongs to an image nobody can
+                // subscribe to any more; releasing it with the catalog entry
+                // keeps a later window with the same id from reading it.
+                if let Some(store) = &self.frame_store {
+                    store.remove(window);
+                }
                 self.host.window_closed(window)
             }
             WindowIpc::Primary(window) => self.host.set_primary(window),
@@ -564,6 +794,14 @@ impl V4Host {
     /// retired by `window_closed`, and every client is told, so a client does
     /// not keep presenting a window whose producer is gone.
     fn on_compositor_gone(&mut self) -> Vec<V4Output> {
+        // Its window ids and sequences are restarted at 1 by the next
+        // compositor, and the store's `seq <=` rule would otherwise reject
+        // every frame of the new session under an id it saw before. Clearing
+        // here, before any new catalog is accepted, is what makes a restart
+        // indistinguishable from a first start.
+        if let Some(store) = &self.frame_store {
+            store.clear();
+        }
         let windows: Vec<WindowId> = std::mem::take(&mut self.compositor_windows)
             .into_iter()
             .collect();
@@ -613,10 +851,10 @@ impl V4Host {
             .collect();
         let mut outputs = Vec::new();
         for window in wanted.difference(&self.requested) {
-            outputs.push(V4Output::Window(WindowIpc::BufferRequest(*window)));
+            outputs.push(V4Output::WindowIpc(WindowIpc::BufferRequest(*window)));
         }
         for window in self.requested.difference(&wanted) {
-            outputs.push(V4Output::Window(WindowIpc::BufferCancel(*window)));
+            outputs.push(V4Output::WindowIpc(WindowIpc::BufferCancel(*window)));
         }
         self.requested = wanted;
         outputs
@@ -945,11 +1183,11 @@ async fn send_to_compositor(window: Option<&WindowIpcServer>, message: &WindowIp
 /// that stops reading its stream must not hold every later datagram behind an
 /// `await` that never completes. On timeout the session ends instead of
 /// pretending the write will finish.
-async fn write_outputs(
+async fn write_outputs<F: StoredFrame + 'static>(
     connection: &Connection,
     send: &mut SendStream,
     window: Option<&WindowIpcServer>,
-    host: &mut V4Host,
+    host: &mut V4Host<F>,
     outputs: Vec<V4Output>,
 ) -> Option<SessionEnd> {
     for output in outputs {
@@ -999,7 +1237,7 @@ async fn write_outputs(
             // A request or cancel for the compositor. It is not client traffic
             // and does not affect this connection: a compositor that is gone
             // drops the message, and the catalog-clearing path has already run.
-            V4Output::Window(message) => {
+            V4Output::WindowIpc(message) => {
                 if !send_to_compositor(window, &message).await {
                     host.window_message_undelivered(&message);
                 }
@@ -1060,9 +1298,9 @@ async fn accept_connections(endpoint: iroh::Endpoint, connections: mpsc::Sender<
 ///
 /// Every path out closes the connection — normally, or with the host's refusal
 /// code — so the caller can simply accept the next client.
-async fn serve(
+async fn serve<F: StoredFrame + 'static>(
     connection: &Connection,
-    host: &mut V4Host,
+    host: &mut V4Host<F>,
     events: &mut mpsc::Receiver<V4Event>,
     incoming: &mut mpsc::Receiver<Connection>,
     window: Option<&WindowIpcServer>,
@@ -1179,18 +1417,18 @@ async fn serve(
 }
 
 /// The v4 host endpoint: one active client at a time, and its datagrams.
-pub struct V4Server {
+pub struct V4Server<F: StoredFrame + 'static = ImportedWindow> {
     endpoint: iroh::Endpoint,
-    host: V4Host,
+    host: V4Host<F>,
     events: mpsc::Receiver<V4Event>,
     /// The compositor's window IPC, when one was bound. The host produces
     /// messages for it; the connection itself is not per client.
     window: Option<Arc<WindowIpcServer>>,
 }
 
-impl V4Server {
+impl<F: StoredFrame + 'static> V4Server<F> {
     /// A server for `endpoint`, feeding `events` into `host`.
-    pub fn new(endpoint: iroh::Endpoint, host: V4Host, events: mpsc::Receiver<V4Event>) -> Self {
+    pub fn new(endpoint: iroh::Endpoint, host: V4Host<F>, events: mpsc::Receiver<V4Event>) -> Self {
         Self {
             endpoint,
             host,
@@ -1243,7 +1481,7 @@ impl V4Server {
                     Some(event) => {
                         let outputs = host.handle(event);
                         for output in outputs {
-                            if let V4Output::Window(message) = output
+                            if let V4Output::WindowIpc(message) = output
                                 && !send_to_compositor(window.as_deref(), &message).await
                             {
                                 host.window_message_undelivered(&message);
@@ -1398,6 +1636,16 @@ mod tests {
         }
     }
 
+    /// The same negotiated profile at another picture size, for a client that
+    /// re-subscribes after a resize.
+    fn profile_at(width: u32, height: u32) -> ClientProfile {
+        ClientProfile {
+            width,
+            height,
+            ..profile()
+        }
+    }
+
     fn subscribe() -> ControlMessage {
         ControlMessage::Subscribe {
             window: WINDOW,
@@ -1503,7 +1751,7 @@ mod tests {
                     _ => None,
                 },
                 V4Output::Video { .. } => None,
-                V4Output::Window(_) => None,
+                V4Output::WindowIpc(_) => None,
                 V4Output::Close { code, .. } => {
                     panic!("a handshake must not close the connection (code {code:#04x})")
                 }
@@ -1614,7 +1862,7 @@ mod tests {
                     _ => None,
                 },
                 V4Output::Video { .. } => None,
-                V4Output::Window(_) => None,
+                V4Output::WindowIpc(_) => None,
                 V4Output::Close { code, .. } => {
                     panic!("a subscription must not close the connection (code {code:#04x})")
                 }
@@ -2261,10 +2509,25 @@ mod tests {
     /// imports nothing and has no store.
     #[test]
     fn the_host_and_its_factory_share_one_frame_store() {
+        struct NoFrames;
+
+        impl FrameImporter<ImportedWindow> for NoFrames {
+            fn import(
+                &self,
+                _frame: &BufferFrame,
+                _fds: &[OwnedFd],
+            ) -> Result<Arc<ImportedWindow>, ImportError> {
+                // This test never imports: it checks the store the host and
+                // factory share, not the frame path.
+                Err(ImportError::NoPlanes)
+            }
+        }
+
         let store: Arc<CompositorFrameStore> = Arc::new(CompositorFrameStore::new());
         let (commands, _seen) = RecordingCommands::new();
         let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, capture_format(), commands);
-        let catalog = V4Host::new_with_catalog(factory, Arc::clone(&store), config());
+        let catalog =
+            V4Host::new_with_catalog(factory, Arc::clone(&store), Box::new(NoFrames), config());
 
         let shared = catalog
             .frame_store()
@@ -2283,6 +2546,545 @@ mod tests {
         assert!(
             layer.frame_store().is_none(),
             "a layer host's frames are already encoded; it imports nothing"
+        );
+    }
+
+    // ── The compositor frame path ────────────────────────────────────────────
+    //
+    // A catalog host imports a committed buffer, publishes it into the store
+    // its encoders read, hands the capture to the session layer, and only then
+    // acknowledges the buffer. These tests run that path with a stand-in
+    // imported frame and encoder: the GPU is Task 6/7's seam, and the ordering
+    // is this module's.
+
+    use std::os::fd::OwnedFd;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use nesprotocol::v4::window_ipc::{BufferFrame, BufferPlane};
+    use nessession::{EncoderFactory, FrameEncoder};
+    use pf_ash::vk;
+
+    use crate::v4::compositor_import::{ImportError, ImportedWindow, drm_format};
+    use crate::v4::frame_store::StoredFrame;
+
+    /// One imported frame without a GPU behind it.
+    struct TestImage {
+        window: WindowId,
+        seq: u32,
+        width: u32,
+        height: u32,
+        /// Cleared when the image is freed, so a test can see the store
+        /// release a closed window's frame.
+        alive: Arc<AtomicBool>,
+    }
+
+    impl Drop for TestImage {
+        fn drop(&mut self) {
+            self.alive.store(false, Ordering::SeqCst);
+        }
+    }
+
+    impl StoredFrame for TestImage {
+        fn window(&self) -> WindowId {
+            self.window
+        }
+
+        fn seq(&self) -> u32 {
+            self.seq
+        }
+
+        fn width(&self) -> u32 {
+            self.width
+        }
+
+        fn height(&self) -> u32 {
+            self.height
+        }
+
+        fn format(&self) -> vk::Format {
+            vk::Format::B8G8R8A8_UNORM
+        }
+    }
+
+    #[derive(Default)]
+    struct ImportState {
+        fail: AtomicBool,
+        imports: AtomicUsize,
+        descriptors: AtomicUsize,
+        last_alive: Mutex<Option<Arc<AtomicBool>>>,
+    }
+
+    /// Stands in for `import_window_frame`: records the call and hands back a
+    /// frame the store can hold.
+    #[derive(Clone, Default)]
+    struct TestImporter {
+        state: Arc<ImportState>,
+    }
+
+    impl FrameImporter<TestImage> for TestImporter {
+        fn import(
+            &self,
+            frame: &BufferFrame,
+            fds: &[OwnedFd],
+        ) -> Result<Arc<TestImage>, ImportError> {
+            self.state.imports.fetch_add(1, Ordering::SeqCst);
+            self.state.descriptors.store(fds.len(), Ordering::SeqCst);
+            if self.state.fail.load(Ordering::SeqCst) {
+                return Err(ImportError::UnknownFourcc {
+                    fourcc: frame.fourcc,
+                });
+            }
+            let alive = Arc::new(AtomicBool::new(true));
+            *self.state.last_alive.lock().expect("unpoisoned") = Some(Arc::clone(&alive));
+            Ok(Arc::new(TestImage {
+                window: frame.window,
+                seq: frame.seq,
+                width: frame.width,
+                height: frame.height,
+                alive,
+            }))
+        }
+    }
+
+    /// An encoder that encodes exactly the frames its store holds, so a media
+    /// output proves the host inserted the frame before the session looked.
+    struct StoreEncoder {
+        store: Arc<CompositorFrameStore<TestImage>>,
+        window: WindowId,
+        encodes: Arc<AtomicUsize>,
+    }
+
+    impl FrameEncoder for StoreEncoder {
+        fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError> {
+            if frame.window != self.window
+                || self.store.get_matching(frame.window, frame.seq).is_none()
+            {
+                return Ok(Vec::new());
+            }
+            self.encodes.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![EncodedFrame {
+                data: vec![vec![0x11, 0x22, 0x33]],
+                keyframe: true,
+            }])
+        }
+
+        fn set_bitrate_kbps(&mut self, _kbps: u32) -> Result<(), EncodeError> {
+            Ok(())
+        }
+    }
+
+    struct StoreFactory {
+        store: Arc<CompositorFrameStore<TestImage>>,
+        encodes: Arc<AtomicUsize>,
+    }
+
+    impl EncoderFactory for StoreFactory {
+        fn create(
+            &mut self,
+            _profile: &ClientProfile,
+            window: WindowId,
+        ) -> Result<Box<dyn FrameEncoder>, EncodeError> {
+            Ok(Box::new(StoreEncoder {
+                store: Arc::clone(&self.store),
+                window,
+                encodes: Arc::clone(&self.encodes),
+            }))
+        }
+    }
+
+    struct FrameFixture {
+        host: V4Host<TestImage>,
+        store: Arc<CompositorFrameStore<TestImage>>,
+        importer: TestImporter,
+        encodes: Arc<AtomicUsize>,
+    }
+
+    fn frame_host() -> FrameFixture {
+        let store: Arc<CompositorFrameStore<TestImage>> = Arc::new(CompositorFrameStore::new());
+        let importer = TestImporter::default();
+        let encodes = Arc::new(AtomicUsize::new(0));
+        let factory = StoreFactory {
+            store: Arc::clone(&store),
+            encodes: Arc::clone(&encodes),
+        };
+        let host = V4Host::new_with_catalog(
+            factory,
+            Arc::clone(&store),
+            Box::new(importer.clone()),
+            V4HostConfig {
+                // Unused by a catalog host: its windows come from the
+                // compositor, not from this record.
+                window: 0,
+                width: 0,
+                height: 0,
+                fps: 0,
+                codec_id: CODEC_ID_H264,
+            },
+        );
+        FrameFixture {
+            host,
+            store,
+            importer,
+            encodes,
+        }
+    }
+
+    fn catalog_window(id: WindowId, width: u32, height: u32) -> WindowInfo {
+        WindowInfo {
+            id,
+            title: format!("window {id}"),
+            app_id: None,
+            role: WindowRole::Regular,
+            width,
+            height,
+            focused: false,
+            fullscreen: false,
+            primary: false,
+            sources: CaptureSources::COMPOSITOR,
+            has_overlays: false,
+        }
+    }
+
+    fn open(fixture: &mut FrameFixture, id: WindowId, width: u32, height: u32) {
+        fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::Opened(catalog_window(
+                id, width, height,
+            ))));
+    }
+
+    /// A handshaken client subscribed to `id`.
+    fn subscribe_client(fixture: &mut FrameFixture, id: WindowId) {
+        fixture.host.handle(control(envelope(&hello())));
+        let outputs = fixture
+            .host
+            .handle(control(envelope(&ControlMessage::Subscribe {
+                window: id,
+                profile: profile(),
+            })));
+        assert!(
+            outputs.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(decode(bytes), ControlMessage::StreamAssigned { window: assigned, .. } if assigned == id)
+            )),
+            "the subscription was assigned a stream"
+        );
+    }
+
+    fn buffer(window: WindowId, seq: u32, width: u32, height: u32) -> BufferFrame {
+        BufferFrame {
+            window,
+            seq,
+            width,
+            height,
+            fourcc: drm_format::ARGB8888,
+            modifier: 0,
+            planes: vec![BufferPlane {
+                offset: 0,
+                stride: width * 4,
+            }],
+        }
+    }
+
+    fn descriptors(planes: usize) -> Vec<OwnedFd> {
+        // The importer stand-in never reads them; they only have to be real
+        // descriptors so the event owns what the wire would have sent.
+        (0..=planes)
+            .map(|_| OwnedFd::from(std::fs::File::open("/dev/null").expect("a real descriptor")))
+            .collect()
+    }
+
+    fn composer_event(window: WindowId, seq: u32, width: u32, height: u32) -> V4Event {
+        V4Event::CompositorFrame {
+            frame: buffer(window, seq, width, height),
+            fds: descriptors(1),
+            captured: CapturedFrame {
+                window,
+                seq,
+                width,
+                height,
+                sent_us: 1_000_000 + u64::from(seq),
+                bytes: Vec::new(),
+            },
+        }
+    }
+
+    fn ack(window: WindowId, seq: u32) -> V4Output {
+        V4Output::WindowIpc(WindowIpc::BufferAck { window, seq })
+    }
+
+    fn videos(outputs: &[V4Output]) -> usize {
+        outputs
+            .iter()
+            .filter(|output| matches!(output, V4Output::Video { .. }))
+            .count()
+    }
+
+    /// The ack releases nescope's held `wl_buffer`, so it must be the last
+    /// thing the event produces: the session encoded before it was emitted.
+    #[test]
+    fn a_compositor_frame_is_encoded_and_acked_after_the_host_handles_it() {
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_client(&mut fixture, 1);
+
+        let outputs = fixture.host.handle(composer_event(1, 7, 1920, 1080));
+
+        assert_eq!(videos(&outputs), 1, "one subscriber produced one packet");
+        assert_eq!(
+            outputs.last(),
+            Some(&ack(1, 7)),
+            "the ack follows the session's media, never precedes it"
+        );
+        assert_eq!(
+            fixture.importer.state.imports.load(Ordering::SeqCst),
+            1,
+            "the buffer was imported once"
+        );
+        assert_eq!(
+            fixture.importer.state.descriptors.load(Ordering::SeqCst),
+            2,
+            "one plane descriptor plus the mandatory sync fd"
+        );
+        assert_eq!(
+            fixture.encodes.load(Ordering::SeqCst),
+            1,
+            "the encoder read the frame the host imported"
+        );
+    }
+
+    /// A failed import must still acknowledge: the ack, not the media, is what
+    /// lets the compositor release its held buffer.
+    #[test]
+    fn a_failed_import_produces_no_media_but_still_acks_the_buffer() {
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_client(&mut fixture, 1);
+        fixture.importer.state.fail.store(true, Ordering::SeqCst);
+
+        let outputs = fixture.host.handle(composer_event(1, 7, 1920, 1080));
+
+        assert_eq!(videos(&outputs), 0, "a failed import emits no media");
+        assert_eq!(outputs, vec![ack(1, 7)], "but the buffer is acknowledged");
+        assert_eq!(fixture.host.import_failures(), 1, "the failure is counted");
+        assert!(
+            fixture.store.get_matching(1, 7).is_none(),
+            "a failed import left nothing in the store"
+        );
+        assert_eq!(fixture.encodes.load(Ordering::SeqCst), 0);
+    }
+
+    /// The catalog promises the buffer's pixel size. A resize is broadcast
+    /// before the frame, and the session made for the old picture is retired so
+    /// the client can subscribe again at the new one.
+    #[test]
+    fn a_buffer_resize_updates_the_catalog_before_the_frame() {
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_client(&mut fixture, 1);
+        assert_eq!(fixture.host.session_count(), 1);
+        // The store holds a 1920x1080 picture from the current subscription.
+        let first = fixture.host.handle(composer_event(1, 1, 1920, 1080));
+        assert_eq!(videos(&first), 1);
+        assert!(fixture.store.get_matching(1, 1).is_some());
+
+        let outputs = fixture.host.handle(composer_event(1, 2, 1280, 720));
+
+        let V4Output::Control { bytes, .. } = &outputs[0] else {
+            panic!("the catalog change is the first thing the event produces");
+        };
+        match decode(bytes) {
+            ControlMessage::WindowChanged(info) => {
+                assert_eq!((info.width, info.height), (1280, 720));
+            }
+            other => panic!("expected WindowChanged, got {other:?}"),
+        }
+        assert_eq!(
+            fixture.host.window(1).map(|info| (info.width, info.height)),
+            Some((1280, 720)),
+            "the catalog carries the buffer's pixel size, not the logical size"
+        );
+        assert_eq!(
+            fixture.host.session_count(),
+            0,
+            "the profile negotiated against 1920x1080 is retired"
+        );
+        assert!(
+            outputs.contains(&V4Output::WindowIpc(WindowIpc::BufferCancel(1))),
+            "the retired session's request is cancelled"
+        );
+        assert!(fixture.host.requested_windows().is_empty());
+        assert_eq!(
+            outputs.last(),
+            Some(&ack(1, 2)),
+            "the resized buffer is acknowledged too"
+        );
+        assert_eq!(videos(&outputs), 0, "no session encodes the old profile");
+        assert!(
+            fixture.store.picture(1).is_none(),
+            "the old-picture frame is dropped so the next profile is checked against the new size"
+        );
+
+        // A client that re-subscribes at the new picture is accepted and the
+        // next frame encodes: the resize is not a dead end.
+        let again = fixture
+            .host
+            .handle(control(envelope(&ControlMessage::Subscribe {
+                window: 1,
+                profile: profile_at(1280, 720),
+            })));
+        assert!(
+            again.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(decode(bytes), ControlMessage::StreamAssigned { .. })
+            )),
+            "a subscription at the buffer's size is accepted"
+        );
+        let outputs = fixture.host.handle(composer_event(1, 3, 1280, 720));
+        assert_eq!(videos(&outputs), 1, "the new picture encodes");
+        assert_eq!(outputs.last(), Some(&ack(1, 3)));
+    }
+
+    #[test]
+    fn subscribing_to_a_window_with_no_source_is_refused() {
+        let mut fixture = frame_host();
+        fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+                sources: CaptureSources::NONE,
+                ..catalog_window(9, 1280, 720)
+            })));
+        fixture.host.handle(control(envelope(&hello())));
+
+        let outputs = fixture
+            .host
+            .handle(control(envelope(&ControlMessage::Subscribe {
+                window: 9,
+                profile: profile(),
+            })));
+
+        assert_eq!(
+            outputs
+                .iter()
+                .filter_map(|output| match output {
+                    V4Output::Control { bytes, .. } => match decode(bytes) {
+                        ControlMessage::Error { code, .. } => Some(code),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![errors::CAPTURE_UNAVAILABLE],
+            "a source-less window is a typed refusal, not a frameless session"
+        );
+        assert_eq!(fixture.host.session_count(), 0);
+        assert!(fixture.host.requested_windows().is_empty());
+    }
+
+    #[test]
+    fn a_subscribe_requests_the_window_and_the_last_unsubscribe_cancels_it() {
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_client(&mut fixture, 1);
+        assert_eq!(fixture.host.requested_windows(), vec![1]);
+
+        let outputs = fixture
+            .host
+            .handle(control(envelope(&ControlMessage::Unsubscribe {
+                window: 1,
+            })));
+
+        assert!(
+            outputs.contains(&V4Output::WindowIpc(WindowIpc::BufferCancel(1))),
+            "the last subscriber leaving cancels the window"
+        );
+        assert!(fixture.host.requested_windows().is_empty());
+    }
+
+    /// Closing a window retires its sessions and frees the image the store
+    /// held for it, so a later window with the same id starts clean.
+    #[test]
+    fn a_closed_window_retires_its_sessions_and_releases_its_frame() {
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_client(&mut fixture, 1);
+        fixture.host.handle(composer_event(1, 3, 1920, 1080));
+        let alive = fixture
+            .importer
+            .state
+            .last_alive
+            .lock()
+            .expect("unpoisoned")
+            .clone()
+            .expect("the frame was imported");
+        assert_eq!(fixture.host.session_count(), 1);
+
+        let outputs = fixture.host.handle(V4Event::Window(WindowIpc::Closed(1)));
+
+        assert!(
+            outputs.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(decode(bytes), ControlMessage::WindowClosed(1))
+            )),
+            "the close is broadcast"
+        );
+        assert_eq!(fixture.host.session_count(), 0, "its session is retired");
+        assert_eq!(fixture.host.window_count(), 0);
+        assert!(
+            fixture.store.get_matching(1, 3).is_none(),
+            "the store released the closed window's frame"
+        );
+        assert!(!alive.load(Ordering::SeqCst), "the image was freed");
+    }
+
+    /// nescope restarts window ids and sequences at 1. A store that kept the
+    /// previous session's sequence would refuse every frame of the new one.
+    #[test]
+    fn a_compositor_restart_starts_from_a_clean_frame_store() {
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_client(&mut fixture, 1);
+        fixture.host.handle(composer_event(1, 5, 1920, 1080));
+        assert!(fixture.store.get_matching(1, 5).is_some());
+
+        fixture.host.handle(V4Event::CompositorGone);
+        assert!(
+            fixture.store.get_matching(1, 5).is_none(),
+            "the dead session's frames are gone"
+        );
+        assert_eq!(fixture.host.window_count(), 0);
+        assert_eq!(fixture.host.session_count(), 0);
+
+        // A fresh compositor publishes the same id and starts at sequence 1.
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_client(&mut fixture, 1);
+        let outputs = fixture.host.handle(composer_event(1, 1, 1920, 1080));
+
+        assert_eq!(videos(&outputs), 1, "the restarted sequence encodes");
+        assert_eq!(outputs.last(), Some(&ack(1, 1)));
+        assert!(
+            fixture.store.get_matching(1, 1).is_some(),
+            "sequence 1 of the new session is the newest frame"
+        );
+    }
+
+    /// With nobody subscribed there is nothing to import, but the buffer still
+    /// has to be released.
+    #[test]
+    fn a_frame_with_no_subscriber_is_acked_without_being_imported() {
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+
+        let outputs = fixture.host.handle(composer_event(1, 2, 1920, 1080));
+
+        assert_eq!(outputs, vec![ack(1, 2)]);
+        assert_eq!(
+            fixture.importer.state.imports.load(Ordering::SeqCst),
+            0,
+            "an unsubscribed frame costs no import"
         );
     }
 
