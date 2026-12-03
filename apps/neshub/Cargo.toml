@@ -21,6 +21,14 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+thiserror.workspace = true
+
+# The compositor path imports a window's DMA-BUF as a Vulkan image and hands it
+# to a pixelforge encoder. `pf-ash` is the ash pixelforge links against; `ash`
+# from this workspace is a different crate and its `vk` types are not
+# interchangeable with pixelforge's.
+pixelforge.workspace = true
+pf-ash.workspace = true
 
 bytes = "1"
 base64 = "0.22"
@@ -38,3 +46,5 @@ nesclient = { path = "../../crates/nesclient" }
 # client's own `FrameAssembler`, so the split and the reassembly seam are
 # tested against each other rather than against a test copy.
 nesvideo = { path = "../nesvideo" }
+# The hardware-gated compositor-import test blocks on one encode future.
+pollster.workspace = true

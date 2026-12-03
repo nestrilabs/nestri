@@ -69,7 +69,11 @@ mdns-sd = "0.21"
 cpal = "0.18"
 opus-decoder = "0.1"
 bytes = "1"
-pixelforge = { git = "https://github.com/hgaiser/pixelforge.git", rev = "b5c20ff981a35901bc40b690dd7b570b55a01182" }
+# `dmabuf` turns on the external-memory and DRM-format-modifier extensions the
+# composer import needs. Without it a `VideoContext` never enables
+# `VK_EXT_external_memory_dma_buf` or `VK_EXT_image_drm_format_modifier`, and an
+# imported window image cannot be created at all.
+pixelforge = { git = "https://github.com/hgaiser/pixelforge.git", rev = "b5c20ff981a35901bc40b690dd7b570b55a01182", features = ["dmabuf"] }
 cros-codecs = { git = "https://github.com/nestrilabs/cros-codecs.git", rev = "4fdeeb8a9c8c557d4c030253f6788bff25486473", features = ["vaapi"] }
 nesprotocol = { path = "crates/nesprotocol" }
 nespyro = { path = "crates/nespyro" }
