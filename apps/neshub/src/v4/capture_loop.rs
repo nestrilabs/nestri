@@ -22,9 +22,10 @@
 //! command datagrams the v2 stack sends, so the encoder understands both.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use nesprotocol::v4::codec::{CODEC_ID_AV1, CODEC_ID_H264, CODEC_ID_H265};
-use nesprotocol::v4::media::MEDIA_HEADER_LEN;
+use nesprotocol::v4::media::MAX_MEDIA_PAYLOAD;
 use nesprotocol::{MSG_ENCODE_SETTINGS, MSG_IDR_REQUEST, encode_bitrate_only};
 use nessession::{CapturedFrame, EncodeError, EncodedFrame};
 use tokio::net::UnixDatagram;
@@ -34,22 +35,17 @@ use super::capture::parse_capture;
 use super::encoded::CaptureCommands;
 use super::host::V4Event;
 
-/// The largest payload one media datagram may carry.
-///
-/// A v4 media datagram is a [`MEDIA_HEADER_LEN`]-byte fixed header and a
-/// payload, and the path MTU this slice sizes for is the QUIC minimum of 1200
-/// bytes. Plan 2A has no FEC, so no extension or repair prefix is subtracted:
-/// with FEC the sender would have to leave room for both.
-pub const MAX_PAYLOAD: usize = 1200 - MEDIA_HEADER_LEN;
-
 /// The IPC's encoded frame, cut into one payload per media datagram.
 ///
 /// `packetise` sends one datagram per element and never fragments, so this is
-/// the only place a frame is cut. A payload of exactly [`MAX_PAYLOAD`] bytes
-/// plus a media header is exactly one MTU; splitting below it would cost
-/// packets for nothing.
+/// the only place a frame is cut. The size is the wire's
+/// [`MAX_MEDIA_PAYLOAD`] — [`nesprotocol::v4::media::MAX_MEDIA_DATAGRAM_BYTES`]
+/// less the media header — and not `MTU - header`: QUIC's initial 1200-byte
+/// path MTU carries only about 1162 bytes of datagram payload, so a 1200-byte
+/// datagram is refused with `TooLarge` until path MTU discovery finds more
+/// room.
 fn split_payload(data: &[u8]) -> Vec<Vec<u8>> {
-    data.chunks(MAX_PAYLOAD).map(<[u8]>::to_vec).collect()
+    data.chunks(MAX_MEDIA_PAYLOAD).map(<[u8]>::to_vec).collect()
 }
 
 /// Turns layer IPC datagrams into the events the host consumes.
@@ -203,10 +199,13 @@ impl CaptureLoop {
 
     /// Read the layer's socket until it is gone.
     ///
+    /// Binding and reading only: the codec pin is the caller's check
+    /// ([`CaptureLoop::startup_check`]), so the loop itself never reads the
+    /// environment and a test can run it without one.
+    ///
     /// Ends `Ok` when the host stops receiving: there is no one left to send
     /// to, which is a normal shutdown, not a failure.
     pub async fn run(mut self) -> anyhow::Result<()> {
-        self.startup_check()?;
         let socket = bind_video_socket(&self.video_ipc).map_err(|error| {
             anyhow::anyhow!(
                 "bind the layer video socket {}: {error}",
@@ -275,6 +274,21 @@ fn bind_video_socket(path: &Path) -> std::io::Result<UnixDatagram> {
     Ok(socket)
 }
 
+/// How many times one keyframe request is tried before it is reported.
+///
+/// A subscribe makes its session ask for a keyframe immediately, and a failure
+/// there refuses the subscription outright (`ENCODER_REFUSED`). The layer binds
+/// its command socket when it starts, which can be a moment after the hub
+/// accepts a client that was already waiting, so the first attempt of a session
+/// can race that bind. Three tries over ~250 ms covers the race.
+const COMMAND_ATTEMPTS: u32 = 3;
+
+/// The wait between keyframe-request attempts.
+///
+/// Bounded on purpose: the trait is called from the host loop, so the whole
+/// retry costs 250 ms at worst and only when the layer is not answering at all.
+const COMMAND_RETRY_DELAY: Duration = Duration::from_millis(125);
+
 /// The layer's command socket: the host's one way to ask the encoder anything.
 ///
 /// Sends the same datagrams the v2 stack sends, because the far end is the same
@@ -302,26 +316,59 @@ impl DatagramCommands {
         })
     }
 
-    fn send(&self, bytes: &[u8]) -> Result<(), EncodeError> {
-        self.socket
-            .send_to(bytes, &self.path)
-            .map(|_| ())
-            .map_err(|error| EncodeError::Failed {
-                reason: format!(
-                    "could not send a layer command to {}: {error}",
-                    self.path.display()
-                ),
-            })
+    /// Send `bytes`, up to `attempts` times, sleeping between attempts.
+    ///
+    /// The sleep is the only blocking part and it is bounded by
+    /// `attempts * COMMAND_RETRY_DELAY`; there is no wait on the peer itself,
+    /// because the socket is non-blocking. A final failure names the path, so a
+    /// layer that never bound its socket is one log line away from being
+    /// obvious.
+    fn send(&self, bytes: &[u8], attempts: u32) -> Result<(), EncodeError> {
+        let mut error = None;
+        for attempt in 1..=attempts {
+            match self.socket.send_to(bytes, &self.path) {
+                Ok(_) => return Ok(()),
+                Err(failed) => {
+                    error = Some(failed);
+                    if attempt < attempts {
+                        std::thread::sleep(COMMAND_RETRY_DELAY);
+                    }
+                }
+            }
+        }
+        let error = error.expect("at least one attempt runs");
+        tracing::warn!(
+            path = %self.path.display(),
+            attempts,
+            %error,
+            "the layer did not take a command; the encoder cannot be told about it"
+        );
+        Err(EncodeError::Failed {
+            reason: format!(
+                "could not send a layer command to {} after {attempts} attempt(s): {error}",
+                self.path.display()
+            ),
+        })
     }
 }
 
 impl CaptureCommands for DatagramCommands {
+    /// Ask for a keyframe, retrying briefly.
+    ///
+    /// A subscribe refuses the subscription when this fails, so a layer whose
+    /// command socket appears a moment late would cost the client its stream
+    /// for no reason. Retried, not queued: the request is a datagram the layer
+    /// either got or did not.
     fn request_keyframe(&self) -> Result<(), EncodeError> {
         // Exactly one byte: `nescapture` matches `Ok(1) if buf[0] ==
         // MSG_IDR_REQUEST` and ignores anything longer.
-        self.send(&[MSG_IDR_REQUEST])
+        self.send(&[MSG_IDR_REQUEST], COMMAND_ATTEMPTS)
     }
 
+    /// Set the encoder's bitrate target, once.
+    ///
+    /// Not retried: the rate controller asks again on its next sample, so a
+    /// retry here would only stall a media loop that has work to do.
     fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError> {
         // The v2 six-byte payload, not a seven-byte one: the absent depth byte
         // is what tells the layer this is a bitrate change and not a possible
@@ -329,7 +376,7 @@ impl CaptureCommands for DatagramCommands {
         let mut command = Vec::with_capacity(1 + 6);
         command.push(MSG_ENCODE_SETTINGS);
         encode_bitrate_only(&mut command, kbps);
-        self.send(&command)
+        self.send(&command, 1)
     }
 }
 
@@ -372,6 +419,7 @@ mod tests {
 
     use nesprotocol::v4::codec::CODEC_ID_H264;
     use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile};
+    use nesprotocol::v4::media::{MAX_MEDIA_DATAGRAM_BYTES, MEDIA_HEADER_LEN};
     use nesprotocol::{CODEC_AV1, CODEC_H264, FLAG_KEYFRAME};
     use nessession::EncoderFactory;
 
@@ -463,7 +511,7 @@ mod tests {
     #[test]
     fn a_capture_datagram_publishes_a_keyframe_to_the_slot() {
         let mut ingest = CaptureIngest::new(CODEC_ID_H264);
-        let payload = vec![0xA5u8; MAX_PAYLOAD + 10];
+        let payload = vec![0xA5u8; MAX_MEDIA_PAYLOAD + 10];
         let datagram = ipc_frame(CODEC_H264, FLAG_KEYFRAME, 40, &payload);
 
         let event = ingest
@@ -519,30 +567,38 @@ mod tests {
     #[test]
     fn a_multi_mtu_capture_is_split_into_bounded_payloads() {
         assert_eq!(
-            MAX_PAYLOAD, 1176,
-            "1200 bytes of path MTU less a media header"
+            MAX_MEDIA_DATAGRAM_BYTES, 1150,
+            "the budget is below QUIC's initial 1200-byte path MTU"
         );
-        assert_eq!(MAX_PAYLOAD, 1200 - MEDIA_HEADER_LEN);
+        assert_eq!(
+            MAX_MEDIA_PAYLOAD, 1126,
+            "1150 less the 24-byte media header"
+        );
+        assert_eq!(
+            MAX_MEDIA_PAYLOAD + MEDIA_HEADER_LEN,
+            MAX_MEDIA_DATAGRAM_BYTES,
+            "a full payload plus the header is exactly one budget"
+        );
 
         let mut ingest = CaptureIngest::new(CODEC_ID_H264);
-        let payload: Vec<u8> = (0..(2 * MAX_PAYLOAD + 148))
-            .map(|i| (i % 251) as u8)
-            .collect();
+        let payload: Vec<u8> = (0..2500).map(|i| (i % 251) as u8).collect();
         let datagram = ipc_frame(CODEC_H264, 0, 1, &payload);
 
         let Some(V4Event::Frame { encoded, .. }) = ingest.ingest(&datagram) else {
             panic!("a delta of three payloads is ingested");
         };
 
-        assert_eq!(encoded.data.len(), 3, "1176 + 1176 + 148");
-        assert_eq!(encoded.data[0].len(), MAX_PAYLOAD);
-        assert_eq!(encoded.data[2].len(), 148);
+        assert_eq!(encoded.data.len(), 3, "1126 + 1126 + 248");
+        assert_eq!(encoded.data[0].len(), MAX_MEDIA_PAYLOAD);
+        assert_eq!(encoded.data[1].len(), MAX_MEDIA_PAYLOAD);
+        assert_eq!(encoded.data[2].len(), 248);
         for chunk in &encoded.data {
             assert!(!chunk.is_empty(), "no empty payload is ever sent");
             assert!(
-                chunk.len() <= MAX_PAYLOAD,
-                "payload of {} bytes exceeds one datagram",
-                chunk.len()
+                chunk.len() + MEDIA_HEADER_LEN <= MAX_MEDIA_DATAGRAM_BYTES,
+                "a {} byte payload makes a {} byte datagram, over the {MAX_MEDIA_DATAGRAM_BYTES} budget",
+                chunk.len(),
+                chunk.len() + MEDIA_HEADER_LEN
             );
         }
         assert_eq!(
@@ -584,6 +640,86 @@ mod tests {
             sink.recv(),
             vec![MSG_IDR_REQUEST],
             "one byte: the only shape the layer's listener matches"
+        );
+    }
+
+    /// A subscribe that cannot be told to key is refused, and the layer binds
+    /// its command socket when it starts. So a request that arrives a moment
+    /// early is retried, not turned into a lost subscription.
+    #[test]
+    fn a_keyframe_request_retries_until_the_layer_binds_its_socket() {
+        let path =
+            std::env::temp_dir().join(format!("neshub-v4-late-cmd-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let layer = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                // The layer is still starting when the client subscribes.
+                std::thread::sleep(Duration::from_millis(60));
+                let socket = std::os::unix::net::UnixDatagram::bind(&path).expect("bind late");
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("a read timeout");
+                let mut buf = [0u8; 256];
+                let n = socket.recv(&mut buf).expect("the retried request arrives");
+                buf[..n].to_vec()
+            })
+        };
+
+        let commands = DatagramCommands::new(&path).expect("an unbound command socket");
+        commands
+            .request_keyframe()
+            .expect("the later attempt lands once the layer is up");
+
+        assert_eq!(
+            layer.join().expect("the layer thread finishes"),
+            vec![MSG_IDR_REQUEST],
+            "the retry delivers the same one-byte request, once"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// When the layer never appears, the failure is reported and it names the
+    /// socket, so "connected but stuck" has a cause in the log. It is bounded:
+    /// the retry is a handful of milliseconds, not a wait on the peer.
+    #[test]
+    fn a_keyframe_request_with_no_layer_socket_is_reported_with_the_path() {
+        let path =
+            std::env::temp_dir().join(format!("neshub-v4-nocmd-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let commands = DatagramCommands::new(&path).expect("an unbound command socket");
+
+        let started = std::time::Instant::now();
+        let error = commands
+            .request_keyframe()
+            .expect_err("no layer socket, no delivery");
+        let elapsed = started.elapsed();
+
+        let EncodeError::Failed { reason } = error else {
+            panic!("a missing layer socket is a failed command, not a refusal");
+        };
+        assert!(
+            reason.contains(&path.display().to_string()),
+            "the failure names the socket it could not reach: {reason}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "the request was retried before giving up: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the retry is bounded, not a wait on the peer: {elapsed:?}"
+        );
+
+        // A bitrate command is not retried: the controller asks again on its
+        // next sample, and stalling the media loop would buy nothing.
+        let started = std::time::Instant::now();
+        assert!(commands.set_bitrate_kbps(4_500).is_err());
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "a bitrate command is one attempt: {:?}",
+            started.elapsed()
         );
     }
 
@@ -723,6 +859,9 @@ mod tests {
 
     /// The loop's socket is real, so the test drives one datagram through the
     /// socket and out the event channel — the whole seam, not just the parser.
+    ///
+    /// No `startup_check` here: the codec pin is `main`'s job precisely so this
+    /// test does not depend on whatever `NESCAPTURE_CODEC` the environment has.
     #[tokio::test]
     async fn a_capture_loop_reads_the_socket_and_forwards_a_frame_event() {
         let dir = std::env::temp_dir();
@@ -731,9 +870,6 @@ mod tests {
 
         let (events, mut events_rx) = mpsc::channel(8);
         let capture = CaptureLoop::new(path.clone(), CODEC_ID_H264, events);
-        capture
-            .startup_check()
-            .expect("H.264 is what this host expects");
         let task = tokio::spawn(capture.run());
 
         // The loop binds as it starts; the sender is what the layer is.

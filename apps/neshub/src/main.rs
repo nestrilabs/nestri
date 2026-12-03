@@ -42,13 +42,14 @@ struct Args {
     #[arg(long)]
     v4: bool,
 
-    /// Path for the video IPC socket (nescapture → neshub)
-    #[arg(
-        long,
-        env = "NESTRI_VIDEO_IPC",
-        default_value = "/tmp/nestri-video.sock"
-    )]
-    video_ipc: PathBuf,
+    /// Path for the video IPC socket (nescapture → neshub).
+    ///
+    /// An explicit flag (or `NESTRI_VIDEO_IPC`) wins. When neither is given,
+    /// `--v4` falls back to `NESCAPTURE_IPC_PATH` — the path the layer itself
+    /// dials — and then to `/tmp/nestri-video.sock`. The help says so because
+    /// the default is resolved after parsing, not filled in by clap.
+    #[arg(long, env = "NESTRI_VIDEO_IPC")]
+    video_ipc: Option<PathBuf>,
 
     /// Path for the audio IPC socket (neswire → neshub)
     #[arg(
@@ -136,6 +137,49 @@ struct Args {
 /// 10 Mbps into a path carrying under three, because no number had ever been
 /// chosen and the encoder's own default stood in for one.
 const DEFAULT_MAX_BITRATE_KBPS: u32 = 4_000;
+
+/// The video socket when neither the hub nor the layer was configured.
+const DEFAULT_VIDEO_IPC: &str = "/tmp/nestri-video.sock";
+
+/// Precedence for the socket `--v4` binds: the hub's setting, then the layer's
+/// own `NESCAPTURE_IPC_PATH`, then the tagged default.
+///
+/// A person or supervisor that named a path means it, so it outranks the
+/// layer's environment. The layer's setting still beats the default, because
+/// `nescapture` dials it: binding anything else sends every frame to a socket
+/// nobody reads. Split out as a free function so the order can be tested
+/// without writing process-wide environment variables from a parallel test.
+fn resolve_v4_video_ipc(
+    configured: Option<PathBuf>,
+    layer_setting: Option<PathBuf>,
+) -> (PathBuf, &'static str) {
+    match (configured, layer_setting) {
+        (Some(path), _) => (path, "--video-ipc/NESTRI_VIDEO_IPC"),
+        (None, Some(path)) => (path, "NESCAPTURE_IPC_PATH"),
+        (None, None) => (PathBuf::from(DEFAULT_VIDEO_IPC), "default"),
+    }
+}
+
+impl Args {
+    /// The v2 stack's video socket: the hub's own setting, or the default.
+    ///
+    /// The v2 path never consulted the layer's environment and still does not;
+    /// only `--v4` resolves a fallback, where the layer's own setting is the
+    /// one that decides whether frames arrive at all.
+    fn video_ipc(&self) -> PathBuf {
+        self.video_ipc
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_VIDEO_IPC))
+    }
+
+    /// The socket `--v4` binds, and which setting chose it.
+    fn v4_video_ipc(&self) -> (PathBuf, &'static str) {
+        resolve_v4_video_ipc(
+            self.video_ipc.clone(),
+            std::env::var_os("NESCAPTURE_IPC_PATH").map(PathBuf::from),
+        )
+    }
+}
 
 /// What a PyroWave packet is sized to with no client to measure: a datagram
 /// at QUIC's minimum MTU always carries this much.
@@ -230,20 +274,14 @@ async fn run_v4(args: Args) -> Result<()> {
         },
     );
 
-    // `nescapture` dials `NESCAPTURE_IPC_PATH`; the hub has to bind what the
-    // layer will actually send to, so the layer's own setting wins over the
-    // hub's default when it is set.
-    let video_ipc = match std::env::var_os("NESCAPTURE_IPC_PATH") {
-        Some(path) => {
-            let path = PathBuf::from(path);
-            tracing::info!(
-                socket = %path.display(),
-                "binding the layer's configured NESCAPTURE_IPC_PATH"
-            );
-            path
-        }
-        None => args.video_ipc.clone(),
-    };
+    // The hub's own setting wins; `NESCAPTURE_IPC_PATH` is the fallback because
+    // it is what the layer will actually dial when it is exported.
+    let (video_ipc, video_ipc_source) = args.v4_video_ipc();
+    tracing::info!(
+        socket = %video_ipc.display(),
+        source = video_ipc_source,
+        "binding the layer's video IPC"
+    );
 
     let (events, events_rx) = tokio::sync::mpsc::channel::<V4Event>(64);
     let capture = CaptureLoop::new(video_ipc, codec_id, events);
@@ -520,7 +558,7 @@ async fn main() -> Result<()> {
 
     // Spawn IPC listeners
 
-    let video_ipc = args.video_ipc.clone();
+    let video_ipc = args.video_ipc();
     let audio_ipc = args.audio_ipc.clone();
     let input_ipc = args.input_ipc.clone();
     let stats_ipc = args.stats_ipc.clone();
@@ -643,7 +681,7 @@ async fn main() -> Result<()> {
     endpoint.close().await;
     accept_handle.abort();
 
-    let _ = std::fs::remove_file(&args.video_ipc);
+    let _ = std::fs::remove_file(args.video_ipc());
     let _ = std::fs::remove_file(&args.audio_ipc);
     let _ = std::fs::remove_file(&args.input_ipc);
     let _ = std::fs::remove_file(&args.stats_ipc);
@@ -655,7 +693,12 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FALLBACK_PYRO_PACKET_BYTES, fill_pyrowave_packet_size};
+    use super::{
+        DEFAULT_VIDEO_IPC, FALLBACK_PYRO_PACKET_BYTES, fill_pyrowave_packet_size,
+        resolve_v4_video_ipc,
+    };
+    use std::path::PathBuf;
+
     use nesprotocol::{
         CODEC_AV1, CODEC_PYROWAVE, EncodeSettings, MSG_ENCODE_SETTINGS, MSG_IDR_REQUEST, RC_CBR,
     };
@@ -674,6 +717,27 @@ mod tests {
             },
         );
         cmd
+    }
+
+    #[test]
+    fn an_explicit_video_ipc_wins_over_the_layers_own_setting() {
+        let hub = PathBuf::from("/run/nestri/video.sock");
+        let layer = PathBuf::from("/tmp/layer-video.sock");
+
+        assert_eq!(
+            resolve_v4_video_ipc(Some(hub.clone()), Some(layer.clone())),
+            (hub.clone(), "--video-ipc/NESTRI_VIDEO_IPC"),
+            "a path the operator named is the path that gets bound"
+        );
+        assert_eq!(
+            resolve_v4_video_ipc(None, Some(layer.clone())),
+            (layer, "NESCAPTURE_IPC_PATH"),
+            "with no hub setting, the layer's own socket is the only one that receives"
+        );
+        assert_eq!(
+            resolve_v4_video_ipc(None, None),
+            (PathBuf::from(DEFAULT_VIDEO_IPC), "default")
+        );
     }
 
     #[test]

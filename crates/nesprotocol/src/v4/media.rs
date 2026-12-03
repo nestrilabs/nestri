@@ -114,6 +114,35 @@ pub const MEDIA_VERSION: u8 = 1;
 /// the MTU; see the module docs for the exact budget.
 pub const MEDIA_HEADER_LEN: usize = 24;
 
+/// The largest media datagram Plan 2A sends, in bytes.
+///
+/// Not 1200. QUIC's initial path MTU is 1200 bytes and it is not raised until
+/// path MTU discovery has measured the path, but a datagram the application
+/// hands over is not the whole packet: the short header, the packet number, the
+/// AEAD tag and the DATAGRAM frame's own header all come out of the same 1200
+/// bytes first.
+///
+/// ```text
+/// 1200  initial path MTU (QUIC's floor; noq does not probe higher first)
+///  -38  short header, packet number, AEAD tag, DATAGRAM frame header
+///  ---
+/// 1162  bytes of datagram payload available before PMTUD
+/// ```
+///
+/// A 1200-byte datagram is therefore refused with `SendDatagramError::TooLarge`
+/// for the whole first stretch of a session — the stretch in which the client
+/// sees its first keyframe. 1150 sits below the 1162 available, with a dozen
+/// bytes of margin for a slightly larger frame header, and is the budget every
+/// caller sizes to.
+pub const MAX_MEDIA_DATAGRAM_BYTES: usize = 1150;
+
+/// The largest video payload one datagram may carry in Plan 2A.
+///
+/// The header is the whole subtraction while FEC is absent. When FEC lands, its
+/// extension and the repair packet's prefix come out of the same
+/// [`MAX_MEDIA_DATAGRAM_BYTES`] budget, exactly as the module docs describe.
+pub const MAX_MEDIA_PAYLOAD: usize = MAX_MEDIA_DATAGRAM_BYTES - MEDIA_HEADER_LEN;
+
 /// Which media stream a packet belongs to.
 ///
 /// The numbers are the wire's: a descriptor carries the same byte, so the
@@ -874,6 +903,22 @@ mod tests {
     fn overwrite_u16(body: &mut [u8], tag: u16, value: u16) {
         let at = value_offset(body, tag);
         body[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn the_plan_2a_datagram_budget_fits_the_initial_quic_mtu() {
+        assert_eq!(MEDIA_HEADER_LEN, 24);
+        assert_eq!(MAX_MEDIA_DATAGRAM_BYTES, 1150);
+        assert_eq!(
+            MAX_MEDIA_PAYLOAD + MEDIA_HEADER_LEN,
+            MAX_MEDIA_DATAGRAM_BYTES,
+            "the payload is the budget less the fixed header"
+        );
+        assert_eq!(MAX_MEDIA_PAYLOAD, 1126);
+        // 1150 leaves 12 bytes under the ~1162 a 1200-byte initial path MTU
+        // can carry, and 50 under the MTU itself.
+        assert_eq!(1162 - MAX_MEDIA_DATAGRAM_BYTES, 12);
+        assert_eq!(1200 - MAX_MEDIA_DATAGRAM_BYTES, 50);
     }
 
     #[test]

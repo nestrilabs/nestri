@@ -27,6 +27,7 @@ use nesprotocol::v4::control::{
     encode_control_message,
 };
 use nesprotocol::v4::ids::{ClientId, WindowId};
+use nesprotocol::v4::media::MAX_MEDIA_DATAGRAM_BYTES;
 use nesprotocol::v4::wire::{
     CONTROL_FRAME_PREFIX_LEN, control_frame_len, decode_envelope, encode_control_frame,
     encode_envelope,
@@ -395,9 +396,20 @@ async fn write_outputs(
                 }
             }
             V4Output::Video { datagram, .. } => {
-                // A datagram that will not fit is a packetisation bug (Task 4
-                // bounds the payload). Dropping it is better than tearing down
-                // the control stream the client is negotiating on.
+                // `CaptureLoop` cuts payloads to the wire's `MAX_MEDIA_PAYLOAD`,
+                // so a datagram is at most `MAX_MEDIA_DATAGRAM_BYTES`. Anything
+                // larger is a packetisation bug, and one QUIC refuses before
+                // path MTU discovery (`TooLarge`) — which would look like
+                // ordinary loss. Name it, and keep the control stream the
+                // client is negotiating on alive while dropping the packet.
+                if datagram.len() > MAX_MEDIA_DATAGRAM_BYTES {
+                    tracing::error!(
+                        bytes = datagram.len(),
+                        budget = MAX_MEDIA_DATAGRAM_BYTES,
+                        "dropping an oversized v4 media datagram; the payload split is wrong"
+                    );
+                    continue;
+                }
                 if let Err(error) = connection.send_datagram(Bytes::from(datagram)) {
                     tracing::warn!("dropping a v4 media datagram: {error}");
                 }
