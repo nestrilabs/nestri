@@ -647,7 +647,7 @@ git commit -m "feat(host): per-client encode session registry"
 - Test: unit tests in `v4/session.rs`
 
 **Interfaces:**
-- Consumes: `nesprotocol::v4::{control, media, report, clock}`.
+- Consumes: `nesprotocol::v4::{control, media, report, clock, errors}`.
 - Produces:
 
 ```rust
@@ -658,14 +658,16 @@ pub enum ClientOutput {
     Subscribe { window: WindowId, profile: ClientProfile },
     Unsubscribe { window: WindowId },
     BitrateUpdate { window: WindowId, kbps: u32 },
-    Frame { window: WindowId, stream: StreamId, data: Vec<u8> },
-    Audio { stream: StreamId, data: Vec<u8> },
+    Frame { window: WindowId, stream: StreamId, header: MediaHeader, extensions: Vec<u8>, data: Vec<u8> },
+    Audio { stream: StreamId, header: MediaHeader, extensions: Vec<u8>, data: Vec<u8> },
     Feedback(ReceiverReport),
     ClockProbe(ClockProbe),
 }
 
 impl ClientSession {
     pub fn new(profile: ClientProfile) -> Self;
+    pub fn select(&mut self, window: WindowId) -> Vec<ClientOutput>;
+    pub fn deselect(&mut self, window: WindowId) -> Vec<ClientOutput>;
     pub fn handle(&mut self, input: ClientInput) -> Result<Vec<ClientOutput>, ClientError>;
     pub fn request_bitrate(&mut self, window: WindowId, kbps: u32) -> Vec<ClientOutput>;
 }
@@ -682,6 +684,16 @@ fn a_subscribe_emits_the_negotiated_profile_and_waits_for_stream_assigned()
 fn an_unknown_control_message_does_not_change_state()
 #[test]
 fn a_media_datagram_is_routed_to_its_window_stream()
+#[test]
+fn an_opened_window_is_not_subscribed_until_selected()
+#[test]
+fn a_frame_carries_its_media_header_and_extensions()
+#[test]
+fn a_malformed_media_datagram_is_dropped_and_counted()
+#[test]
+fn a_window_changed_to_not_primary_clears_the_primary_hint()
+#[test]
+fn a_reassignment_retires_the_previous_stream_route()
 ```
 
 - [x] **Step 2: Run the tests**
@@ -691,7 +703,7 @@ Expected: FAIL.
 
 - [x] **Step 3: Implement**
 
-Keep `HashMap<WindowId, WindowInfo>`, `HashMap<StreamId, StreamState>` and a `HashMap<WindowId, Subscription>`. Send one `Subscribe` per selected window; accept `StreamAssigned` only for a subscribed window. Decode media headers before routing; count and ignore unknown stream IDs.
+Keep `HashMap<WindowId, WindowInfo>`, `HashMap<StreamId, StreamState>` and a `HashMap<WindowId, Subscription>`. Catalog messages are metadata, not selection: `select(window)` emits exactly one `Subscribe`; `deselect(window)` emits exactly one `Unsubscribe`; `WindowOpened` alone never subscribes. Accept `StreamAssigned` only for a selected window; a reassignment retires the previous route for that window (or the prior audio route). Route media by header stream id; carry the full `MediaHeader` and extension bytes on Frame/Audio so the FEC layer can see frame_seq, packet index and the FEC extension. Drop and count a malformed media datagram; keep control decode errors fatal. Import `v4::errors` and retire a subscription on a subscription-refusal code. Require an assigned stream before emitting a bitrate update. Clear the catalog primary hint when a primary window changes to non-primary.
 
 - [x] **Step 4: Run the tests**
 
