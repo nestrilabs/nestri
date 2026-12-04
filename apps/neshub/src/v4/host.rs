@@ -2791,7 +2791,9 @@ mod tests {
     use nesprotocol::v4::codec::{CODEC_ID_H264, CODEC_ID_H265};
     use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile, ControlMessage};
     use nesprotocol::v4::ids::WIRE_VERSION;
-    use nesprotocol::v4::media::{MediaKind, StreamDescriptor, decode_media_datagram};
+    use nesprotocol::v4::media::{
+        MediaKind, StreamDescriptor, VideoStreamDescriptor, decode_media_datagram,
+    };
     use nesprotocol::v4::wire::Envelope;
     use nessession::EncodeError;
 
@@ -3098,6 +3100,15 @@ mod tests {
         }
     }
 
+    /// A complete handshake at a picture of the client's own choosing.
+    fn hello_at(width: u32, height: u32) -> ControlMessage {
+        ControlMessage::Hello {
+            version: WIRE_VERSION,
+            features: 0,
+            profile: profile_at(width, height),
+        }
+    }
+
     /// The same negotiated profile at another picture size, for a client that
     /// re-subscribes after a resize.
     fn profile_at(width: u32, height: u32) -> ClientProfile {
@@ -3112,6 +3123,14 @@ mod tests {
         ControlMessage::Subscribe {
             window: WINDOW,
             profile: profile(),
+        }
+    }
+
+    /// A subscription to `window` at a picture of the client's own choosing.
+    fn subscribe_at(window: WindowId, width: u32, height: u32) -> ControlMessage {
+        ControlMessage::Subscribe {
+            window,
+            profile: profile_at(width, height),
         }
     }
 
@@ -3137,6 +3156,53 @@ mod tests {
             client: CLIENT,
             bytes,
         }
+    }
+
+    /// Control bytes from a named client, for tests that must not speak as the
+    /// host's default one. A hardcoded single-client path answers `V4_CLIENT`
+    /// or nobody, so these tests still see it.
+    fn control_as(client: ClientId, message: &ControlMessage) -> V4Event {
+        V4Event::Control {
+            client,
+            bytes: envelope(message),
+        }
+    }
+
+    /// Every client-addressed output in `outputs` must name `client`.
+    fn assert_addressed_to(outputs: &[V4Output], client: ClientId) {
+        for output in outputs {
+            let addressed = match output {
+                V4Output::Control { client, .. }
+                | V4Output::Video { client, .. }
+                | V4Output::Close { client, .. } => *client,
+                V4Output::WindowIpc(_) => continue,
+            };
+            assert_eq!(
+                addressed, client,
+                "an output outside the client it answers: {output:?}"
+            );
+        }
+    }
+
+    /// The one stream assignment an event addressed to `client`, decoded.
+    ///
+    /// The address is checked before the payload: a host that produced the
+    /// right assignment for the wrong queue has not isolated anything.
+    fn assigned_video(outputs: &[V4Output], client: ClientId) -> VideoStreamDescriptor {
+        assert_addressed_to(outputs, client);
+        let mut assigned = Vec::new();
+        for output in outputs {
+            if let V4Output::Control { bytes, .. } = output
+                && let ControlMessage::StreamAssigned { descriptor, .. } = decode(bytes)
+            {
+                let StreamDescriptor::Video(video) = descriptor else {
+                    panic!("a window subscription is assigned a video stream");
+                };
+                assigned.push(video);
+            }
+        }
+        assert_eq!(assigned.len(), 1, "exactly one stream was assigned");
+        assigned.remove(0)
     }
 
     fn captured(seq: u32) -> CapturedFrame {
@@ -3273,6 +3339,232 @@ mod tests {
         assert_eq!(video.height, 1080);
         assert_eq!(video.fps, 60, "the advertised window rate is the profile's");
         assert_eq!(video.codec_id, CODEC_ID_H264);
+    }
+
+    /// Two clients that subscribe to the same window hold two sessions and are
+    /// assigned two distinct streams.
+    ///
+    /// Neither id is `V4_CLIENT`: a writer that still assumes one client would
+    /// address the wrong queue or fold both subscriptions into one session, and
+    /// asking as ids 2A never used is what makes that visible.
+    #[test]
+    fn two_clients_keep_separate_sessions_for_one_window() {
+        const FIRST: ClientId = 3;
+        const SECOND: ClientId = 29;
+        assert_ne!(FIRST, V4_CLIENT);
+        assert_ne!(SECOND, V4_CLIENT);
+
+        let (mut host, _seen) = host();
+
+        for client in [FIRST, SECOND] {
+            let outputs = host.handle(control_as(client, &hello()));
+            assert!(
+                !outputs.is_empty(),
+                "the handshake replays the catalogue to client {client}"
+            );
+            assert_addressed_to(&outputs, client);
+        }
+
+        let first_outputs = host.handle(control_as(FIRST, &subscribe()));
+        let second_outputs = host.handle(control_as(SECOND, &subscribe()));
+
+        assert_eq!(host.session_count(), 2, "one session per client per window");
+        let first = assigned_video(&first_outputs, FIRST);
+        let second = assigned_video(&second_outputs, SECOND);
+        assert_ne!(first.stream_id, second.stream_id, "each stream is its own");
+        assert_ne!(
+            first.session_id, second.session_id,
+            "each encode session is its own"
+        );
+        assert_eq!(first.window, WINDOW);
+        assert_eq!(second.window, WINDOW);
+        assert!(host.host.session(FIRST, WINDOW).is_some());
+        assert!(host.host.session(SECOND, WINDOW).is_some());
+    }
+
+    /// A client leaving takes only its own session. The client that stays keeps
+    /// its session and the compositor request that session owns: the request
+    /// set is per window, not per host, and one departure is not a cancel.
+    #[test]
+    fn one_client_leaving_keeps_the_other_clients_request() {
+        const LEAVING: ClientId = 5;
+        const STAYING: ClientId = 17;
+        assert_ne!(LEAVING, V4_CLIENT);
+
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        for client in [LEAVING, STAYING] {
+            fixture.host.handle(control_as(client, &hello()));
+        }
+        let leaving = fixture.host.handle(control_as(
+            LEAVING,
+            &ControlMessage::Subscribe {
+                window: 1,
+                profile: profile(),
+            },
+        ));
+        assert!(
+            leaving
+                .iter()
+                .any(|output| matches!(output, V4Output::WindowIpc(WindowIpc::BufferRequest(1)))),
+            "the first session asks the compositor for the window"
+        );
+        fixture.host.handle(control_as(
+            STAYING,
+            &ControlMessage::Subscribe {
+                window: 1,
+                profile: profile(),
+            },
+        ));
+        assert_eq!(fixture.host.session_count(), 2);
+
+        let outputs = fixture.host.handle(V4Event::ClientGone(LEAVING));
+
+        assert_eq!(
+            fixture.host.session_count(),
+            1,
+            "only the departing session ended"
+        );
+        assert!(fixture.host.host.session(LEAVING, 1).is_none());
+        assert!(
+            fixture.host.host.session(STAYING, 1).is_some(),
+            "the staying client's session is untouched"
+        );
+        assert_eq!(
+            fixture.host.requested_windows(),
+            vec![1],
+            "the surviving session's request is still held"
+        );
+        assert!(
+            outputs.is_empty(),
+            "no request or cancel is owed while the window is still wanted: {outputs:?}"
+        );
+
+        // The surviving session still carries media, addressed to the client
+        // that stayed.
+        let frame = fixture.host.handle(composer_event(1, 2, 1920, 1080));
+        let media: Vec<ClientId> = frame
+            .iter()
+            .filter_map(|output| match output {
+                V4Output::Video { client, .. } => Some(*client),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(media, vec![STAYING], "media follows the surviving session");
+    }
+
+    /// A refusal belongs to the client that asked. The client with a live
+    /// session on another window is told nothing and keeps its session.
+    #[test]
+    fn a_refusal_is_addressed_only_to_the_requester() {
+        const WATCHING: ClientId = 2;
+        const REFUSED: ClientId = 31;
+        assert_ne!(WATCHING, V4_CLIENT);
+        assert_ne!(REFUSED, V4_CLIENT);
+
+        let (mut host, _seen) = host();
+        // A compositor window a 2A layer host cannot encode: the refusal is
+        // CAPTURE_UNAVAILABLE, not UNKNOWN_WINDOW, so it exercises the
+        // requester-addressed path rather than the catalogue lookup.
+        host.handle(V4Event::Window(WindowIpc::Opened(catalog_window(
+            7, 1280, 720,
+        ))));
+        host.handle(control_as(WATCHING, &hello()));
+        host.handle(control_as(WATCHING, &subscribe()));
+        assert_eq!(host.session_count(), 1);
+        host.handle(control_as(REFUSED, &hello()));
+
+        let outputs = host.handle(control_as(REFUSED, &subscribe_at(7, 1920, 1080)));
+
+        assert_eq!(
+            outputs.len(),
+            1,
+            "a refusal is one control message: {outputs:?}"
+        );
+        let V4Output::Control { client, bytes } = &outputs[0] else {
+            panic!("a refusal is control traffic");
+        };
+        assert_eq!(*client, REFUSED, "the refusal names the client that asked");
+        assert!(
+            matches!(
+                decode(bytes),
+                ControlMessage::Error { code, .. } if code == errors::CAPTURE_UNAVAILABLE
+            ),
+            "the requester is told CAPTURE_UNAVAILABLE"
+        );
+        assert!(
+            !outputs.iter().any(|output| matches!(
+                output,
+                V4Output::Control { client, .. } if *client == WATCHING
+            )),
+            "the watching client never sees another client's refusal"
+        );
+        assert_eq!(
+            host.session_count(),
+            1,
+            "the refused subscription created nothing"
+        );
+        assert!(host.host.session(WATCHING, WINDOW).is_some());
+        assert!(host.host.session(REFUSED, 7).is_none());
+    }
+
+    /// A profile is per client, not per window: two clients on one window
+    /// negotiate different pictures, and each assignment describes the size its
+    /// own client asked for.
+    #[test]
+    fn two_clients_can_stream_windows_of_different_sizes() {
+        const SMALL: ClientId = 4;
+        const LARGE: ClientId = 23;
+        assert_ne!(SMALL, V4_CLIENT);
+        assert_ne!(LARGE, V4_CLIENT);
+
+        let mut fixture = frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+
+        fixture.host.handle(control_as(SMALL, &hello_at(1280, 720)));
+        let small_outputs = fixture
+            .host
+            .handle(control_as(SMALL, &subscribe_at(1, 1280, 720)));
+        fixture
+            .host
+            .handle(control_as(LARGE, &hello_at(1920, 1080)));
+        let large_outputs = fixture
+            .host
+            .handle(control_as(LARGE, &subscribe_at(1, 1920, 1080)));
+
+        assert_eq!(fixture.host.session_count(), 2);
+        let small = assigned_video(&small_outputs, SMALL);
+        let large = assigned_video(&large_outputs, LARGE);
+        assert_eq!(
+            (small.width, small.height),
+            (1280, 720),
+            "the small client's assignment keeps its own size"
+        );
+        assert_eq!(
+            (large.width, large.height),
+            (1920, 1080),
+            "the large client's assignment keeps its own size"
+        );
+        assert_ne!(
+            small.stream_id, large.stream_id,
+            "different profiles are different streams"
+        );
+        assert!(
+            fixture
+                .host
+                .host
+                .session(SMALL, 1)
+                .is_some_and(|session| session.profile.width == 1280),
+            "the small client's session keeps the small profile"
+        );
+        assert!(
+            fixture
+                .host
+                .host
+                .session(LARGE, 1)
+                .is_some_and(|session| session.profile.width == 1920),
+            "the large client's session keeps the large profile"
+        );
     }
 
     #[test]
