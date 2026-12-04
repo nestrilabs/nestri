@@ -73,6 +73,14 @@ const CATALOG_QUIET: Duration = Duration::from_secs(1);
 /// point is `Deadline`, never a silently short list.
 const CATALOG_WAIT: Duration = Duration::from_secs(3);
 
+/// How long a close waits for the driver to finish before detaching it.
+///
+/// A driver in a stalled dial checks stop only between attempts, so joining it
+/// unbounded would hold the winit thread for the dial's own timeouts. Two
+/// seconds is longer than a drained queue needs and short enough that a close
+/// still feels immediate; the queued `Finish` survives the detach.
+pub(crate) const FINISH_WAIT: Duration = Duration::from_secs(2);
+
 /// How many times a discovery or streaming dial is retried.
 const DIAL_ATTEMPTS: usize = 3;
 
@@ -224,8 +232,14 @@ impl V4SessionHandle {
     /// The app owns the process: once the event loop exits the runtime is
     /// dropped, which would abort the driver with the releases and `Finish`
     /// still queued. A close that is about to exit the loop must wait here so
-    /// the host actually receives them. The wait is bounded by the driver's
-    /// own close timeout.
+    /// the host actually receives them.
+    ///
+    /// The wait is bounded. The driver can still be inside a dial (several QUIC
+    /// connects with their own timeouts) and only checks stop between
+    /// attempts, so an unbounded join would freeze the winit thread for much
+    /// longer than a close should take. After [`FINISH_WAIT`] the task is
+    /// detached and the close continues; its `Finish` is already queued, so it
+    /// still drains when the dial returns.
     pub fn wait_finished(&mut self) {
         let Some(task) = self.task.take() else {
             return;
@@ -236,8 +250,17 @@ impl V4SessionHandle {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-            let _ = tokio::task::block_in_place(|| handle.block_on(task));
+        if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            return;
+        }
+        let finished = tokio::task::block_in_place(|| {
+            handle.block_on(async { tokio::time::timeout(FINISH_WAIT, task).await.is_ok() })
+        });
+        if !finished {
+            tracing::warn!(
+                timeout = ?FINISH_WAIT,
+                "the session driver was still dialing at close; detaching it instead of blocking the event loop"
+            );
         }
     }
 
@@ -3545,6 +3568,40 @@ mod tests {
             ),
             Vec::new(),
             "a second release has no local lease to end"
+        );
+    }
+
+    /// A close must not join a driver that is stuck in a dial. The wait is
+    /// bounded, and the queued `Finish` keeps the task useful after detach.
+    #[test]
+    fn a_close_during_a_stalled_dial_returns_promptly() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a multi-thread runtime for the close wait");
+        let _guard = runtime.enter();
+        // What a dial looks like to the handle: a task that will not observe
+        // `Finish` for far longer than a close can wait.
+        let task = runtime.spawn(async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        let mut handle = V4SessionHandle::from_task(
+            task,
+            commands,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
+
+        let started = std::time::Instant::now();
+        handle.wait_finished();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < FINISH_WAIT + Duration::from_secs(1),
+            "a stalled dial is detached after the bound, not joined for its full timeout: {elapsed:?}"
         );
     }
 
