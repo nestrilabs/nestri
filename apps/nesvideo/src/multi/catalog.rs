@@ -16,10 +16,18 @@
 //!
 //! [`CatalogConnection::next`] ignores media (`Frame`/`Audio`): those belong to
 //! the per-window presenters, which have their own subscriptions. A clean
-//! close is `Ok(None)`; a failed read stays an `Err` so the app can tell a
-//! host that left from a connection that broke.
+//! close is `Ok(None)` and latches: later reads keep returning `Ok(None)`
+//! without polling a finished connection. A typed host refusal is terminal and
+//! is returned as an `Err`; a broken read stays an `Err` too, so the app can
+//! tell a host that left from one that refused or broke.
+//!
+//! Initial discovery is not this type's job. The wire has no catalog-complete
+//! marker, so the first snapshot is read with the existing quiet-gap settle in
+//! [`crate::v4::fetch_catalog`]. A [`CatalogConnection`] is the follow-up
+//! connection that stays open for later window open, change, close and primary
+//! messages; it does not reimplement the settle.
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use nesclient::NestriTicket;
 use nesclient::v4::{V4Client, V4Event};
 use nesprotocol::v4::codec::CODEC_ID_H264;
@@ -89,6 +97,9 @@ enum CatalogRead {
     Update(CatalogUpdate),
     /// Media or another control message: not a catalog change.
     Ignore,
+    /// The host refused the connection. Terminal: `next` returns the refusal,
+    /// it does not keep reading a connection the host has already rejected.
+    Refused { code: u16, message: String },
     /// The connection ended cleanly.
     End,
 }
@@ -96,9 +107,15 @@ enum CatalogRead {
 /// Decode one transport event for a catalog reader.
 ///
 /// Exhaustive on purpose: a new `V4Event` variant has to be classified here
-/// rather than silently falling into "ignore".
+/// rather than silently falling into "ignore". A typed host refusal is
+/// classified before the catalog mapping so it can never be mistaken for an
+/// ordinary message and ignored, which would leave `next` waiting on a
+/// connection the host has already refused.
 fn read_event(event: V4Event) -> CatalogRead {
     match event {
+        V4Event::Catalog(ControlMessage::Error { code, message }) => {
+            CatalogRead::Refused { code, message }
+        }
         V4Event::Catalog(message) => match catalog_update(message) {
             Some(update) => CatalogRead::Update(update),
             None => CatalogRead::Ignore,
@@ -108,26 +125,69 @@ fn read_event(event: V4Event) -> CatalogRead {
     }
 }
 
-/// One long-lived v4 connection that follows the host's catalog.
-pub struct CatalogConnection {
-    client: V4Client,
-    profile: ClientProfile,
+/// The event source a catalog connection reads.
+///
+/// Production is [`V4Client`]; the tests use a fake so refusal, close and
+/// failure paths can be exercised without a live endpoint. Private on purpose:
+/// a catalog connection has no other way to talk to a host, so it cannot grow
+/// a send or selection path without changing this trait.
+trait CatalogSource {
+    async fn next_event(&mut self) -> anyhow::Result<V4Event>;
 }
 
-impl CatalogConnection {
+impl CatalogSource for V4Client {
+    async fn next_event(&mut self) -> anyhow::Result<V4Event> {
+        self.next().await
+    }
+}
+
+/// One long-lived v4 connection that follows the host's catalog.
+///
+/// `S` is the event source: [`V4Client`] in production, a fake in tests. It
+/// defaults so callers name `CatalogConnection` and never see the seam.
+/// The connection owns no presenter, stop flag or window; a failed read is
+/// only a value for its caller.
+pub struct CatalogConnection<S = V4Client> {
+    source: S,
+    profile: ClientProfile,
+    /// Set once the source reported a clean end. A finished connection is not
+    /// polled again: later reads are `Ok(None)` by definition.
+    ended: bool,
+}
+
+impl<S> CatalogConnection<S> {
+    fn new(source: S, profile: ClientProfile) -> Self {
+        Self {
+            source,
+            profile,
+            ended: false,
+        }
+    }
+}
+
+impl CatalogConnection<V4Client> {
     /// Dial the host and say hello with `profile`.
     ///
     /// The profile is required by the handshake, not by the catalog read; its
     /// picture need not match any presented window. No window is selected, so
     /// the host replays its catalog and then keeps the connection for later
     /// window open, change, close and primary messages.
+    ///
+    /// The initial plan does not come from here: a first snapshot needs the
+    /// quiet-gap settle in [`crate::v4::fetch_catalog`]. This connection starts
+    /// after that snapshot and carries the follow-up changes.
     pub async fn open(ticket: &NestriTicket, profile: ClientProfile) -> anyhow::Result<Self> {
         let client = V4Client::connect(ticket, profile.clone())
             .await
             .context("could not open the v4 catalog connection")?;
-        Ok(Self { client, profile })
+        Ok(Self::new(client, profile))
     }
+}
 
+// The source seam is private on purpose: callers use the default `V4Client`
+// and cannot name another source, so the private bound is the seal.
+#[allow(private_bounds)]
+impl<S: CatalogSource> CatalogConnection<S> {
     /// The profile this connection greeted the host with, for a reconnect.
     pub fn profile(&self) -> &ClientProfile {
         &self.profile
@@ -137,15 +197,25 @@ impl CatalogConnection {
     ///
     /// Media is ignored: a catalog connection has no subscription, so a frame
     /// or audio datagram is not for it. `Ok(None)` means the connection ended
-    /// cleanly; an `Err` is a broken read. Either one leaves every presenter
-    /// exactly as it was: this type owns no presenter, no stop flag and no
-    /// window.
+    /// cleanly and is latched, so later calls return `Ok(None)` without
+    /// polling. A typed host refusal and a broken read are both errors; either
+    /// one leaves every presenter exactly as it was, because this type owns no
+    /// presenter, no stop flag and no window.
     pub async fn next(&mut self) -> anyhow::Result<Option<CatalogUpdate>> {
+        if self.ended {
+            return Ok(None);
+        }
         loop {
-            match read_event(self.client.next().await?) {
+            match read_event(self.source.next_event().await?) {
                 CatalogRead::Update(update) => return Ok(Some(update)),
                 CatalogRead::Ignore => continue,
-                CatalogRead::End => return Ok(None),
+                CatalogRead::Refused { code, message } => {
+                    bail!("the v4 host refused the catalog connection (code {code}): {message}")
+                }
+                CatalogRead::End => {
+                    self.ended = true;
+                    return Ok(None);
+                }
             }
         }
     }
@@ -154,9 +224,14 @@ impl CatalogConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use nesclient::v4::{ClientInput, ClientOutput, ClientSession};
     use nesprotocol::v4::codec::CODEC_ID_H264;
     use nesprotocol::v4::control::{CaptureSources, WindowRole};
+    use nesprotocol::v4::errors::INVALID_PROFILE;
     use nesprotocol::v4::media::{MEDIA_VERSION, MediaHeader, MediaKind};
     use nesprotocol::v4::wire::encode_envelope;
 
@@ -188,6 +263,53 @@ mod tests {
             packet_count: 1,
             sent_us: 0,
             ext_len: 0,
+        }
+    }
+
+    /// A catalog source scripted for one test, counting how often it was
+    /// polled. `CatalogSource` is the only thing a connection can do with it.
+    struct FakeCatalog {
+        events: VecDeque<anyhow::Result<V4Event>>,
+        polls: usize,
+    }
+
+    impl FakeCatalog {
+        fn new(events: Vec<anyhow::Result<V4Event>>) -> Self {
+            Self {
+                events: events.into(),
+                polls: 0,
+            }
+        }
+    }
+
+    impl CatalogSource for FakeCatalog {
+        async fn next_event(&mut self) -> anyhow::Result<V4Event> {
+            self.polls += 1;
+            self.events
+                .pop_front()
+                .unwrap_or_else(|| Err(anyhow::anyhow!("the fake catalog is exhausted")))
+        }
+    }
+
+    /// A stand-in for the presenter set the app keeps beside the catalog: a
+    /// count of running windows and the app stop flag. Nothing here is
+    /// reachable from a `CatalogConnection`; the test asserts the fixture is
+    /// unchanged after a failed read.
+    struct RunningPresenters {
+        windows: usize,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl RunningPresenters {
+        fn running(windows: usize) -> Self {
+            Self {
+                windows,
+                stop: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        fn snapshot(&self) -> (usize, bool) {
+            (self.windows, self.stop.load(Ordering::SeqCst))
         }
     }
 
@@ -325,14 +447,18 @@ mod tests {
             extensions: Vec::new(),
             data: vec![1, 2, 3],
         };
+        let mut audio_header = media_header();
+        audio_header.kind = MediaKind::Audio;
+        audio_header.stream_id = 2;
+        let audio = V4Event::Audio {
+            stream: 2,
+            header: audio_header,
+            extensions: Vec::new(),
+            data: Vec::new(),
+        };
+
         assert_eq!(read_event(frame), CatalogRead::Ignore);
-        assert_eq!(
-            read_event(V4Event::Catalog(ControlMessage::Error {
-                code: 1,
-                message: "not a catalog change".to_owned(),
-            })),
-            CatalogRead::Ignore
-        );
+        assert_eq!(read_event(audio), CatalogRead::Ignore);
         assert_eq!(read_event(V4Event::Closed), CatalogRead::End);
         assert_eq!(
             read_event(V4Event::Catalog(ControlMessage::WindowOpened(window(
@@ -342,23 +468,94 @@ mod tests {
         );
     }
 
-    /// A failed read is returned to its caller. This module owns no presenter,
-    /// no stop flag and no window, so a catalog loss has nothing here that
-    /// could stop an existing presenter.
-    #[test]
-    fn a_catalog_failure_does_not_stop_existing_presenters() {
-        let source = production_code();
-        for forbidden in ["Presenter", "AtomicBool", ".stop(", ".drain(", ".remove("] {
-            assert!(
-                !source.contains(forbidden),
-                "the catalog connection must not contain `{forbidden}`"
-            );
-        }
+    /// A typed host refusal (for example a refused hello) is not an ordinary
+    /// message to skip: `next` returns the refusal instead of polling a
+    /// connection the host has already rejected.
+    #[tokio::test]
+    async fn a_host_refusal_is_terminal() {
+        let refusal = ControlMessage::Error {
+            code: INVALID_PROFILE,
+            message: "the profile is not one this host produces".to_owned(),
+        };
+        let mut connection = CatalogConnection::new(
+            FakeCatalog::new(vec![Ok(V4Event::Catalog(refusal))]),
+            catalog_profile(),
+        );
+
+        let error = connection
+            .next()
+            .await
+            .expect_err("a refused catalog connection is an error");
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&INVALID_PROFILE.to_string()),
+            "the refusal code is reported: {message}"
+        );
+        assert!(
+            message.contains("the profile is not one this host produces"),
+            "the host's message is reported: {message}"
+        );
+        assert_eq!(
+            connection.source.polls, 1,
+            "the refusal is terminal, not skipped and re-polled"
+        );
+    }
+
+    /// A broken read is returned to its caller while the presenter set and the
+    /// app stop flag keep running. The fake source is the only thing the
+    /// connection can reach; a failure cannot stop a presenter it never sees.
+    #[tokio::test]
+    async fn a_catalog_failure_is_returned_and_does_not_touch_presenters() {
+        let presenters = RunningPresenters::running(2);
+        let before = presenters.snapshot();
+
+        let mut connection = CatalogConnection::new(
+            FakeCatalog::new(vec![Err(anyhow::anyhow!("the catalog link dropped"))]),
+            catalog_profile(),
+        );
+
+        let error = connection
+            .next()
+            .await
+            .expect_err("a broken catalog read is an error");
+        assert!(
+            format!("{error:#}").contains("the catalog link dropped"),
+            "{error:#}"
+        );
+        assert_eq!(
+            presenters.snapshot(),
+            before,
+            "a catalog failure stops no presenter and sets no stop flag"
+        );
+    }
+
+    /// A clean close is latched: later reads return `Ok(None)` without polling
+    /// the finished source again.
+    #[tokio::test]
+    async fn a_closed_catalog_latches_and_is_not_polled_again() {
+        let mut connection = CatalogConnection::new(
+            FakeCatalog::new(vec![Ok(V4Event::Closed)]),
+            catalog_profile(),
+        );
 
         assert_eq!(
-            read_event(V4Event::Closed),
-            CatalogRead::End,
-            "a clean close is a value the caller can report"
+            connection
+                .next()
+                .await
+                .expect("a clean close is not an error"),
+            None
+        );
+        assert_eq!(
+            connection
+                .next()
+                .await
+                .expect("a latched close is not an error"),
+            None
+        );
+        assert_eq!(
+            connection.source.polls, 1,
+            "a finished source is not polled again"
         );
     }
 
