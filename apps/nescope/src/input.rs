@@ -721,11 +721,19 @@ pub fn focus_window(state: &mut NescopeState, window: WindowId) -> bool {
 
 /// Inject one targeted event into its window.
 ///
-/// The window is resolved first. If it is not mapped the event is refused
-/// before focus or injection; otherwise a keyboard or text event focuses the
-/// window, a button press focuses it, and motion or scroll only moves the
-/// pointer inside it.
+/// A press, motion or focus must resolve the window: the event would otherwise
+/// land on whatever happens to hold focus. A release is different. The seat may
+/// already hold the press, and the window can vanish between the press and its
+/// release; refusing the release would leave a key or button down on the host
+/// until a later timeout. So a key-up or button-up is injected with no focus
+/// target at all, and the window is only needed for the events that acquire or
+/// move state.
 pub fn process_targeted_input(targeted: TargetedInput, state: &mut NescopeState) {
+    if is_release(&targeted.event) {
+        inject_targeted_release(targeted.event, state);
+        return;
+    }
+
     if state.window_by_id(targeted.window).is_none() {
         tracing::debug!(
             window = targeted.window,
@@ -751,6 +759,72 @@ pub fn process_targeted_input(targeted: TargetedInput, state: &mut NescopeState)
     }
 
     process_input(targeted.event, state);
+}
+
+/// Whether an event only releases state.
+///
+/// These are the events the seat must receive even when their window is gone:
+/// a key or button held at the moment the window disappeared is otherwise down
+/// until the host's idle timeout.
+fn is_release(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::KeySym { pressed: false, .. }
+            | InputEvent::KeyCode { pressed: false, .. }
+            | InputEvent::TargetedPointer {
+                kind: PointerKind::ButtonUp,
+                ..
+            }
+    )
+}
+
+/// Inject a release without resolving its window or changing focus.
+///
+/// The release goes to the seat's current state: a keycode is released as
+/// itself, and a button is released at the pointer's current position. A
+/// vanished window leaves nothing to move the pointer into, and moving it would
+/// be the bug this path exists to avoid.
+fn inject_targeted_release(event: InputEvent, state: &mut NescopeState) {
+    match event {
+        InputEvent::KeySym {
+            keysym, modifiers, ..
+        } => inject_keysym(
+            state,
+            Keysym::new(keysym),
+            false,
+            Modifiers::from_wire(modifiers),
+        ),
+        InputEvent::KeyCode { keycode, .. } => {
+            inject_keycode(state, Keycode::from(keycode + 8), false);
+        }
+        InputEvent::TargetedPointer {
+            kind: PointerKind::ButtonUp,
+            button,
+            ..
+        } => {
+            let Some(code) = button_code(button) else {
+                tracing::debug!(button, "refusing an unknown pointer button");
+                return;
+            };
+            let Some(pointer) = state.seat.get_pointer() else {
+                return;
+            };
+            let serial = SERIAL_COUNTER.next_serial();
+            let time = state.clock.now().as_millis();
+            pointer.button(
+                state,
+                &ButtonEvent {
+                    serial,
+                    time,
+                    button: code,
+                    state: ButtonState::Released,
+                },
+            );
+            pointer.frame(state);
+        }
+        // `is_release` admits only the arms above.
+        other => tracing::debug!(?other, "not a release"),
+    }
 }
 
 /// The modifiers a key event needs.
@@ -1941,6 +2015,71 @@ mod tests {
                 .current_focus()
                 .is_none(),
             "a refused target focuses nothing and injects nothing"
+        );
+    }
+
+    #[test]
+    fn a_release_for_a_closed_window_still_reaches_the_seat() {
+        let (_display, mut state) = headless();
+        probe::take();
+
+        // The window vanished after its key went down. The release must still
+        // be injected: the seat has no focus target to resolve and needs none.
+        process_targeted_input(
+            TargetedInput {
+                window: 42,
+                event: InputEvent::KeySym {
+                    keysym: 0x61,
+                    pressed: false,
+                    modifiers: 0,
+                },
+            },
+            &mut state,
+        );
+
+        let observed = probe::take();
+        assert!(
+            observed.contains(&probe::Event::Key {
+                keycode: 30,
+                pressed: false,
+            }),
+            "a logical key-up for a closed window is injected, got {observed:?}"
+        );
+        assert!(
+            !observed
+                .iter()
+                .any(|event| matches!(event, probe::Event::Focused(_))),
+            "a release does not acquire focus for a window that is gone"
+        );
+
+        // A physical key-up is the same: no focus, no window lookup.
+        probe::take();
+        process_targeted_input(
+            TargetedInput {
+                window: 42,
+                event: InputEvent::KeyCode {
+                    keycode: 30,
+                    pressed: false,
+                },
+            },
+            &mut state,
+        );
+        let observed = probe::take();
+        assert!(
+            observed.contains(&probe::Event::Key {
+                keycode: 30,
+                pressed: false,
+            }),
+            "a physical key-up for a closed window is injected, got {observed:?}"
+        );
+        assert!(
+            state
+                .seat
+                .get_keyboard()
+                .expect("the headless seat has a keyboard")
+                .current_focus()
+                .is_none(),
+            "injecting the release did not focus anything"
         );
     }
 
