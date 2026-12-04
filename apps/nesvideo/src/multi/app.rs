@@ -868,13 +868,16 @@ impl MultiWindowApp {
     /// drains it before it exits, so the host never keeps a key or a lease
     /// whose window is gone from this client.
     fn release_presenter_control(presenter: &mut Presenter) {
-        // A closed presenter must not re-dial while it drains. The supervisor
-        // checks this before every retry, so setting it here ends the window
-        // instead of waiting out another backoff.
-        presenter.stop.store(true, Ordering::SeqCst);
-        for command in shutdown_commands(&mut presenter.control) {
-            presenter.session.session.send_command(command);
-        }
+        // Queue first: the supervisor checks this flag before every retry, and
+        // the driver ends on `Finish` in the same ordered queue. Setting it
+        // before the queue is filled would let the driver see a stop with
+        // nothing left to read.
+        let commands = shutdown_commands(&mut presenter.control);
+        queue_shutdown(
+            commands,
+            |command| presenter.session.session.send_command(command),
+            &presenter.stop,
+        );
     }
 
     /// Apply one catalog follow-up to the presenter set.
@@ -1292,6 +1295,9 @@ impl MultiWindowApp {
         for mut presenter in self.presenters.drain() {
             let window_keepalive = presenter.window.clone();
             Self::release_presenter_control(&mut presenter);
+            // The app is leaving: the runtime is dropped after this returns, so
+            // the driver must have written the queued releases first.
+            presenter.session.session.wait_finished();
             drop(presenter);
             drop(window_keepalive);
         }
@@ -1323,6 +1329,13 @@ impl MultiWindowApp {
             self.cursors.remove_window(remote);
         }
         Self::release_presenter_control(&mut presenter);
+        // The last presenter's close is the app's exit: wait for its driver to
+        // write the queued releases before the runtime is dropped. Closing one
+        // window among siblings must not block the event loop, so that case
+        // drains in the background.
+        if !self.is_live() {
+            presenter.session.session.wait_finished();
+        }
         drop(presenter);
         drop(window_keepalive);
         self.last_redraw.remove(&window);
@@ -2240,6 +2253,41 @@ mod tests {
         assert!(
             app.overlay.control.is_none(),
             "a fresh app has no control menu text"
+        );
+    }
+
+    /// The queue is filled before the stop flag is set. A driver that saw stop
+    /// first could end on an empty queue and lose the `ControlReleased` and
+    /// `Finish` behind it.
+    #[test]
+    fn a_close_queues_every_command_before_it_sets_stop() {
+        let stop = AtomicBool::new(false);
+        let commands = vec![
+            SessionCommand::Control(ControlMessage::ControlReleased {
+                window: 7,
+                reason: CONTROL_RELEASE_RELEASED,
+            }),
+            SessionCommand::Finish,
+        ];
+        let mut seen = Vec::new();
+        let mut stopped_when_sent = Vec::new();
+        queue_shutdown(
+            commands.clone(),
+            |command| {
+                stopped_when_sent.push(stop.load(Ordering::SeqCst));
+                seen.push(command);
+                true
+            },
+            &stop,
+        );
+        assert_eq!(seen, commands, "every close command is sent in order");
+        assert!(
+            stopped_when_sent.iter().all(|stopped| !stopped),
+            "stop is not visible to the driver until the batch is queued"
+        );
+        assert!(
+            stop.load(Ordering::SeqCst),
+            "the close then stops the presenter"
         );
     }
 

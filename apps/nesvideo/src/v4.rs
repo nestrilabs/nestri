@@ -219,6 +219,43 @@ impl V4SessionHandle {
         let _ = self.send_command(SessionCommand::Finish);
     }
 
+    /// Wait for a queued `Finish` to drain and the driver to close.
+    ///
+    /// The app owns the process: once the event loop exits the runtime is
+    /// dropped, which would abort the driver with the releases and `Finish`
+    /// still queued. A close that is about to exit the loop must wait here so
+    /// the host actually receives them. The wait is bounded by the driver's
+    /// own close timeout.
+    pub fn wait_finished(&mut self) {
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        // `block_in_place` needs a multi-thread runtime; the app has one. If it
+        // is called from a test's current-thread runtime there is no worker to
+        // hand off, so the task is detached rather than panicking.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            let _ = tokio::task::block_in_place(|| handle.block_on(task));
+        }
+    }
+
+    /// Send `Finish` and wait for the driver to drain it.
+    pub fn finish_and_wait(mut self) {
+        self.finish();
+        self.wait_finished();
+    }
+
+    /// The window the driver currently presents, if any.
+    ///
+    /// `None` means the catalog was empty or the followed window closed and no
+    /// primary has replaced it. A zero id is never a real window.
+    pub fn selected_window(&self) -> Option<WindowId> {
+        let selected = self.selected_window.load(Ordering::Relaxed);
+        (selected != 0).then_some(selected)
+    }
+
     /// End the session gracefully.
     ///
     /// Kept for the single-window path, whose shutdown used to abort. It now
@@ -1601,6 +1638,19 @@ pub(crate) enum SessionEnd {
     Terminal { reason: String },
 }
 
+/// Whether the stop flag may end the session.
+///
+/// A stop on its own is not an exit: the close path sets it after queueing the
+/// releases, `ControlReleased` and `Finish`. Ending on stop plus an empty queue
+/// would lose them if the driver looked between the stop and the enqueue. A
+/// closed command channel is the only proof that nothing else can arrive.
+fn stopped_with_no_more_commands(
+    stop: &AtomicBool,
+    commands: &Option<mpsc::UnboundedReceiver<SessionCommand>>,
+) -> bool {
+    stop.load(Ordering::Relaxed) && commands.is_none()
+}
+
 /// Wait on the command queue, forever when it is gone.
 ///
 /// A closed queue means the app has no way to send any more; the branch must
@@ -1874,12 +1924,10 @@ pub(crate) async fn run_session(
 
     let end = 'session: loop {
         // A stop with commands still queued is a close, not an abort: drain
-        // the releases and `Finish` before ending.
-        if stop.load(Ordering::Relaxed)
-            && commands
-                .as_ref()
-                .is_none_or(tokio::sync::mpsc::UnboundedReceiver::is_empty)
-        {
+        // the releases and `Finish` before ending. Only a closed command
+        // channel proves no release or `Finish` can still arrive; an empty
+        // queue at this instant is the race a close sets stop during.
+        if stopped_with_no_more_commands(&stop, commands) {
             break 'session SessionEnd::Stopped;
         }
         tokio::select! {
@@ -3197,6 +3245,48 @@ mod tests {
         );
     }
 
+    /// The single-window close uses the same ordered batch as a presenter
+    /// close: held input first, then `ControlReleased`, then `Finish`.
+    #[test]
+    fn a_single_window_close_queues_releases_before_finish() {
+        use crate::multi::input::{InputRoute, UiKeyEvent};
+
+        let mut control = ControlUi::new(7);
+        control.request_control().expect("a viewer may ask");
+        control.granted(4);
+        let down = UiKeyEvent {
+            logical: Some(winit::keyboard::Key::Character("a".into())),
+            physical: Some(winit::keyboard::PhysicalKey::Code(
+                winit::keyboard::KeyCode::KeyA,
+            )),
+            text: Some("a".into()),
+            action: KeyAction::Down,
+        };
+        assert!(matches!(control.key(&down), InputRoute::Send(_)));
+
+        let commands = crate::multi::app::shutdown_commands(&mut control);
+        assert!(
+            matches!(
+                commands.first(),
+                Some(SessionCommand::Input(nesclient::v4::InputMessage::Key(key)))
+                    if key.action == KeyAction::Up && key.window == 7
+            ),
+            "the held key is released first"
+        );
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                SessionCommand::Control(ControlMessage::ControlReleased { window: 7, .. })
+            )),
+            "the lease is released in the same batch"
+        );
+        assert_eq!(
+            commands.last(),
+            Some(&SessionCommand::Finish),
+            "Finish is always last, so the driver drains everything before it"
+        );
+    }
+
     /// The single-window app's input state is the same `ControlUi` a presenter
     /// uses: it starts as a viewer for the one selected window and has nothing
     /// to address when no window was selected.
@@ -3455,6 +3545,31 @@ mod tests {
             ),
             Vec::new(),
             "a second release has no local lease to end"
+        );
+    }
+
+    /// A stop is queued after the close's releases and `Finish`; an empty queue
+    /// at that instant must not end the session before they are read.
+    #[test]
+    fn a_stop_with_an_open_command_queue_does_not_end_the_session() {
+        let stop = AtomicBool::new(true);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let commands = Some(rx);
+        assert!(
+            !stopped_with_no_more_commands(&stop, &commands),
+            "stop alone does not win over a command channel that can still carry Finish"
+        );
+
+        // The driver only learns the channel is gone by observing the close.
+        drop(tx);
+        let commands: Option<mpsc::UnboundedReceiver<SessionCommand>> = None;
+        assert!(
+            stopped_with_no_more_commands(&stop, &commands),
+            "a closed queue is the point at which stop can end the session"
+        );
+        assert!(
+            !stopped_with_no_more_commands(&AtomicBool::new(false), &commands),
+            "no stop still means keep serving"
         );
     }
 

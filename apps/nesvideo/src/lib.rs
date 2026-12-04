@@ -1073,23 +1073,39 @@ impl NestriApp {
         }
     }
 
+    /// Queue the selected window's final releases and end the session.
+    ///
+    /// Held keys and buttons go first, then one `ControlReleased`, then
+    /// `Finish`, all on the ordered command queue. The queue is filled before
+    /// the stop flag is set: a driver that saw stop with an empty queue would
+    /// exit before reading any of them. The handle is then awaited, because
+    /// exiting the event loop drops the runtime and would abort a driver that
+    /// still had the close queued.
+    fn v4_shutdown(&mut self) {
+        let commands = self.v4_release_before_close();
+        let stop = self.stop_signal.clone();
+        crate::multi::app::queue_shutdown(commands, |command| self.v4_send(command), &stop);
+        if let Some(mut handle) = self.v4_handle.take() {
+            handle.wait_finished();
+        }
+    }
+
     /// Give up the selected window's lease before the session stops.
     ///
-    /// Held keys and buttons go first, then one `ControlReleased`, all on the
-    /// ordered command queue. `Finish` is left to [`v4::V4SessionHandle::stop`],
-    /// which appends it after these commands.
-    fn v4_release_before_close(&mut self) {
-        let Some(mut control) = self.v4_control.take() else {
-            return;
+    /// Held keys and buttons go first, then one `ControlReleased`, then
+    /// `Finish`. `Finish` is part of this batch rather than left to
+    /// [`v4::V4SessionHandle::stop`] so nothing can be queued after it. The
+    /// returned commands are queued by [`Self::v4_shutdown`], before it sets
+    /// stop.
+    fn v4_release_before_close(&mut self) -> Vec<v4::SessionCommand> {
+        let commands = match self.v4_control.take() {
+            Some(mut control) => crate::multi::app::shutdown_commands(&mut control),
+            None => vec![v4::SessionCommand::Finish],
         };
-        let commands = crate::multi::app::shutdown_commands(&mut control)
-            .into_iter()
-            .filter(|command| !matches!(command, v4::SessionCommand::Finish))
-            .collect();
-        self.v4_send_all(commands);
         self.v4_control_events = None;
         self.v4_presence = PresenceTracker::new();
         self.v4_cursors = RemoteCursors::new();
+        commands
     }
 
     /// Ask the host for the selected window's input lease.
@@ -1467,11 +1483,7 @@ impl ApplicationHandler for NestriApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                self.stop_signal.store(true, Ordering::SeqCst);
-                self.v4_release_before_close();
-                if let Some(h) = self.v4_handle.take() {
-                    h.stop();
-                }
+                self.v4_shutdown();
                 if let Some(ref h) = self.iroh_handle {
                     h.stop();
                 }
@@ -1740,10 +1752,7 @@ impl ApplicationHandler for NestriApp {
                 }
 
                 if self.stop_signal.load(Ordering::Relaxed) {
-                    self.v4_release_before_close();
-                    if let Some(h) = self.v4_handle.take() {
-                        h.stop();
-                    }
+                    self.v4_shutdown();
                     if let Some(ref h) = self.iroh_handle {
                         h.stop();
                     }
@@ -2310,12 +2319,7 @@ impl ApplicationHandler for NestriApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.v4_release_before_close();
-        if let Some(handle) = self.v4_handle.take() {
-            // Asks the driver to drain queued control and close; it no longer
-            // aborts, so a final release is not torn mid-frame.
-            handle.stop();
-        }
+        self.v4_shutdown();
         if let Some(dumper) = self.dumper.take() {
             if let Err(e) = dumper.finish() {
                 tracing::error!("run.json: {e}");
