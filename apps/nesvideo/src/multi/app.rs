@@ -47,7 +47,7 @@ use crate::input::KeyMode;
 use crate::multi::catalog::CatalogUpdate;
 use crate::multi::cursors::{RemoteCursors, picture_coordinates, picture_rect};
 use crate::multi::input::{
-    ControlState, ControlUi, InputRoute, MenuAction, UiKeyEvent, draw_control_menu,
+    ControlState, ControlUi, InputRoute, MenuAction, PresenceTracker, UiKeyEvent, draw_control_menu,
 };
 use crate::multi::placement::{FocusOwner, MonitorRect, PlacementMemory};
 use crate::multi::plan::{WindowPlan, WindowSpec};
@@ -63,15 +63,6 @@ use crate::v4::{SessionCommand, V4SessionConfig, v4_id_from_codec};
 /// notice a resize and to look alive, the same floor the single-window app
 /// uses.
 const IDLE_REDRAW: Duration = Duration::from_millis(66);
-
-/// The fastest rate at which a presenter sends its own pointer presence.
-///
-/// Presence is display, not input: a viewer cannot act on more than a few
-/// dozen cursor updates a second, and each one occupies the ordered control
-/// queue that also carries releases. Motion is coalesced to the latest
-/// position and sent no faster than this; a button change or cursor exit is
-/// sent immediately.
-const PRESENCE_SEND_INTERVAL: Duration = Duration::from_millis(33);
 
 /// One presented window: its native window, its v4 session and its renderer.
 ///
@@ -104,21 +95,11 @@ pub struct Presenter {
     /// and any future picture-space overlay. Created once so the glyph atlas
     /// outlives a frame.
     pub paint: crate::overlay::PaintOverlay,
-    /// Pointer buttons currently down locally, as the presence bitmask.
-    ///
-    /// Presence is sent for every presenter, not only the controller, so this
-    /// cannot be the input layer's held-button map: that one only records a
-    /// controller's buttons and is empty for a viewer.
-    pub presence_buttons: u8,
-    /// The newest position not yet sent, coalescing motion to one frame.
-    ///
-    /// A mouse reports far faster than the wire needs; sending every event
-    /// would put the whole motion stream on the presenter's ordered control
-    /// queue. Only the latest matters, and the rate is capped in
-    /// [`MultiWindowApp::flush_presence`].
-    pub pending_presence: Option<CursorPresence>,
-    /// When this presenter last put a presence frame on its session.
-    pub last_presence_sent: Option<Instant>,
+    /// Pointer buttons and coalesced, rate-limited presence for this
+    /// presenter. Presence is sent for every presenter, not only the
+    /// controller, so this cannot be the input layer's held-button map: that
+    /// one only records a controller's buttons and is empty for a viewer.
+    pub(crate) presence: PresenceTracker,
 }
 
 impl Drop for Presenter {
@@ -852,9 +833,7 @@ impl MultiWindowApp {
             surface_size: (spec.width, spec.height),
             control,
             paint: crate::overlay::PaintOverlay::new(),
-            presence_buttons: 0,
-            pending_presence: None,
-            last_presence_sent: None,
+            presence: PresenceTracker::new(),
         };
         if let Err(mut rejected) = self.presenters.attach(spec.id, window_id, presenter) {
             // Backstop only: duplicate admission and winit's unique WindowIds
@@ -1122,13 +1101,7 @@ impl MultiWindowApp {
                     // The presence mask is independent of the input route: a
                     // viewer's button is not applied to a seat, but other
                     // viewers still see it held.
-                    if let Some(bit) = presence_button_bit(button) {
-                        if pressed {
-                            presenter.presence_buttons |= bit;
-                        } else {
-                            presenter.presence_buttons &= !bit;
-                        }
-                    }
+                    presenter.presence.set_button(button, pressed);
                     Self::queue_presence(presenter, remote, false);
                     Self::flush_presence(presenter, true);
                 }
@@ -1195,22 +1168,8 @@ impl MultiWindowApp {
     /// This only records the latest position. [`Self::flush_presence`] decides
     /// when it goes on the wire, so a burst of motion costs one control frame.
     fn queue_presence(presenter: &mut Presenter, remote: RemoteWindowId, removed: bool) {
-        let Ok(window) = u32::try_from(remote) else {
-            tracing::warn!(
-                window = remote,
-                "cursor presence cannot name a window id wider than u32"
-            );
-            return;
-        };
-        let (x, y) = presenter.control.pointer();
-        presenter.pending_presence = Some(CursorPresence {
-            connection: 0,
-            window,
-            x,
-            y,
-            buttons: presenter.presence_buttons,
-            removed,
-        });
+        let pointer = presenter.control.pointer();
+        presenter.presence.queue(remote, pointer, removed);
     }
 
     /// Send the coalesced presence when the rate allows, or when forced.
@@ -1220,28 +1179,16 @@ impl MultiWindowApp {
     /// moving pointer is. A queue that has closed is the session ending, so the
     /// update is dropped rather than retried.
     fn flush_presence(presenter: &mut Presenter, force: bool) {
-        let Some(presence) = presenter.pending_presence else {
+        let Some(presence) = presenter.presence.take_due(force, Instant::now()) else {
             return;
         };
-        let now = Instant::now();
-        let due = force
-            || presence.removed
-            || presenter
-                .last_presence_sent
-                .is_none_or(|last| now.duration_since(last) >= PRESENCE_SEND_INTERVAL);
-        if !due {
-            return;
-        }
-        presenter.pending_presence = None;
-        if presenter
+        if !presenter
             .session
             .session
             .send_command(SessionCommand::Control(ControlMessage::CursorPresence(
                 presence,
             )))
         {
-            presenter.last_presence_sent = Some(now);
-        } else {
             tracing::warn!(
                 window = presence.window,
                 "session command queue closed; dropping a presence update"
@@ -1559,15 +1506,6 @@ pub(crate) fn wheel_delta(delta: &MouseScrollDelta) -> (bool, i32) {
             }
         }
     }
-}
-
-/// The presence bitmask bit for a wire button number.
-///
-/// Bit 7 is the protocol's "cursor left" marker, so only buttons 0..=6 have a
-/// presence bit. A higher button still travels as input; it simply has no
-/// representation in the presence mask.
-fn presence_button_bit(button: u8) -> Option<u8> {
-    if button < 7 { Some(1 << button) } else { None }
 }
 
 /// Whether a reported surface size asks the renderer for a new swapchain.
@@ -1956,6 +1894,7 @@ impl ApplicationHandler<CatalogEvent> for MultiWindowApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::multi::input::presence_button_bit;
     use nesclient::v4::InputMessage;
     use nesprotocol::v4::control::{CaptureSources, WindowRole};
     use nesprotocol::v4::ids::WindowId as RemoteWindowId;
@@ -2183,6 +2122,33 @@ mod tests {
         assert!(
             registry.presenter_mut(winit_id(999)).is_none(),
             "an unknown winit id routes nowhere"
+        );
+    }
+
+    /// A native `WindowId` resolves to exactly one slot, and that slot names
+    /// the remote window and committed picture size input is addressed to.
+    #[test]
+    fn a_native_window_id_resolves_to_its_remote_id_and_picture_size() {
+        let mut registry =
+            PresenterRegistry::new(plan(vec![spec(7, 1280, 720), spec(8, 800, 600)]));
+        registry
+            .attach(7, winit_id(100), CountingPresenter::default())
+            .expect("window 7 has a slot");
+        registry
+            .attach(8, winit_id(101), CountingPresenter::default())
+            .expect("window 8 has a slot");
+
+        let first = registry
+            .spec_for(winit_id(100))
+            .expect("the first native id resolves");
+        assert_eq!((first.id, first.width, first.height), (7, 1280, 720));
+        let second = registry
+            .spec_for(winit_id(101))
+            .expect("the second native id resolves");
+        assert_eq!((second.id, second.width, second.height), (8, 800, 600));
+        assert!(
+            registry.spec_for(winit_id(999)).is_none(),
+            "an unknown native id routes nowhere"
         );
     }
 

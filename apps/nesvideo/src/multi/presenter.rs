@@ -15,7 +15,7 @@
 //! this window.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use nesprotocol::v4::control::ClientProfile;
@@ -96,6 +96,12 @@ pub(crate) fn start_supervised_presenter_session(
     let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (control_event_tx, control_events) =
         tokio::sync::mpsc::channel(crate::v4::CONTROL_EVENT_QUEUE);
+    let picture_size = Arc::new(AtomicU64::new(
+        config
+            .window_size
+            .map(|(width, height)| crate::v4::pack_picture_size(width, height))
+            .unwrap_or(0),
+    ));
 
     let task = runtime.spawn(supervise(
         config,
@@ -105,6 +111,7 @@ pub(crate) fn start_supervised_presenter_session(
         Some(commands_rx),
         queued.clone(),
         control_event_tx,
+        picture_size.clone(),
         stop,
         window,
         decode_counts,
@@ -112,7 +119,7 @@ pub(crate) fn start_supervised_presenter_session(
 
     Ok(PresenterSession {
         decode,
-        session: V4SessionHandle::from_task(task, commands_tx.clone(), queued),
+        session: V4SessionHandle::from_task(task, commands_tx.clone(), queued, picture_size),
         commands: commands_tx,
         control_events,
     })
@@ -134,6 +141,7 @@ async fn supervise(
     mut commands: Option<tokio::sync::mpsc::UnboundedReceiver<crate::v4::SessionCommand>>,
     queued: Arc<std::sync::atomic::AtomicUsize>,
     control_events: tokio::sync::mpsc::Sender<nesprotocol::v4::control::ControlMessage>,
+    picture_size: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     window: Arc<Window>,
     decode_counts: Arc<nesrecon::FrameCounts>,
@@ -153,6 +161,7 @@ async fn supervise(
             &mut commands,
             &queued,
             control_events.clone(),
+            &picture_size,
             stop.clone(),
             window.clone(),
             decode_counts.clone(),
@@ -174,6 +183,10 @@ async fn supervise(
                     break;
                 }
                 reprofiles += 1;
+                picture_size.store(
+                    crate::v4::pack_picture_size(width, height),
+                    Ordering::Relaxed,
+                );
                 config.window_size = Some((width, height));
                 match checked_profile(
                     v4_id_from_codec(config.codec),

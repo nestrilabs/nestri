@@ -18,12 +18,13 @@
 //!   gone, using the same one control stream as everything else.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use nesclient::v4::InputMessage;
 use nespaint::{Bounds, Corners, Fill, Quad, Rgba, Scene, Text, TextStyle};
 use nesprotocol::v4::ids::WindowId as RemoteWindowId;
 use nesprotocol::v4::input::{
-    CONTROL_RELEASE_RELEASED, KeyAction, KeyInput, PointerInput, PointerKind,
+    CONTROL_RELEASE_RELEASED, CursorPresence, KeyAction, KeyInput, PointerInput, PointerKind,
 };
 use winit::event::{ElementState, KeyEvent};
 use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
@@ -623,6 +624,113 @@ fn menu_modifiers_clear(modifiers: ModifiersState) -> bool {
     !modifiers.control_key() && !modifiers.alt_key() && !modifiers.super_key()
 }
 
+/// The presence bitmask bit for a wire button number.
+///
+/// Bit 7 is the protocol's "cursor left" marker, so only buttons 0..=6 have a
+/// presence bit. A higher button still travels as input; it simply has no
+/// representation in the presence mask.
+pub(crate) fn presence_button_bit(button: u8) -> Option<u8> {
+    if button < 7 { Some(1 << button) } else { None }
+}
+
+/// The fastest rate at which one client sends pointer presence.
+///
+/// Presence is display, not input: a viewer cannot act on more than a few
+/// dozen cursor updates a second, and each one occupies the ordered control
+/// queue that also carries releases. Motion is coalesced to the latest
+/// position and sent no faster than this; a button change or cursor exit is
+/// sent immediately.
+const PRESENCE_SEND_INTERVAL: Duration = Duration::from_millis(33);
+
+/// One presenter's cursor presence: its buttons, latest position and send rate.
+///
+/// This is shared by a multi-window presenter and the single-window app so
+/// both publish the same fixed point, with the same coalescing and the same
+/// rate limit. `connection` is always 0 on the wire: only the host knows the
+/// client's connection id.
+#[derive(Debug)]
+pub(crate) struct PresenceTracker {
+    buttons: u8,
+    pending: Option<CursorPresence>,
+    last_sent: Option<Instant>,
+}
+
+impl PresenceTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            buttons: 0,
+            pending: None,
+            last_sent: None,
+        }
+    }
+
+    /// Record a button press or release in the presence mask. The mask is
+    /// independent of the input route: a viewer's click is still shown held.
+    pub(crate) fn set_button(&mut self, button: u8, pressed: bool) {
+        if let Some(bit) = presence_button_bit(button) {
+            if pressed {
+                self.buttons |= bit;
+            } else {
+                self.buttons &= !bit;
+            }
+        }
+    }
+
+    /// Remember the latest position for `window`, coalescing any earlier one.
+    ///
+    /// Returns `false` when the remote id does not fit the wire's `u32` window
+    /// field; nothing is queued in that case.
+    pub(crate) fn queue(
+        &mut self,
+        window: RemoteWindowId,
+        pointer: (u32, u32),
+        removed: bool,
+    ) -> bool {
+        let Ok(window) = u32::try_from(window) else {
+            tracing::warn!(
+                window,
+                "cursor presence cannot name a window id wider than u32"
+            );
+            return false;
+        };
+        self.pending = Some(CursorPresence {
+            connection: 0,
+            window,
+            x: pointer.0,
+            y: pointer.1,
+            buttons: self.buttons,
+            removed,
+        });
+        true
+    }
+
+    /// The newest queued presence, if any has not been sent.
+    ///
+    /// Test-facing: the production paths only need [`Self::take_due`].
+    #[cfg(test)]
+    pub(crate) fn pending(&self) -> Option<CursorPresence> {
+        self.pending
+    }
+
+    /// Take the queued presence when the rate allows, when `force`d, or when
+    /// it is a removal. Records the send time, so the caller must actually
+    /// send what it gets.
+    pub(crate) fn take_due(&mut self, force: bool, now: Instant) -> Option<CursorPresence> {
+        let presence = self.pending?;
+        let due = force
+            || presence.removed
+            || self
+                .last_sent
+                .is_none_or(|last| now.duration_since(last) >= PRESENCE_SEND_INTERVAL);
+        if !due {
+            return None;
+        }
+        self.pending = None;
+        self.last_sent = Some(now);
+        Some(presence)
+    }
+}
+
 /// Draw one presenter's open control menu at the top-left of its window.
 ///
 /// The `ControlUi` builds the lines; this is only presentation. `scale` is the
@@ -731,6 +839,109 @@ mod tests {
         let mut closed = Scene::new();
         draw_control_menu("", 1.0, &mut text, &mut closed);
         assert!(closed.primitives.is_empty(), "a closed menu draws nothing");
+    }
+
+    #[test]
+    fn presence_is_published_and_coalesced_to_the_latest_position() {
+        let mut presence = PresenceTracker::new();
+        presence.set_button(0, true);
+
+        assert!(presence.queue(7, (100_000, 200_000), false));
+        assert!(
+            presence.queue(7, (300_000, 400_000), false),
+            "the newest position replaces the queued one"
+        );
+
+        let queued = presence.pending().expect("one presence is waiting");
+        assert_eq!(queued.connection, 0, "the host fills in the connection id");
+        assert_eq!(
+            (queued.window, queued.x, queued.y),
+            (7, 300_000, 400_000),
+            "the latest position for its own window"
+        );
+        assert_eq!(queued.buttons, 0b1, "the held button is reported");
+        assert!(!queued.removed);
+    }
+
+    #[test]
+    fn presence_is_rate_limited_but_forced_and_removal_go_at_once() {
+        let start = Instant::now();
+        let mut presence = PresenceTracker::new();
+
+        presence.queue(7, (1, 2), false);
+        assert!(
+            presence.take_due(false, start).is_some(),
+            "the first update goes immediately"
+        );
+
+        presence.queue(7, (3, 4), false);
+        assert!(
+            presence
+                .take_due(false, start + Duration::from_millis(1))
+                .is_none(),
+            "motion inside the interval is coalesced, not sent"
+        );
+        assert!(
+            presence
+                .take_due(true, start + Duration::from_millis(1))
+                .is_some(),
+            "a button change forces the latest position through"
+        );
+
+        presence.queue(7, (5, 6), true);
+        assert!(
+            presence
+                .take_due(false, start + Duration::from_millis(2))
+                .is_some(),
+            "a removal is never rate-limited"
+        );
+        assert!(presence.pending().is_none());
+    }
+
+    #[test]
+    fn a_consumed_presence_is_drawn_and_h_hides_it_without_forgetting_it() {
+        use crate::multi::cursors::RemoteCursors;
+        use nespaint::{Bounds, Scene, Text};
+
+        let mut cursors = RemoteCursors::new();
+        assert!(cursors.update(CursorPresence {
+            connection: 1,
+            window: 7,
+            x: 500_000,
+            y: 500_000,
+            buttons: 0,
+            removed: false,
+        }));
+        let mut control = ControlUi::new(7);
+        let area = Bounds::new(0.0, 0.0, 800.0, 600.0);
+        let mut text = Text::geist();
+
+        let mut shown = Scene::new();
+        cursors.draw(
+            7,
+            area,
+            control.cursors_hidden(),
+            &mut text,
+            1.0,
+            &mut shown,
+        );
+        assert!(
+            !shown.primitives.is_empty(),
+            "the consumed presence is drawn"
+        );
+
+        control.toggle_remote_cursors();
+        let mut hidden = Scene::new();
+        cursors.draw(
+            7,
+            area,
+            control.cursors_hidden(),
+            &mut text,
+            1.0,
+            &mut hidden,
+        );
+        assert!(hidden.primitives.is_empty(), "H suppresses drawing only");
+        assert_eq!(cursors.len(), 1, "the cursor is still known");
     }
 
     #[test]

@@ -21,7 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -130,6 +130,29 @@ pub struct V4SessionHandle {
     /// Commands sent but not yet taken by the driver, for [`command_fits`].
     /// The queue itself is unbounded so releases cannot fail to enqueue.
     queued: Arc<AtomicUsize>,
+    /// The picture size this session is committed to, packed by
+    /// [`pack_picture_size`]. `0` is unknown. The driver publishes it on the
+    /// selected `WindowChanged` and on every reprofile, so the shell maps
+    /// pointer input into the picture the renderer actually letterboxes.
+    picture_size: Arc<AtomicU64>,
+}
+
+/// Pack a committed picture size into one atomic word. Zero dimensions are
+/// unknown, never a real picture.
+pub(crate) fn pack_picture_size(width: u32, height: u32) -> u64 {
+    if width == 0 || height == 0 {
+        return 0;
+    }
+    (u64::from(width) << 32) | u64::from(height)
+}
+
+/// Unpack what [`pack_picture_size`] wrote. `None` means the picture is not
+/// known yet, and pointer input must not assume the surface is the picture.
+pub(crate) fn unpack_picture_size(packed: u64) -> Option<(u32, u32)> {
+    if packed == 0 {
+        return None;
+    }
+    Some(((packed >> 32) as u32, packed as u32))
 }
 
 /// One command for a session driver, in arrival order.
@@ -214,6 +237,15 @@ impl V4SessionHandle {
             return false;
         }
         true
+    }
+
+    /// The picture this session is committed to, read at event time.
+    ///
+    /// `None` means the committed size is not known yet: a pointer event must
+    /// not be mapped against the surface instead, because the renderer
+    /// letterboxes and the two rectangles differ.
+    pub fn picture_size(&self) -> Option<(u32, u32)> {
+        unpack_picture_size(self.picture_size.load(Ordering::Relaxed))
     }
 }
 
@@ -1095,11 +1127,13 @@ impl V4SessionHandle {
         task: tokio::task::JoinHandle<()>,
         commands: mpsc::UnboundedSender<SessionCommand>,
         queued: Arc<AtomicUsize>,
+        picture_size: Arc<AtomicU64>,
     ) -> Self {
         Self {
             _task: task,
             commands,
             queued,
+            picture_size,
         }
     }
 }
@@ -1199,6 +1233,12 @@ pub fn start_presenter_session(
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
     let queued = Arc::new(AtomicUsize::new(0));
     let (control_event_tx, control_events) = mpsc::channel(CONTROL_EVENT_QUEUE);
+    let picture_size = Arc::new(AtomicU64::new(
+        config
+            .window_size
+            .map(|(width, height)| pack_picture_size(width, height))
+            .unwrap_or(0),
+    ));
 
     let task = runtime.spawn(drive_session(
         config,
@@ -1208,6 +1248,7 @@ pub fn start_presenter_session(
         Some(commands_rx),
         queued.clone(),
         control_event_tx,
+        picture_size.clone(),
         stop,
         window,
         decode_counts,
@@ -1216,7 +1257,7 @@ pub fn start_presenter_session(
 
     Ok(PresenterSession {
         decode,
-        session: V4SessionHandle::from_task(task, commands_tx.clone(), queued),
+        session: V4SessionHandle::from_task(task, commands_tx.clone(), queued, picture_size),
         commands: commands_tx,
         control_events,
     })
@@ -1631,6 +1672,7 @@ pub(crate) async fn run_session(
     commands: &mut Option<mpsc::UnboundedReceiver<SessionCommand>>,
     queued: &AtomicUsize,
     control_events: mpsc::Sender<ControlMessage>,
+    picture_size: &Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     _window: Arc<Window>,
     decode_counts: Arc<nesrecon::FrameCounts>,
@@ -1693,7 +1735,17 @@ pub(crate) async fn run_session(
             planned_height = config.window_size.map(|size| size.1),
             "the streaming catalog replayed a different picture; re-dialing at that size"
         );
+        picture_size.store(pack_picture_size(width, height), Ordering::Relaxed);
         return SessionEnd::Reprofile { width, height };
+    }
+
+    // The replayed catalog is the authority for the picture this session is
+    // subscribing at. Publish it before any pointer event can be mapped.
+    if let Some(info) = &chosen {
+        picture_size.store(
+            pack_picture_size(info.width, info.height),
+            Ordering::Relaxed,
+        );
     }
 
     let mut selected = chosen.as_ref().map(|info| info.id);
@@ -1942,6 +1994,15 @@ pub(crate) async fn run_session(
                         // old session; re-subscribe at the new size so the next
                         // assignment matches the buffer that produced the change.
                         ControlMessage::WindowChanged(info) if selected == Some(info.id) => {
+                            // The committed picture moved. Publish it before
+                            // the resubscribe so pointer mapping uses the new
+                            // rectangle, not the launch one.
+                            if info.width != 0 && info.height != 0 {
+                                picture_size.store(
+                                    pack_picture_size(info.width, info.height),
+                                    Ordering::Relaxed,
+                                );
+                            }
                             let catalog: Vec<WindowInfo> =
                                 client.session.catalog().iter().cloned().collect();
                             let current = client.session.profile().clone();
@@ -2225,6 +2286,7 @@ async fn drive_session(
     mut commands: Option<mpsc::UnboundedReceiver<SessionCommand>>,
     queued: Arc<AtomicUsize>,
     control_events: mpsc::Sender<ControlMessage>,
+    picture_size: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     window: Arc<Window>,
     decode_counts: Arc<nesrecon::FrameCounts>,
@@ -2240,6 +2302,7 @@ async fn drive_session(
             &mut commands,
             &queued,
             control_events.clone(),
+            &picture_size,
             stop.clone(),
             window.clone(),
             decode_counts.clone(),
@@ -2250,6 +2313,7 @@ async fn drive_session(
             SessionEnd::Stopped => return,
             SessionEnd::Reprofile { width, height } if reprofiles < DIAL_ATTEMPTS => {
                 reprofiles += 1;
+                picture_size.store(pack_picture_size(width, height), Ordering::Relaxed);
                 config.window_size = Some((width, height));
                 match profile_at(&config, width, height) {
                     Ok(corrected) => {
@@ -3025,6 +3089,39 @@ mod tests {
         assert!(
             !refusal_closes_window(Some(&no_source), Some(V4_WINDOW)),
             "CAPTURE_UNAVAILABLE leaves the presentation open for a retry"
+        );
+    }
+
+    /// The handle publishes the committed picture size; a later WindowChanged
+    /// or reprofile changes what `picture_size()` reports, and unknown is
+    /// `None` rather than a zero rectangle.
+    #[test]
+    fn a_published_picture_size_changes_at_event_time() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime for the handle task");
+        let task = runtime.spawn(async {});
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        let picture = Arc::new(AtomicU64::new(pack_picture_size(1280, 720)));
+        let handle = V4SessionHandle::from_task(
+            task,
+            commands,
+            Arc::new(AtomicUsize::new(0)),
+            picture.clone(),
+        );
+
+        assert_eq!(handle.picture_size(), Some((1280, 720)));
+        // What the driver does on a selected WindowChanged / reprofile.
+        picture.store(pack_picture_size(1920, 1080), Ordering::Relaxed);
+        assert_eq!(
+            handle.picture_size(),
+            Some((1920, 1080)),
+            "the new committed picture is read at the next event"
+        );
+        assert_eq!(
+            unpack_picture_size(pack_picture_size(0, 0)),
+            None,
+            "no committed picture is unknown, not a zero-sized rect"
         );
     }
 

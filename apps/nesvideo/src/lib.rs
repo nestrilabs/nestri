@@ -26,7 +26,8 @@ use winit::window::{Fullscreen, Window, WindowId};
 use nesrecon::{PresentSurface, Reconstructor};
 use overlay::PaintOverlay;
 
-use multi::input::{ControlState, InputRoute, MenuAction, UiKeyEvent};
+use multi::cursors::RemoteCursors;
+use multi::input::{ControlState, InputRoute, MenuAction, PresenceTracker, UiKeyEvent};
 use nesprotocol::v4::control::ControlMessage;
 
 /// The app owns the window; `nesrecon` owns the surface built from it and the
@@ -42,6 +43,28 @@ use nesprotocol::v4::control::ControlMessage;
 /// only about the events that arrive afterwards.
 fn should_forward_key(down: bool, gate_open: bool, already_down: bool) -> bool {
     if down { gate_open } else { already_down }
+}
+
+/// Map a window position into the committed picture's normalized millionths.
+///
+/// `picture` is what the session driver published, not the surface: the
+/// renderer letterboxes, so the two rectangles differ. `None` means the
+/// committed size is not known yet; the caller must drop the pointer event
+/// rather than assume the surface is the picture.
+fn v4_pointer_position(
+    picture: Option<(u32, u32)>,
+    surface: (u32, u32),
+    position: winit::dpi::PhysicalPosition<f64>,
+) -> Option<(u32, u32)> {
+    let (width, height) = picture?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(multi::app::normalized_position(
+        position,
+        surface,
+        (width, height),
+    ))
 }
 
 /// What this client can decode, as the capability message the host reads.
@@ -285,9 +308,13 @@ pub struct NestriApp {
     /// Host control frames for the single v4 session, in arrival order.
     /// Drained in `about_to_wait`; the driver never applies a grant.
     v4_control_events: Option<mpsc::Receiver<nesprotocol::v4::control::ControlMessage>>,
-    /// The selected window's picture size, for normalizing pointer input. The
-    /// surface can be a different size when it is letterboxed.
-    v4_picture_size: Option<(u32, u32)>,
+    /// This client's own pointer presence: coalesced motion, held buttons and
+    /// the same send rate a presenter uses. Presence is sent for a viewer too:
+    /// it is display, not input.
+    v4_presence: PresenceTracker,
+    /// Every other viewer's pointer for the selected window, drawn in the
+    /// picture rect. The map is independent of the local H toggle.
+    v4_cursors: RemoteCursors,
     audio_decode_handle: Option<nesclient::AudioDecodeHandle>,
     // Declared before `renderer` so it drops (joining the decode thread and
     // freeing GPU resources) before the renderer destroys the shared device.
@@ -415,7 +442,8 @@ impl NestriApp {
             v4_handle: None,
             v4_control: None,
             v4_control_events: None,
-            v4_picture_size: None,
+            v4_presence: PresenceTracker::new(),
+            v4_cursors: RemoteCursors::new(),
             audio_decode_handle: None,
             video_decode_handle: None,
             input_tx: None,
@@ -737,13 +765,13 @@ impl NestriApp {
             // The selected window is the presenter's remote id; input and the
             // lease are addressed to it. A session with no window has nothing
             // to address, so it stays a picture with no input state.
-            let picture = config.window.and_then(|_| config.window_size);
             let control = v4::single_window_control(&config);
             match v4::spawn_v4_session(config, self) {
                 Ok(control_events) => {
                     self.v4_control = control;
                     self.v4_control_events = Some(control_events);
-                    self.v4_picture_size = picture;
+                    self.v4_presence = PresenceTracker::new();
+                    self.v4_cursors = RemoteCursors::new();
                 }
                 Err(error) => {
                     tracing::error!("v4 session: {error:#}");
@@ -983,6 +1011,32 @@ impl NestriApp {
             .is_some_and(|handle| handle.send_command(command))
     }
 
+    /// The committed picture size, published by the session driver.
+    ///
+    /// `None` is unknown. The surface is not a substitute: the renderer
+    /// letterboxes the picture, and mapping against the surface would put a
+    /// pointer in the wrong place. Pointer input is dropped until this is Some.
+    fn v4_picture(&self) -> Option<(u32, u32)> {
+        self.v4_handle
+            .as_ref()
+            .and_then(|handle| handle.picture_size())
+    }
+
+    /// Send the coalesced presence when the rate allows, or when forced.
+    fn flush_v4_presence(&mut self, force: bool) {
+        let Some(presence) = self.v4_presence.take_due(force, Instant::now()) else {
+            return;
+        };
+        if !self.v4_send(v4::SessionCommand::Control(ControlMessage::CursorPresence(
+            presence,
+        ))) {
+            tracing::warn!(
+                window = presence.window,
+                "session command queue closed; dropping a presence update"
+            );
+        }
+    }
+
     /// Queue a batch in order. A closed queue is the session ending; the rest
     /// are dropped rather than retried, exactly as the multi path does.
     fn v4_send_all(&mut self, commands: Vec<v4::SessionCommand>) {
@@ -1006,10 +1060,8 @@ impl NestriApp {
             .collect();
         self.v4_send_all(commands);
         self.v4_control_events = None;
-        self.v4_picture_size = None;
-        if let Some(overlay) = self.overlay.as_mut() {
-            overlay.control = None;
-        }
+        self.v4_presence = PresenceTracker::new();
+        self.v4_cursors = RemoteCursors::new();
     }
 
     /// Ask the host for the selected window's input lease.
@@ -1049,7 +1101,6 @@ impl NestriApp {
         };
         self.v4_send_all(commands);
         tracing::info!(window, "released control");
-        self.sync_v4_control_overlay();
         true
     }
 
@@ -1074,7 +1125,6 @@ impl NestriApp {
         ));
         self.v4_send_all(commands);
         tracing::info!(window, request_id, accept, "answered a control request");
-        self.sync_v4_control_overlay();
         true
     }
 
@@ -1105,26 +1155,13 @@ impl NestriApp {
                 }
             }
         }
-        self.sync_v4_control_overlay();
-    }
-
-    /// Publish the open control menu's text to the debug overlay, or clear it.
-    ///
-    /// The `ControlUi` owns the state machine; the overlay only draws the text
-    /// it builds. When the debug overlay is off or the stats bar, the redraw
-    /// draws this text through `PaintOverlay` directly.
-    fn sync_v4_control_overlay(&mut self) {
-        let text = self
-            .v4_control
-            .as_ref()
-            .filter(|control| control.overlay_open())
-            .map(|control| control.control_menu_text());
-        if let Some(overlay) = self.overlay.as_mut() {
-            overlay.control = text;
-        }
     }
 
     /// Route one native event to the single v4 session's control state.
+    ///
+    /// The control menu is local UI drawn through `PaintOverlay` directly; the
+    /// debug overlay's chord is not available in v4, so `DebugOverlay.control`
+    /// is not published. The menu's state lives only in `ControlUi`.
     ///
     /// Returns `true` when the v4 path owns the event. Only then is the v2
     /// input path skipped, so a file/live/gamepad session keeps its existing
@@ -1135,7 +1172,8 @@ impl NestriApp {
         }
         let mut commands: Vec<v4::SessionCommand> = Vec::new();
         let mut menu_action = None;
-        let mut refresh_overlay = false;
+        let mut presence_flush = None;
+        let picture = self.v4_picture();
         {
             let Some(control) = self.v4_control.as_mut() else {
                 return false;
@@ -1150,9 +1188,10 @@ impl NestriApp {
                         InputRoute::Send(input) => {
                             commands.push(v4::SessionCommand::Input(input));
                         }
-                        InputRoute::Toggled => refresh_overlay = true,
                         InputRoute::Menu(action) => menu_action = Some(action),
-                        InputRoute::Dropped => {}
+                        // The chord is local UI; the next redraw reads the
+                        // open state from the control UI.
+                        InputRoute::Toggled | InputRoute::Dropped => {}
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {
@@ -1164,26 +1203,51 @@ impl NestriApp {
                             (size.width, size.height)
                         })
                         .unwrap_or((0, 0));
-                    let picture = self.v4_picture_size.unwrap_or(surface);
-                    let (x, y) =
-                        crate::multi::app::normalized_position(*position, surface, picture);
+                    let Some((x, y)) = v4_pointer_position(picture, surface, *position) else {
+                        // The committed picture is not known yet. Mapping
+                        // against the surface would place the pointer in a
+                        // letterbox bar; drop the event until it is.
+                        return true;
+                    };
                     if let InputRoute::Send(input) = control.pointer_motion(x, y) {
                         commands.push(v4::SessionCommand::Input(input));
                     }
+                    let pointer = control.pointer();
+                    self.v4_presence.queue(control.window(), pointer, false);
+                    presence_flush = Some(false);
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
+                    if picture.is_none() {
+                        return true;
+                    }
                     if let Some(button) = crate::multi::app::pointer_button(*button) {
                         let pressed = *state == ElementState::Pressed;
                         if let InputRoute::Send(input) = control.pointer_button(button, pressed) {
                             commands.push(v4::SessionCommand::Input(input));
                         }
+                        // Presence is not gated by the lease: a viewer's click
+                        // still shows held to the other viewers.
+                        self.v4_presence.set_button(button, pressed);
+                        let pointer = control.pointer();
+                        self.v4_presence.queue(control.window(), pointer, false);
+                        presence_flush = Some(true);
                     }
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
+                    if picture.is_none() {
+                        return true;
+                    }
                     let (horizontal, amount) = crate::multi::app::wheel_delta(delta);
                     if let InputRoute::Send(input) = control.scroll(horizontal, amount) {
                         commands.push(v4::SessionCommand::Input(input));
                     }
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    // The pointer left this window: its cursor must go from the
+                    // other viewers, not freeze where it last was.
+                    let pointer = control.pointer();
+                    self.v4_presence.queue(control.window(), pointer, true);
+                    presence_flush = Some(true);
                 }
                 WindowEvent::Focused(focus) => {
                     self.window_focused = *focus;
@@ -1205,17 +1269,17 @@ impl NestriApp {
                                 "window lost focus; released held input and the lease"
                             );
                         }
-                        refresh_overlay = true;
                     }
                 }
                 _ => return false,
             }
         }
         self.v4_send_all(commands);
+        if let Some(force) = presence_flush {
+            self.flush_v4_presence(force);
+        }
         if let Some(action) = menu_action {
             self.v4_menu_action(action);
-        } else if refresh_overlay {
-            self.sync_v4_control_overlay();
         }
         true
     }
@@ -1239,7 +1303,6 @@ impl NestriApp {
             return;
         }
         let mut commands = Vec::new();
-        let mut changed = false;
         if let Some(control) = self.v4_control.as_mut() {
             let remote = control.window();
             for message in messages {
@@ -1257,13 +1320,16 @@ impl NestriApp {
                                 "a grant that did not answer this window's request was released"
                             );
                         }
-                        changed = true;
                     }
-                    other => {
-                        let before = control.state();
-                        commands.extend(v4::apply_control_event(control, other));
-                        changed |= control.state() != before;
+                    // Presence is one map keyed by connection and window, not
+                    // presenter state. Apply it before the control event can
+                    // end the lease; a viewer's pointer is still shown.
+                    ControlMessage::CursorPresence(presence)
+                        if u64::from(presence.window) == remote =>
+                    {
+                        self.v4_cursors.update(presence);
                     }
+                    other => commands.extend(v4::apply_control_event(control, other)),
                 }
             }
         } else {
@@ -1276,9 +1342,6 @@ impl NestriApp {
             );
         }
         self.v4_send_all(commands);
-        if changed {
-            self.sync_v4_control_overlay();
-        }
     }
 
     fn window(&self) -> Option<Arc<Window>> {
@@ -1758,14 +1821,19 @@ impl ApplicationHandler for NestriApp {
                 let mut lobby_outcome = lobby::Outcome::Stay;
                 let overlay_draws = self.overlay.as_ref().is_some_and(|o| o.mode.draws());
                 // The control menu is local UI: text from the selected
-                // window's `ControlUi`, drawn even when the debug overlay is
-                // off or only the stats bar. The full debug overlay draws the
-                // same text through `DebugOverlay.control`.
+                // window's `ControlUi`, drawn through `PaintOverlay` only.
                 let control_menu = self
                     .v4_control
                     .as_ref()
                     .filter(|control| control.overlay_open())
                     .map(|control| control.control_menu_text());
+                let v4_picture = self.v4_picture();
+                let v4_remote = self
+                    .v4_control
+                    .as_ref()
+                    .and_then(|control| u32::try_from(control.window()).ok());
+                let v4_has_cursors = v4_picture.is_some()
+                    && v4_remote.is_some_and(|window| self.v4_cursors.has_window(window));
                 let mut overlay_frame: Option<(nespaint::Scene, f32)> = match self
                     .paint_overlay
                     .as_mut()
@@ -1774,7 +1842,8 @@ impl ApplicationHandler for NestriApp {
                         if lobby_showing
                             || overlay_draws
                             || home_held.is_some()
-                            || control_menu.is_some() =>
+                            || control_menu.is_some()
+                            || v4_has_cursors =>
                     {
                         // Input above is converted at this same scale, so
                         // the pointer and what it points at agree.
@@ -1799,10 +1868,10 @@ impl ApplicationHandler for NestriApp {
                                 self.control_mode_tx.as_ref(),
                             );
                         }
-                        // The full overlay draws the control block itself; the
-                        // stats bar and the off state need this small window so
-                        // the chord's menu is visible whenever it is open.
-                        if !overlay_draws && let Some(menu) = control_menu.as_deref() {
+                        // The control menu is PaintOverlay-only in v4; no debug
+                        // overlay mode publishes it, so it is drawn whenever
+                        // the menu is open.
+                        if let Some(menu) = control_menu.as_deref() {
                             ctx.window("Control")
                                 .default_pos([16.0, 16.0])
                                 .resizable(false)
@@ -1826,6 +1895,30 @@ impl ApplicationHandler for NestriApp {
                     }
                     _ => None,
                 };
+                // Remote cursors live in the picture rect, not the window:
+                // the same clip the renderer letterboxes to. Drawing is
+                // suppressed by H but the map keeps every entry.
+                if let Some((scene, sf)) = overlay_frame.as_mut()
+                    && let (Some(remote), Some(picture), Some(paint)) =
+                        (v4_remote, v4_picture, self.paint_overlay.as_mut())
+                {
+                    let extent = window.inner_size();
+                    let (x, y, width, height) =
+                        multi::cursors::picture_rect(picture, (extent.width, extent.height));
+                    let scale = f64::from(*sf);
+                    let area = nespaint::Bounds::new(
+                        (x / scale) as f32,
+                        (y / scale) as f32,
+                        (width / scale) as f32,
+                        (height / scale) as f32,
+                    );
+                    let hidden = self
+                        .v4_control
+                        .as_ref()
+                        .is_some_and(|control| control.cursors_hidden());
+                    self.v4_cursors
+                        .draw(remote, area, hidden, &mut paint.text, *sf, scene);
+                }
                 self.ui_input.end_frame();
 
                 // With no session there is no decoder to draw from: present the
@@ -2578,5 +2671,70 @@ mod key_gate_tests {
     fn a_release_does_not_go_for_a_key_the_game_never_saw() {
         assert!(!should_forward_key(false, false, false));
         assert!(!should_forward_key(false, true, false));
+    }
+}
+
+#[cfg(test)]
+mod v4_pointer_tests {
+    use super::v4_pointer_position;
+    use winit::dpi::PhysicalPosition;
+
+    #[test]
+    fn an_unknown_picture_drops_the_pointer_event() {
+        assert_eq!(
+            v4_pointer_position(None, (1920, 1080), PhysicalPosition::new(960.0, 540.0)),
+            None,
+            "the surface is not assumed to be the picture"
+        );
+        assert_eq!(
+            v4_pointer_position(
+                Some((0, 720)),
+                (1920, 1080),
+                PhysicalPosition::new(1.0, 1.0)
+            ),
+            None,
+            "a zero-sized picture is unknown"
+        );
+    }
+
+    /// A 1080p picture in a taller surface is letterboxed; the mapping uses
+    /// that picture rect, not the whole window.
+    #[test]
+    fn a_letterboxed_picture_maps_to_its_own_rect() {
+        let picture = Some((1920, 1080));
+        assert_eq!(
+            v4_pointer_position(picture, (1920, 1440), PhysicalPosition::new(960.0, 720.0)),
+            Some((500_000, 500_000)),
+            "the picture's centre, not the window's"
+        );
+        assert_eq!(
+            v4_pointer_position(picture, (1920, 1440), PhysicalPosition::new(960.0, 90.0)),
+            Some((500_000, 0)),
+            "the top bar clamps to the picture's top edge"
+        );
+    }
+
+    /// A host WindowChanged publishes a new committed picture; the next event
+    /// maps into the new rect without a restart.
+    #[test]
+    fn a_simulated_size_change_moves_the_pointer_mapping() {
+        let surface = (1920, 1080);
+        let position = PhysicalPosition::new(50.0, 540.0);
+        let before = v4_pointer_position(Some((1280, 800)), surface, position);
+        let after = v4_pointer_position(Some((1920, 1080)), surface, position);
+        assert_ne!(
+            before, after,
+            "the 16:10 picture is pillarboxed, the 16:9 picture fills the surface"
+        );
+        assert_eq!(
+            before.map(|(x, _)| x),
+            Some(0),
+            "50 px is inside the left pillar of the 1280x800 picture"
+        );
+        assert_eq!(
+            after.map(|(x, _)| x),
+            Some(26_042),
+            "the same point is inside the new 1920x1080 picture"
+        );
     }
 }
