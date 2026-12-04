@@ -1762,8 +1762,8 @@ impl ApplicationHandler for NestriApp {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(handle) = self.v4_handle.take() {
-            // Aborts the transport task; `next` is cancellation-safe, so no
-            // control frame is left half-written.
+            // Asks the driver to drain queued control and close; it no longer
+            // aborts, so a final release is not torn mid-frame.
             handle.stop();
         }
         if let Some(dumper) = self.dumper.take() {

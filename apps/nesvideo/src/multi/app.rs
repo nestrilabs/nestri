@@ -32,6 +32,7 @@ use anyhow::{Context, Result, bail};
 use nesclient::NestriTicket;
 use nesprotocol::v4::control::{ControlMessage, WindowInfo};
 use nesprotocol::v4::ids::WindowId as RemoteWindowId;
+use nesprotocol::v4::input::CONTROL_RELEASE_RELEASED;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{MouseButton, MouseScrollDelta, WindowEvent};
@@ -41,15 +42,16 @@ use winit::window::{Window, WindowId};
 use nesrecon::{PresentSurface, Reconstructor};
 
 use crate::WinitSurface;
+use crate::debug_overlay::DebugOverlay;
 use crate::input::KeyMode;
 use crate::multi::catalog::CatalogUpdate;
-use crate::multi::input::{ControlState, ControlUi, InputRoute, UiKeyEvent};
+use crate::multi::input::{ControlState, ControlUi, InputRoute, MenuAction, UiKeyEvent};
 use crate::multi::placement::{FocusOwner, MonitorRect, PlacementMemory};
 use crate::multi::plan::{WindowPlan, WindowSpec};
 use crate::multi::presenter::{
     PresenterSession, presenter_profile, start_supervised_presenter_session,
 };
-use crate::v4::{SessionControl, V4SessionConfig, v4_id_from_codec};
+use crate::v4::{SessionCommand, V4SessionConfig, v4_id_from_codec};
 
 /// How often a presenter with no frame arriving is repainted.
 ///
@@ -69,8 +71,8 @@ const IDLE_REDRAW: Duration = Duration::from_millis(66);
 /// The drop glue runs [`Reconstructor::release_decoded_pictures`] before any
 /// field drops: a picture borrows a decoder-owned image, so it has to go back
 /// while the decoder is still alive. `MultiWindowApp::stop_presenter` then
-/// aborts the session, and the field order joins the decoder before the
-/// renderer destroys the shared device.
+/// asks the session to finish, and the field order joins the decoder before
+/// the renderer destroys the shared device.
 pub struct Presenter {
     pub window: Arc<Window>,
     pub session: PresenterSession,
@@ -443,6 +445,11 @@ pub struct MultiWindowApp {
     /// the default) or physical HID positions. Applying it to a presenter
     /// changes its next mapped event, not its lease.
     pub input_mode: KeyMode,
+    /// The app's one debug/control overlay. The menu text is the open
+    /// presenter's `control_menu`; no display is created here.
+    pub overlay: DebugOverlay,
+    /// Which remote window's menu currently owns `overlay.control`.
+    control_menu_window: Option<RemoteWindowId>,
 }
 
 impl MultiWindowApp {
@@ -480,6 +487,8 @@ impl MultiWindowApp {
             catalog_lost: None,
             user_closed: HashSet::new(),
             input_mode: KeyMode::Logical,
+            overlay: DebugOverlay::new(),
+            control_menu_window: None,
         }
     }
 
@@ -503,11 +512,11 @@ impl MultiWindowApp {
     /// driving.
     pub fn request_control(&mut self, window: RemoteWindowId) -> Option<u64> {
         let presenter = self.presenters.presenter_for_spec_mut(window)?;
-        let (request_id, _message) = control_request_for(true, &mut presenter.control)?;
+        let (request_id, message) = control_request_for(true, &mut presenter.control)?;
         presenter
             .session
             .session
-            .send_control(SessionControl::Request { window });
+            .send_command(SessionCommand::Control(message));
         tracing::info!(window, request_id, "requesting control");
         Some(request_id)
     }
@@ -515,8 +524,9 @@ impl MultiWindowApp {
     /// Give a window's lease up, releasing every held key and button first.
     ///
     /// Returns `false` when the presenter was already a viewer. The releases
-    /// are queued before the `ControlReleased`, on the same control stream, so
-    /// a peer never sees the release before the ups it ends.
+    /// and the `ControlReleased` share the one ordered command queue, so the
+    /// host never sees the release before the ups it ends and a close cannot
+    /// discard them.
     pub fn release_control(&mut self, window: RemoteWindowId) -> bool {
         let Some(presenter) = self.presenters.presenter_for_spec_mut(window) else {
             return false;
@@ -525,36 +535,47 @@ impl MultiWindowApp {
             return false;
         }
         for release in presenter.control.release_control() {
-            presenter.session.session.send_input(release);
+            presenter
+                .session
+                .session
+                .send_command(SessionCommand::Input(release));
         }
         presenter
             .session
             .session
-            .send_control(SessionControl::Release { window });
+            .send_command(SessionCommand::Control(ControlMessage::ControlReleased {
+                window,
+                reason: CONTROL_RELEASE_RELEASED,
+            }));
         tracing::info!(window, "released control");
         true
     }
 
     /// Apply a grant only when it answers this presenter's own request.
     ///
-    /// A grant the host broadcasts for another client's request is not this
-    /// presenter's lease; applying it would make every viewer a controller.
+    /// A grant that arrives with no request in flight is unicast to this
+    /// client all the same. Ignoring it would leave the host believing this
+    /// presenter controls the window while it captures nothing, until the
+    /// 900 s idle timeout, so the lease is recorded and handed straight back.
     /// Returns `true` exactly when the presenter moved to controller.
     pub fn apply_input_grant(&mut self, window: RemoteWindowId, lease: u64) -> bool {
         let Some(presenter) = self.presenters.presenter_for_spec_mut(window) else {
             return false;
         };
-        if !presenter.control.granted(lease) {
-            return false;
+        let (accepted, commands) = grant_intent(&mut presenter.control, lease);
+        for command in commands {
+            presenter.session.session.send_command(command);
         }
-        // The driver records the lease through the session so a later release
-        // emits exactly one ControlReleased.
-        presenter
-            .session
-            .session
-            .send_control(SessionControl::Grant { window, lease });
-        tracing::info!(window, lease, "control granted");
-        true
+        if accepted {
+            tracing::info!(window, lease, "control granted");
+        } else {
+            tracing::info!(
+                window,
+                lease,
+                "a grant that did not answer this presenter's request was released"
+            );
+        }
+        accepted
     }
 
     /// This window's control state, if it is presented.
@@ -590,14 +611,65 @@ impl MultiWindowApp {
             return false;
         };
         for release in decision.releases {
-            presenter.session.session.send_input(release);
+            presenter
+                .session
+                .session
+                .send_command(SessionCommand::Input(release));
         }
         presenter
             .session
             .session
-            .send_control(SessionControl::Decide { request_id, accept });
+            .send_command(SessionCommand::Control(ControlMessage::ControlDecision {
+                request_id,
+                accept,
+            }));
         tracing::info!(window, request_id, accept, "answered a control request");
         true
+    }
+
+    /// Run one local menu command for a presented window.
+    ///
+    /// The menu never sends game input; each action becomes the lease message
+    /// (or local toggle) it names. `R` asks when watching and gives up the
+    /// lease otherwise, matching the single menu entry per state.
+    fn menu_action(&mut self, window: RemoteWindowId, action: MenuAction) {
+        match action {
+            MenuAction::RequestOrRelease => match self.control_state(window) {
+                Some(ControlState::Viewer) => {
+                    self.request_control(window);
+                }
+                Some(_) => {
+                    self.release_control(window);
+                }
+                None => {}
+            },
+            MenuAction::Grant => {
+                self.decide_control(window, true);
+            }
+            MenuAction::Decline => {
+                self.decide_control(window, false);
+            }
+            MenuAction::ToggleCursors => {
+                if let Some(presenter) = self.presenters.presenter_for_spec_mut(window) {
+                    presenter.control.toggle_remote_cursors();
+                }
+            }
+        }
+        self.sync_control_overlay(window);
+    }
+
+    /// Point `DebugOverlay.control` at the menu that is actually open.
+    ///
+    /// One overlay belongs to the app, so only the window whose menu owns it
+    /// may write the text; a closed menu clears it when it was the owner.
+    fn sync_control_overlay(&mut self, window: RemoteWindowId) {
+        if let Some(text) = self.control_menu(window) {
+            self.overlay.control = Some(text);
+            self.control_menu_window = Some(window);
+        } else if self.control_menu_window == Some(window) {
+            self.overlay.control = None;
+            self.control_menu_window = None;
+        }
     }
 
     /// Open one native window and one presenter per planned spec.
@@ -745,29 +817,22 @@ impl MultiWindowApp {
         Ok(())
     }
 
-    /// Abort the session that feeds a presenter. Decoded pictures are released
-    /// by [`Presenter`]'s drop, before the decoder and device it shares go.
+    /// Ask the session driver to finish. Decoded pictures are released by
+    /// [`Presenter`]'s drop, before the decoder and device it shares go.
     fn stop_presenter(presenter: &mut Presenter) {
-        presenter.session.session.stop();
+        presenter.session.session.finish();
     }
 
-    /// Give a closing presenter's lease up and release everything it held.
+    /// Give a closing presenter's lease up and release everything it held,
+    /// then ask the driver to finish.
     ///
-    /// The releases are queued before the abort, so the host never keeps a key
+    /// Everything is queued in order on the one command channel; the driver
+    /// drains it before it exits, so the host never keeps a key or a lease
     /// whose window is gone from this client.
     fn release_presenter_control(presenter: &mut Presenter) {
-        if presenter.control.state() == ControlState::Viewer {
-            return;
+        for command in shutdown_commands(&mut presenter.control) {
+            presenter.session.session.send_command(command);
         }
-        for release in presenter.control.release_control() {
-            presenter.session.session.send_input(release);
-        }
-        presenter
-            .session
-            .session
-            .send_control(SessionControl::Release {
-                window: presenter.control.window(),
-            });
     }
 
     /// Apply one catalog follow-up to the presenter set.
@@ -797,7 +862,6 @@ impl MultiWindowApp {
             // its surface on that window during the presenter's drop.
             let window_keepalive = presenter.window.clone();
             Self::release_presenter_control(&mut presenter);
-            Self::stop_presenter(&mut presenter);
             drop(presenter);
             drop(window_keepalive);
             self.last_redraw.remove(&window);
@@ -925,86 +989,121 @@ impl MultiWindowApp {
     /// remote window id. Losing focus releases everything held and gives the
     /// lease back, so the host never keeps a key this client stopped holding.
     fn route_input(&mut self, window: WindowId, remote: RemoteWindowId, event: &WindowEvent) {
-        let Some(presenter) = self.presenters.presenter_mut(window) else {
-            return;
-        };
-        match event {
-            WindowEvent::ModifiersChanged(modifiers) => {
-                presenter.control.set_modifiers(modifiers.state());
-            }
-            WindowEvent::KeyboardInput { event, .. } => {
-                let key = UiKeyEvent::from_winit(event);
-                match presenter.control.key(&key) {
-                    InputRoute::Send(input) => {
-                        if !presenter.session.session.send_input(input) {
-                            tracing::warn!(
-                                window = remote,
-                                "input queue full; dropping a key or pointer event"
-                            );
+        let mut refresh_overlay = false;
+        let mut menu_action = None;
+        {
+            let Some(presenter) = self.presenters.presenter_mut(window) else {
+                return;
+            };
+            match event {
+                WindowEvent::ModifiersChanged(modifiers) => {
+                    presenter.control.set_modifiers(modifiers.state());
+                }
+                WindowEvent::KeyboardInput { event, .. } => {
+                    let key = UiKeyEvent::from_winit(event);
+                    match presenter.control.key(&key) {
+                        InputRoute::Send(input) => {
+                            if !presenter
+                                .session
+                                .session
+                                .send_command(SessionCommand::Input(input))
+                            {
+                                tracing::warn!(
+                                    window = remote,
+                                    "session command queue closed; dropping an input event"
+                                );
+                            }
                         }
-                    }
-                    InputRoute::Toggled => tracing::info!(
-                        window = remote,
-                        open = presenter.control.overlay_open(),
-                        "control menu toggled"
-                    ),
-                    InputRoute::Dropped => {}
-                }
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                let (x, y) = normalized_position(*position, presenter.surface_size);
-                if let InputRoute::Send(input) = presenter.control.pointer_motion(x, y) {
-                    presenter.session.session.send_input(input);
-                }
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let Some(button) = pointer_button(*button) else {
-                    return;
-                };
-                let pressed = *state == winit::event::ElementState::Pressed;
-                if let InputRoute::Send(input) = presenter.control.pointer_button(button, pressed) {
-                    presenter.session.session.send_input(input);
-                }
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let (horizontal, amount) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => {
-                        if x.abs() >= y.abs() && *x != 0.0 {
-                            (true, (x * 1000.0) as i32)
-                        } else {
-                            (false, (y * 1000.0) as i32)
+                        InputRoute::Toggled => {
+                            refresh_overlay = true;
+                            tracing::info!(window = remote, "control menu opened");
                         }
+                        InputRoute::Menu(action) => menu_action = Some(action),
+                        InputRoute::Dropped => {}
                     }
-                    MouseScrollDelta::PixelDelta(position) => {
-                        if position.x.abs() >= position.y.abs() && position.x != 0.0 {
-                            (true, position.x.round() as i32)
-                        } else {
-                            (false, position.y.round() as i32)
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    let (x, y) = normalized_position(*position, presenter.surface_size);
+                    if let InputRoute::Send(input) = presenter.control.pointer_motion(x, y) {
+                        presenter
+                            .session
+                            .session
+                            .send_command(SessionCommand::Input(input));
+                    }
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    let Some(button) = pointer_button(*button) else {
+                        return;
+                    };
+                    let pressed = *state == winit::event::ElementState::Pressed;
+                    if let InputRoute::Send(input) =
+                        presenter.control.pointer_button(button, pressed)
+                    {
+                        presenter
+                            .session
+                            .session
+                            .send_command(SessionCommand::Input(input));
+                    }
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let (horizontal, amount) = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => {
+                            if x.abs() >= y.abs() && *x != 0.0 {
+                                (true, (x * 1000.0) as i32)
+                            } else {
+                                (false, (y * 1000.0) as i32)
+                            }
                         }
+                        MouseScrollDelta::PixelDelta(position) => {
+                            if position.x.abs() >= position.y.abs() && position.x != 0.0 {
+                                (true, position.x.round() as i32)
+                            } else {
+                                (false, position.y.round() as i32)
+                            }
+                        }
+                    };
+                    if let InputRoute::Send(input) = presenter.control.scroll(horizontal, amount) {
+                        presenter
+                            .session
+                            .session
+                            .send_command(SessionCommand::Input(input));
                     }
-                };
-                if let InputRoute::Send(input) = presenter.control.scroll(horizontal, amount) {
-                    presenter.session.session.send_input(input);
                 }
+                WindowEvent::Focused(false) => {
+                    let was_controller = presenter.control.is_controller();
+                    for release in presenter.control.focus_lost() {
+                        presenter
+                            .session
+                            .session
+                            .send_command(SessionCommand::Input(release));
+                    }
+                    if was_controller {
+                        presenter
+                            .session
+                            .session
+                            .send_command(SessionCommand::Control(
+                                ControlMessage::ControlReleased {
+                                    window: remote,
+                                    reason: CONTROL_RELEASE_RELEASED,
+                                },
+                            ));
+                        tracing::info!(
+                            window = remote,
+                            "window lost focus; released held input and the lease"
+                        );
+                    }
+                    refresh_overlay = true;
+                }
+                _ => {}
             }
-            WindowEvent::Focused(false) => {
-                let was_controller = presenter.control.is_controller();
-                let releases = presenter.control.focus_lost();
-                for release in releases {
-                    presenter.session.session.send_input(release);
-                }
-                if was_controller {
-                    presenter
-                        .session
-                        .session
-                        .send_control(SessionControl::Release { window: remote });
-                    tracing::info!(
-                        window = remote,
-                        "window lost focus; released held input and the lease"
-                    );
-                }
-            }
-            _ => {}
+        }
+
+        // The menu action changes app-level state (a lease message), so it runs
+        // after the presenter borrow ends.
+        if let Some(action) = menu_action {
+            self.menu_action(remote, action);
+        } else if refresh_overlay {
+            self.sync_control_overlay(remote);
         }
     }
 
@@ -1015,6 +1114,7 @@ impl MultiWindowApp {
     /// client's request leaves it a viewer. Releases always return it to
     /// viewer and release held input first.
     fn drain_control_events(&mut self) {
+        let remotes: Vec<RemoteWindowId> = self.presenters.specs().map(|spec| spec.id).collect();
         let targets: Vec<(WindowId, RemoteWindowId)> = self
             .presenters
             .iter_mut()
@@ -1040,6 +1140,11 @@ impl MultiWindowApp {
         for (window, lease) in grants {
             self.apply_input_grant(window, lease);
         }
+        // A release, refusal or pending request changes what the open menu
+        // offers; republish the text from the control state.
+        for remote in remotes {
+            self.sync_control_overlay(remote);
+        }
     }
 
     /// Apply one host control frame to the presenter that received it.
@@ -1055,7 +1160,10 @@ impl MultiWindowApp {
         match message {
             ControlMessage::ControlReleased { window, reason } if window == remote => {
                 for release in presenter.control.lose_control() {
-                    presenter.session.session.send_input(release);
+                    presenter
+                        .session
+                        .session
+                        .send_command(SessionCommand::Input(release));
                 }
                 tracing::info!(
                     window = remote,
@@ -1082,7 +1190,12 @@ impl MultiWindowApp {
                 request_id,
                 reason,
             } if window == remote => {
-                presenter.control.lose_control();
+                for release in presenter.control.lose_control() {
+                    presenter
+                        .session
+                        .session
+                        .send_command(SessionCommand::Input(release));
+                }
                 tracing::info!(
                     window = remote,
                     request_id,
@@ -1097,12 +1210,18 @@ impl MultiWindowApp {
                 // events the host will refuse.
                 if presenter.control.is_controller() {
                     for release in presenter.control.lose_control() {
-                        presenter.session.session.send_input(release);
+                        presenter
+                            .session
+                            .session
+                            .send_command(SessionCommand::Input(release));
                     }
                     presenter
                         .session
                         .session
-                        .send_control(SessionControl::Release { window });
+                        .send_command(SessionCommand::Control(ControlMessage::ControlReleased {
+                            window,
+                            reason: CONTROL_RELEASE_RELEASED,
+                        }));
                 }
                 tracing::warn!(
                     window = remote,
@@ -1135,7 +1254,6 @@ impl MultiWindowApp {
         for mut presenter in self.presenters.drain() {
             let window_keepalive = presenter.window.clone();
             Self::release_presenter_control(&mut presenter);
-            Self::stop_presenter(&mut presenter);
             drop(presenter);
             drop(window_keepalive);
         }
@@ -1160,7 +1278,6 @@ impl MultiWindowApp {
         }
         let window_keepalive = presenter.window.clone();
         Self::release_presenter_control(&mut presenter);
-        Self::stop_presenter(&mut presenter);
         drop(presenter);
         drop(window_keepalive);
         self.last_redraw.remove(&window);
@@ -1236,6 +1353,62 @@ pub(crate) fn control_request_for(
             window: control.window(),
         },
     ))
+}
+
+/// The commands one grant produces, in queue order.
+///
+/// A grant that answers this presenter's request is recorded locally and
+/// nothing is written. A grant that does not is acknowledged (so the release
+/// names a lease the session holds) and handed straight back with exactly one
+/// `ControlReleased`; ignoring it would strand the host's lease.
+pub(crate) fn grant_intent(control: &mut ControlUi, lease: u64) -> (bool, Vec<SessionCommand>) {
+    let window = control.window();
+    if control.granted(lease) {
+        return (
+            true,
+            vec![SessionCommand::Control(ControlMessage::ControlGranted {
+                window,
+                controller_label: None,
+                lease,
+            })],
+        );
+    }
+
+    let mut commands: Vec<SessionCommand> = control
+        .acknowledge_grant(lease)
+        .into_iter()
+        .map(SessionCommand::Input)
+        .collect();
+    commands.push(SessionCommand::Control(ControlMessage::ControlGranted {
+        window,
+        controller_label: None,
+        lease,
+    }));
+    commands.push(SessionCommand::Control(ControlMessage::ControlReleased {
+        window,
+        reason: CONTROL_RELEASE_RELEASED,
+    }));
+    (false, commands)
+}
+
+/// Everything a closing presenter must queue, ending in `Finish`.
+///
+/// Key-ups and the `ControlReleased` come first on the same ordered queue, so
+/// the driver drains them before it exits. The caller never aborts.
+pub(crate) fn shutdown_commands(control: &mut ControlUi) -> Vec<SessionCommand> {
+    let window = control.window();
+    let mut commands = Vec::new();
+    if control.state() != ControlState::Viewer {
+        for release in control.release_control() {
+            commands.push(SessionCommand::Input(release));
+        }
+        commands.push(SessionCommand::Control(ControlMessage::ControlReleased {
+            window,
+            reason: CONTROL_RELEASE_RELEASED,
+        }));
+    }
+    commands.push(SessionCommand::Finish);
+    commands
 }
 
 /// A pointer position as millionths of the surface's width and height.
@@ -1607,6 +1780,7 @@ mod tests {
     use super::*;
     use nesprotocol::v4::control::{CaptureSources, WindowRole};
     use nesprotocol::v4::ids::WindowId as RemoteWindowId;
+    use nesprotocol::v4::input::KeyAction;
     use winit::window::WindowId;
 
     fn spec(id: RemoteWindowId, width: u32, height: u32) -> WindowSpec {
@@ -1893,6 +2067,116 @@ mod tests {
         assert!(!app.release_control(7), "there is nothing to release");
         assert_eq!(app.control_state(7), None);
         assert_eq!(app.input_mode, KeyMode::Logical, "logical is the default");
+        assert!(
+            app.overlay.control.is_none(),
+            "a fresh app has no control menu text"
+        );
+    }
+
+    /// Closing a window queues its key-ups and `ControlReleased` before
+    /// `Finish` on the one ordered channel, and the driver drains them before
+    /// it ends. The caller never aborts.
+    #[tokio::test]
+    async fn a_window_close_releases_before_the_driver_finishes() {
+        let mut control = ControlUi::new(7);
+        control.request_control().expect("a viewer may ask");
+        control.granted(3);
+        let down = UiKeyEvent {
+            logical: Some(winit::keyboard::Key::Character("a".into())),
+            physical: Some(winit::keyboard::PhysicalKey::Code(
+                winit::keyboard::KeyCode::KeyA,
+            )),
+            text: Some("a".into()),
+            action: KeyAction::Down,
+        };
+        assert!(matches!(control.key(&down), InputRoute::Send(_)));
+
+        let commands = shutdown_commands(&mut control);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for command in commands {
+            tx.send(command).expect("the close queue is open");
+        }
+        drop(tx);
+
+        let mut seen = Vec::new();
+        while let Some(command) = rx.recv().await {
+            seen.push(command);
+        }
+
+        assert_eq!(
+            seen.last(),
+            Some(&SessionCommand::Finish),
+            "Finish is always last"
+        );
+        assert!(
+            matches!(
+                seen.first(),
+                Some(SessionCommand::Input(nesclient::v4::InputMessage::Key(key)))
+                    if key.action == KeyAction::Up && key.symbol == 'a' as u32
+            ),
+            "the held key is released before the driver ends"
+        );
+        let releases = seen
+            .iter()
+            .filter(|command| {
+                matches!(
+                    command,
+                    SessionCommand::Control(ControlMessage::ControlReleased { window: 7, .. })
+                )
+            })
+            .count();
+        assert_eq!(releases, 1, "exactly one lease release is queued");
+        assert_eq!(seen.len(), 3, "one key-up, one ControlReleased, one Finish");
+    }
+
+    /// A grant with no request in flight is acknowledged and handed back with
+    /// exactly one `ControlReleased`; ignoring it would strand the host's
+    /// lease until its idle timeout.
+    #[test]
+    fn a_grant_that_does_not_answer_our_request_is_released_exactly_once() {
+        let mut control = ControlUi::new(7);
+
+        let (accepted, commands) = grant_intent(&mut control, 11);
+
+        assert!(!accepted, "a viewer never becomes controller this way");
+        assert_eq!(control.state(), ControlState::Viewer);
+        let granted = commands
+            .iter()
+            .filter(|command| {
+                matches!(
+                    command,
+                    SessionCommand::Control(ControlMessage::ControlGranted {
+                        window: 7,
+                        lease: 11,
+                        ..
+                    })
+                )
+            })
+            .count();
+        assert_eq!(granted, 1, "the lease is recorded so the release names it");
+        let released = commands
+            .iter()
+            .filter(|command| {
+                matches!(
+                    command,
+                    SessionCommand::Control(ControlMessage::ControlReleased { window: 7, .. })
+                )
+            })
+            .count();
+        assert_eq!(released, 1, "exactly one release, not an ignored grant");
+
+        // A grant that answers this presenter's request records the lease and
+        // writes nothing at all.
+        let mut ours = ControlUi::new(7);
+        ours.request_control().expect("a viewer may ask");
+        let (accepted, commands) = grant_intent(&mut ours, 12);
+        assert!(accepted);
+        assert_eq!(ours.state(), ControlState::Controller { lease: 12 });
+        assert_eq!(commands.len(), 1);
+        assert!(matches!(
+            commands[0],
+            SessionCommand::Control(ControlMessage::ControlGranted { lease: 12, .. })
+        ));
     }
 
     /// Pointer coordinates travel as normalized millionths, clamped to the

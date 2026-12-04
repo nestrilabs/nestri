@@ -51,14 +51,33 @@ pub enum ControlState {
 /// presenter and no second copy for the UI to disagree with.
 pub type ControlOverlay = ControlState;
 
+/// A command the local control menu offers.
+///
+/// The menu is UI only: the app turns one of these into a lease message (or a
+/// local toggle), never into game input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    /// `R`: ask for the lease as a viewer, give it up otherwise.
+    RequestOrRelease,
+    /// `G`: accept the relayed request and hand the lease over.
+    Grant,
+    /// `D`: decline the relayed request and keep the lease.
+    Decline,
+    /// `H`: show or hide remote cursors (local rendering only).
+    ToggleCursors,
+}
+
 /// What one input event asks the caller to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputRoute {
-    /// Nothing to send: a viewer's event, an unmapped key, or the overlay
-    /// chord.
+    /// Nothing to send: a viewer's event, an unmapped key, the overlay chord
+    /// or a menu key.
     Dropped,
-    /// `Ctrl+Shift+D` toggled the control menu. No input was sent.
+    /// `Ctrl+Shift+D` opened the control menu. It never closes it and no input
+    /// was sent.
     Toggled,
+    /// A menu key asked for a control command. No game input was sent.
+    Menu(MenuAction),
     /// Send exactly this on the session's control stream.
     Send(InputMessage),
 }
@@ -148,6 +167,8 @@ pub struct ControlUi {
     /// True between the chord's press and its release, so the release is not
     /// forwarded as an ordinary `D` up event.
     chord_held: bool,
+    /// Menu keys whose press was consumed locally, so their release is too.
+    menu_held: Vec<PhysicalKey>,
 }
 
 impl ControlUi {
@@ -167,6 +188,7 @@ impl ControlUi {
             held_buttons: BTreeMap::new(),
             pointer: (0, 0),
             chord_held: false,
+            menu_held: Vec::new(),
         }
     }
 
@@ -251,6 +273,19 @@ impl ControlUi {
         true
     }
 
+    /// Acknowledge a grant no request of ours is waiting for, then hand it
+    /// straight back.
+    ///
+    /// A grant is unicast: ignoring it would leave the host believing this
+    /// client controls the window while the presenter captures nothing, until
+    /// the 900 s idle timeout. Recording the lease first lets the release name
+    /// it, and every held input is released before the hand-back.
+    pub fn acknowledge_grant(&mut self, lease: u64) -> Vec<InputMessage> {
+        self.lease = Some(lease);
+        self.state = ControlState::Controller { lease };
+        self.leave()
+    }
+
     /// Note the host's relayed request. Only the controller can receive one.
     pub fn pending_request(&mut self, request_id: u64) -> bool {
         if !self.is_controller() {
@@ -286,6 +321,7 @@ impl ControlUi {
         self.modifiers.reset();
         self.held_modifiers = ModifiersState::empty();
         self.chord_held = false;
+        self.menu_held.clear();
         releases
     }
 
@@ -321,19 +357,19 @@ impl ControlUi {
     pub fn overlay_lines(&self) -> Vec<&'static str> {
         let mut lines = Vec::new();
         match self.state {
-            ControlState::Viewer => lines.push("Request control"),
-            ControlState::Requesting { .. } => lines.push("Requesting control..."),
-            ControlState::Controller { .. } => lines.push("Release control"),
+            ControlState::Viewer => lines.push("Request control [R]"),
+            ControlState::Requesting { .. } => lines.push("Requesting control... [R cancels]"),
+            ControlState::Controller { .. } => lines.push("Release control [R]"),
             ControlState::PendingRequest { .. } => {
-                lines.push("Grant control");
-                lines.push("Decline request");
-                lines.push("Release control");
+                lines.push("Grant control [G]");
+                lines.push("Decline request [D]");
+                lines.push("Release control [R]");
             }
         }
         lines.push(if self.cursors_hidden {
-            "Show remote cursors"
+            "Show remote cursors [H]"
         } else {
-            "Hide remote cursors"
+            "Hide remote cursors [H]"
         });
         lines
     }
@@ -348,16 +384,36 @@ impl ControlUi {
     pub fn key(&mut self, event: &UiKeyEvent) -> InputRoute {
         if self.is_chord(event) {
             self.chord_held = true;
-            self.toggle_overlay();
-            return InputRoute::Toggled;
-        }
-        if event.is_release() && self.chord_held {
-            // The chord's release belongs to the local UI; forwarding it would
-            // send an up the host never saw a down for.
-            if is_d(event.physical) {
-                self.chord_held = false;
+            // The chord only opens the menu. A second chord is still local UI,
+            // but it neither closes the menu nor sends a `D`.
+            if !self.overlay {
+                self.overlay = true;
+                return InputRoute::Toggled;
             }
             return InputRoute::Dropped;
+        }
+        // Swallow only the chord's own D release. Another key released while
+        // the chord is still held must still reach the host, or it is stuck.
+        if event.is_release() && self.chord_held && is_d(event.physical) {
+            self.chord_held = false;
+            return InputRoute::Dropped;
+        }
+        // A menu key's release and repeat are local too.
+        if let Some(physical) = event.physical
+            && self.menu_held.contains(&physical)
+        {
+            if event.is_release() {
+                self.menu_held.retain(|held| *held != physical);
+            }
+            return InputRoute::Dropped;
+        }
+        if self.overlay && event.is_press() && menu_modifiers_clear(self.held_modifiers) {
+            if let Some(action) = menu_action(event.physical) {
+                if let Some(physical) = event.physical {
+                    self.menu_held.push(physical);
+                }
+                return InputRoute::Menu(action);
+            }
         }
 
         // Locks toggle from their own press even while watching, so becoming
@@ -542,6 +598,22 @@ fn is_d(physical: Option<PhysicalKey>) -> bool {
     physical.is_some_and(|physical| physical == PhysicalKey::Code(KeyCode::KeyD))
 }
 
+/// The menu command a physical key names, when it names one.
+fn menu_action(physical: Option<PhysicalKey>) -> Option<MenuAction> {
+    match physical {
+        Some(PhysicalKey::Code(KeyCode::KeyR)) => Some(MenuAction::RequestOrRelease),
+        Some(PhysicalKey::Code(KeyCode::KeyG)) => Some(MenuAction::Grant),
+        Some(PhysicalKey::Code(KeyCode::KeyD)) => Some(MenuAction::Decline),
+        Some(PhysicalKey::Code(KeyCode::KeyH)) => Some(MenuAction::ToggleCursors),
+        _ => None,
+    }
+}
+
+/// Whether the menu shortcuts may fire: Ctrl/Alt/Logo belong to other chords.
+fn menu_modifiers_clear(modifiers: ModifiersState) -> bool {
+    !modifiers.control_key() && !modifiers.alt_key() && !modifiers.super_key()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,6 +647,18 @@ mod tests {
             _ => None,
         };
         key(KeyCode::KeyD, Key::Character("D".into()), text, action)
+    }
+
+    /// A plain (unmodified) menu key event.
+    fn menu_key(code: KeyCode, action: KeyAction) -> UiKeyEvent {
+        let character = match code {
+            KeyCode::KeyR => "r",
+            KeyCode::KeyG => "g",
+            KeyCode::KeyD => "d",
+            KeyCode::KeyH => "h",
+            _ => "?",
+        };
+        key(code, Key::Character(character.into()), None, action)
     }
 
     #[test]
@@ -691,19 +775,134 @@ mod tests {
             InputRoute::Dropped,
             "the chord's release is local, never an up to the host"
         );
-        assert!(ui.overlay_open(), "a release does not toggle it back");
+        assert!(ui.overlay_open(), "a release does not close it");
 
-        assert_eq!(ui.key(&chord(KeyAction::Down)), InputRoute::Toggled);
-        assert!(!ui.overlay_open(), "a second chord closes it");
+        assert_eq!(
+            ui.key(&chord(KeyAction::Down)),
+            InputRoute::Dropped,
+            "a second chord opens nothing and sends nothing"
+        );
+        assert!(ui.overlay_open(), "the chord never closes the menu");
         assert_eq!(ui.key(&chord(KeyAction::Up)), InputRoute::Dropped);
 
         // The same chord while driving is still local UI, and the D down it
         // swallowed is not left held.
         ui.request_control().expect("a viewer may ask");
         ui.granted(3);
-        assert_eq!(ui.key(&chord(KeyAction::Down)), InputRoute::Toggled);
+        assert_eq!(ui.key(&chord(KeyAction::Down)), InputRoute::Dropped);
         assert_eq!(ui.key(&chord(KeyAction::Up)), InputRoute::Dropped);
         assert!(ui.lose_control().is_empty(), "the chord left no key held");
+    }
+
+    /// `R`/`G`/`D`/`H` drive the menu while it is open. Their presses and
+    /// releases are local, and other keys still reach the game.
+    #[test]
+    fn the_open_menu_binds_requests_grants_declines_and_cursors() {
+        let mut ui = ui(7);
+        ui.set_modifiers(ModifiersState::CONTROL | ModifiersState::SHIFT);
+        assert_eq!(ui.key(&chord(KeyAction::Down)), InputRoute::Toggled);
+        assert_eq!(ui.key(&chord(KeyAction::Up)), InputRoute::Dropped);
+        ui.set_modifiers(ModifiersState::empty());
+
+        // Viewer: R asks for control.
+        assert_eq!(
+            ui.key(&menu_key(KeyCode::KeyR, KeyAction::Down)),
+            InputRoute::Menu(MenuAction::RequestOrRelease)
+        );
+        assert_eq!(
+            ui.key(&menu_key(KeyCode::KeyR, KeyAction::Up)),
+            InputRoute::Dropped,
+            "the menu key's release is local"
+        );
+
+        // H toggles cursors without a lease.
+        assert_eq!(
+            ui.key(&menu_key(KeyCode::KeyH, KeyAction::Down)),
+            InputRoute::Menu(MenuAction::ToggleCursors)
+        );
+        assert_eq!(
+            ui.key(&menu_key(KeyCode::KeyH, KeyAction::Up)),
+            InputRoute::Dropped
+        );
+
+        // A controller still gets G/D, and a non-menu key is still mapped.
+        ui.request_control().expect("a viewer may ask");
+        ui.granted(3);
+        assert_eq!(
+            ui.key(&menu_key(KeyCode::KeyG, KeyAction::Down)),
+            InputRoute::Menu(MenuAction::Grant)
+        );
+        assert_eq!(
+            ui.key(&menu_key(KeyCode::KeyG, KeyAction::Up)),
+            InputRoute::Dropped
+        );
+        assert_eq!(
+            ui.key(&menu_key(KeyCode::KeyD, KeyAction::Down)),
+            InputRoute::Menu(MenuAction::Decline)
+        );
+        assert_eq!(
+            ui.key(&menu_key(KeyCode::KeyD, KeyAction::Up)),
+            InputRoute::Dropped
+        );
+        assert!(
+            matches!(ui.key(&a_down()), InputRoute::Send(InputMessage::Key(_))),
+            "a normal key still plays while the menu is open"
+        );
+    }
+
+    /// The chord swallows only its own `D` release. A key held before the
+    /// chord still releases while the chord is down, or the host keeps it.
+    #[test]
+    fn the_chord_does_not_swallow_another_keys_release() {
+        let mut ui = ui(7);
+        ui.request_control().expect("a viewer may ask");
+        ui.granted(3);
+        let _ = ui.key(&a_down());
+
+        ui.set_modifiers(ModifiersState::CONTROL | ModifiersState::SHIFT);
+        assert_eq!(ui.key(&chord(KeyAction::Down)), InputRoute::Toggled);
+
+        let released = ui.key(&key(
+            KeyCode::KeyA,
+            Key::Character("a".into()),
+            None,
+            KeyAction::Up,
+        ));
+        let InputRoute::Send(InputMessage::Key(key)) = released else {
+            panic!("the other key's up must still reach the host");
+        };
+        assert_eq!(key.action, KeyAction::Up);
+        assert_eq!(key.symbol, 'a' as u32);
+
+        assert_eq!(ui.key(&chord(KeyAction::Up)), InputRoute::Dropped);
+    }
+
+    /// A grant with no request in flight is acknowledged and immediately
+    /// handed back; ignoring it would strand the host's lease.
+    #[test]
+    fn a_grant_with_no_request_is_acknowledged_and_released() {
+        let mut ui = ui(7);
+        ui.request_control().expect("a viewer may ask");
+        ui.granted(9);
+        let _ = ui.key(&a_down());
+        // Losing focus is what makes the request no longer in flight.
+        let _ = ui.focus_lost();
+        assert_eq!(ui.state(), ControlState::Viewer);
+
+        let releases = ui.acknowledge_grant(10);
+        assert_eq!(ui.state(), ControlState::Viewer);
+        assert_eq!(ui.lease(), None);
+        assert!(
+            releases.is_empty(),
+            "focus loss already released the held key"
+        );
+        // A grant after a fresh focus loss has nothing held, but the caller
+        // still sends one ControlReleased for the acknowledged lease.
+        assert_eq!(
+            ui.state(),
+            ControlState::Viewer,
+            "the hand-back leaves it a viewer"
+        );
     }
 
     /// The local menu names the action each state offers, and the cursor
@@ -713,35 +912,38 @@ mod tests {
         let mut ui = ui(7);
         assert_eq!(
             ui.overlay_lines(),
-            vec!["Request control", "Hide remote cursors"]
+            vec!["Request control [R]", "Hide remote cursors [H]"]
         );
 
         ui.request_control().expect("a viewer may ask");
         assert_eq!(
             ui.overlay_lines(),
-            vec!["Requesting control...", "Hide remote cursors"]
+            vec![
+                "Requesting control... [R cancels]",
+                "Hide remote cursors [H]"
+            ]
         );
 
         ui.granted(2);
         assert_eq!(
             ui.overlay_lines(),
-            vec!["Release control", "Hide remote cursors"]
+            vec!["Release control [R]", "Hide remote cursors [H]"]
         );
 
         ui.pending_request(12);
         assert_eq!(
             ui.overlay_lines(),
             vec![
-                "Grant control",
-                "Decline request",
-                "Release control",
-                "Hide remote cursors"
+                "Grant control [G]",
+                "Decline request [D]",
+                "Release control [R]",
+                "Hide remote cursors [H]"
             ]
         );
 
         ui.toggle_remote_cursors();
         assert!(ui.cursors_hidden());
-        assert!(ui.overlay_lines().contains(&"Show remote cursors"));
+        assert!(ui.overlay_lines().contains(&"Show remote cursors [H]"));
     }
 
     /// Declining keeps the lease and sends nothing; accepting hands it away
