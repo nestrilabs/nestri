@@ -11,17 +11,17 @@
 //!
 //! A request that finds no controller is not granted immediately: the design
 //! gives the current viewers a short grace period to ask too. The table never
-//! reads a clock. [`InputLeases::tick`] receives the host's monotonic tick
-//! count, and every timer is measured in those ticks: grace after
+//! reads a clock. [`InputLeases::tick`] receives the host's monotonic whole
+//! seconds, and every timer is measured in those seconds: grace after
 //! [`GRACE_TICKS`], an unanswered request after [`PENDING_TTL_TICKS`], and an
 //! idle controller after [`InputLeases::idle_ticks`]. Two hosts fed the same
-//! events at the same ticks reach the same table, which is what makes the
+//! events at the same seconds reach the same table, which is what makes the
 //! state machine testable without sleeping.
 //!
-//! The host calls [`InputLeases::tick`] **before applying each frame's
-//! events**, with one tick per frame. That call is what stamps a request's
-//! grace and pending deadlines, and what releases an idle controller or
-//! expires a request even when no control message arrives.
+//! The host calls [`InputLeases::tick`] **once per second** from its loop.
+//! That call is what stamps a request's grace and pending deadlines, and what
+//! releases an idle controller or expires a request even when no control
+//! message arrives.
 //!
 //! # Deterministic outcomes
 //!
@@ -68,22 +68,23 @@ use nesprotocol::v4::input::{
 /// connections differently only has to supply a `u64`.
 pub type ConnectionId = u64;
 
-/// How many ticks an uncontested request waits before it is granted.
+/// How many seconds an uncontested request waits before it is granted.
 ///
-/// Three ticks is the design's short grace period: enough for a second viewer
+/// Three seconds is the design's short grace period: enough for a second viewer
 /// to ask and be seen, short enough that a first request does not feel lost.
 pub const GRACE_TICKS: u64 = 3;
 
-/// How many ticks a request may wait for a controller's decision.
+/// How many seconds a request may wait for a controller's decision.
 ///
-/// Fifteen seconds at one tick per second. A controller that never answers must
-/// not leave the window Busy forever, so the request is answered with
-/// [`RejectReason::Timeout`] and the pending slot is freed.
+/// Fifteen seconds. A controller that never answers must not leave the window
+/// Busy forever, so the request is answered with [`RejectReason::Timeout`] and
+/// the pending slot is freed.
 pub const PENDING_TTL_TICKS: u64 = 15;
 
-/// How many ticks of no controller input may pass before the lease is released.
+/// How many seconds of no controller input may pass before the lease is
+/// released.
 ///
-/// Fifteen minutes at one tick per second. The host may change
+/// Fifteen minutes (900 seconds). The host may change
 /// [`InputLeases::idle_ticks`] to apply its own policy.
 pub const DEFAULT_IDLE_TICKS: u64 = 900;
 
@@ -354,11 +355,11 @@ struct WindowState {
     /// The highest lease number this window has ever carried. It survives a
     /// release or disconnect, so a late grant cannot move the window backwards.
     last_lease: u64,
-    /// The tick of the last grant or controller input, for the idle timeout.
+    /// The second of the last grant or controller input, for the idle timeout.
     last_activity: u64,
 }
 
-/// A pending request plus the tick it was recorded at.
+/// A pending request plus the second it was recorded at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pending {
     connection: ConnectionId,
@@ -370,18 +371,18 @@ struct Pending {
 ///
 /// Construct one per host, feed it every control event and connection exit,
 /// and apply the returned outcomes. It owns no I/O and no clock; see the module
-/// docs for the tick contract.
+/// docs for the clock contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputLeases {
-    /// The last tick the host supplied. Requests are timestamped with it.
+    /// The last second the host supplied. Requests are timestamped with it.
     now: u64,
     /// The last lease number the table issued or accepted, across all windows.
     next_lease: u64,
-    /// How many ticks without controller input release a lease.
+    /// How many seconds without controller input release a lease.
     ///
     /// Defaults to [`DEFAULT_IDLE_TICKS`]; the host may set its own policy.
     pub idle_ticks: u64,
-    /// How many ticks a pending request may wait for a decision.
+    /// How many seconds a pending request may wait for a decision.
     ///
     /// Defaults to [`PENDING_TTL_TICKS`]; the host may set its own policy.
     pub pending_ttl_ticks: u64,
@@ -401,7 +402,7 @@ impl Default for InputLeases {
 }
 
 impl InputLeases {
-    /// An empty table at tick zero with lease numbers starting at one.
+    /// An empty table at second zero with lease numbers starting at one.
     pub fn new() -> Self {
         Self {
             now: 0,
@@ -414,7 +415,7 @@ impl InputLeases {
         }
     }
 
-    /// The last tick the table has seen.
+    /// The last second the table has seen.
     pub fn now(&self) -> u64 {
         self.now
     }
@@ -468,28 +469,28 @@ impl InputLeases {
         }
     }
 
-    /// Advance the table's tick, expire stale roles, and grant due requests.
+    /// Advance the table's clock, expire stale roles, and grant due requests.
     ///
-    /// The host calls this **before applying each frame's events**, with one
-    /// monotonic tick per frame; the tick recorded here is the one `apply`
-    /// stamps grace and pending requests with. A backwards tick is clamped to
-    /// the last tick seen, so a bad call cannot grant early.
+    /// The host calls this **once per second** from its loop.
+    /// `now_seconds` is monotonic whole seconds; the value recorded here is the
+    /// one `apply` stamps grace and pending requests with. A backwards second
+    /// is clamped to the last second seen, so a bad call cannot grant early.
     ///
     /// Each window is handled in id order, and for one window in this order:
     /// an idle controller is released (with its synthetic ups), a request on
-    /// an empty window is granted after [`GRACE_TICKS`], and a request waiting
-    /// on a controller is refused with [`RejectReason::Timeout`] after
-    /// [`Self::pending_ttl_ticks`]. Releasing an idle controller makes its
-    /// waiting request the next grace candidate, so a disconnect-like timeout
-    /// does not strand a viewer.
-    pub fn tick(&mut self, now: u64) -> Vec<LeaseOutcome> {
-        self.now = self.now.max(now);
-        let now = self.now;
+    /// an empty window is granted after [`GRACE_TICKS`] seconds, and a request
+    /// waiting on a controller is refused with [`RejectReason::Timeout`] after
+    /// [`Self::pending_ttl_ticks`] seconds. Releasing an idle controller makes
+    /// its waiting request the next grace candidate, so a disconnect-like
+    /// timeout does not strand a viewer.
+    pub fn tick(&mut self, now_seconds: u64) -> Vec<LeaseOutcome> {
+        self.now = self.now.max(now_seconds);
+        let now_seconds = self.now;
         let idle_ticks = self.idle_ticks;
         let pending_ttl_ticks = self.pending_ttl_ticks;
 
         // Releases from `grant_next` have no return path of their own; they
-        // lead the tick's outcomes so a key is never left down.
+        // lead this call's outcomes so a key is never left down.
         let mut outcomes = std::mem::take(&mut self.deferred);
         let windows: Vec<WindowId> = self.windows.keys().copied().collect();
 
@@ -499,7 +500,7 @@ impl InputLeases {
                 let state = &self.windows[&window];
                 state
                     .controller
-                    .filter(|_| now.saturating_sub(state.last_activity) >= idle_ticks)
+                    .filter(|_| now_seconds.saturating_sub(state.last_activity) >= idle_ticks)
             };
             if let Some(controller) = idle {
                 let state = self.windows.get_mut(&window).expect("window was just read");
@@ -507,7 +508,7 @@ impl InputLeases {
                 if let Some(pending) = state.pending.as_mut() {
                     // The waiting viewer inherits the empty window and a fresh
                     // grace period rather than expiring with the controller.
-                    pending.since = now;
+                    pending.since = now_seconds;
                 }
                 outcomes.push(LeaseOutcome::Released {
                     window,
@@ -529,7 +530,7 @@ impl InputLeases {
                 if state.controller.is_none() {
                     state
                         .pending
-                        .filter(|pending| now.saturating_sub(pending.since) >= GRACE_TICKS)
+                        .filter(|pending| now_seconds.saturating_sub(pending.since) >= GRACE_TICKS)
                 } else {
                     None
                 }
@@ -543,7 +544,7 @@ impl InputLeases {
                     lease,
                 });
                 state.last_lease = lease;
-                state.last_activity = now;
+                state.last_activity = now_seconds;
                 outcomes.push(LeaseOutcome::Granted {
                     window,
                     connection: pending.connection,
@@ -556,9 +557,9 @@ impl InputLeases {
             let expired = {
                 let state = &self.windows[&window];
                 if state.controller.is_some() {
-                    state
-                        .pending
-                        .filter(|pending| now.saturating_sub(pending.since) >= pending_ttl_ticks)
+                    state.pending.filter(|pending| {
+                        now_seconds.saturating_sub(pending.since) >= pending_ttl_ticks
+                    })
                 } else {
                     None
                 }
@@ -583,7 +584,7 @@ impl InputLeases {
     /// lease and records `connection` as controller without a request. A
     /// previous controller's release and synthetic ups cannot be returned here
     /// because the signature returns only the lease; they are queued for the
-    /// next [`Self::tick`], which the host calls before each frame.
+    /// next [`Self::tick`], which the host calls once per second.
     ///
     /// A window's `last_lease` high-water is raised here too, so a later
     /// [`LeaseEvent::Grant`] at or below it is refused.
@@ -894,7 +895,7 @@ impl InputLeases {
             return vec![LeaseOutcome::Rejected(RejectReason::StaleLease)];
         }
 
-        let previous = {
+        let (previous, superseded) = {
             let state = self.windows.entry(window).or_default();
             // The high-water survives release and disconnect: a grant at or
             // below it is stale even when the window has no controller.
@@ -902,16 +903,30 @@ impl InputLeases {
                 return vec![LeaseOutcome::Rejected(RejectReason::StaleLease)];
             }
             let previous = state.controller;
+            let superseded = state.pending.take();
             state.controller = Some(Controller { connection, lease });
-            state.pending = None;
             state.last_lease = lease;
             state.last_activity = self.now;
-            previous
+            (previous, superseded)
         };
 
         self.next_lease = self.next_lease.max(lease);
 
         let mut outcomes = Vec::new();
+        if let Some(pending) = superseded
+            && pending.connection != connection
+        {
+            // A policy grant preempts the queued request; its requester must
+            // learn why it will not be considered, rather than waiting for a
+            // decision that can no longer arrive. A grant to the requester
+            // itself fulfils the request instead.
+            outcomes.push(LeaseOutcome::RequestRejected {
+                to: pending.connection,
+                window,
+                request_id: pending.request_id,
+                reason: RejectReason::Busy,
+            });
+        }
         if let Some(previous) = previous
             && previous.connection != connection
         {
@@ -1917,7 +1932,7 @@ mod tests {
 
         assert!(
             leases.tick(100 + DEFAULT_IDLE_TICKS - 1).is_empty(),
-            "one tick short of the idle limit keeps the lease"
+            "one second short of the idle limit keeps the lease"
         );
         assert!(leases.may_input(A, W));
 
@@ -1938,6 +1953,110 @@ mod tests {
         assert_eq!(leases.controller(W), None);
         assert!(!leases.may_input(A, W));
         assert_eq!(leases.held(A).count(), 0);
+    }
+
+    #[test]
+    fn an_idle_controller_releases_its_held_button() {
+        let mut leases = InputLeases::new();
+        leases.tick(200);
+        seed(&mut leases, W, A, 1);
+        leases.remember_input(
+            A,
+            W,
+            InputMessage::Pointer(pointer_at(W, 1, PointerKind::ButtonDown, 40, 60)),
+        );
+
+        assert_eq!(
+            leases.tick(200 + DEFAULT_IDLE_TICKS),
+            vec![
+                LeaseOutcome::Released {
+                    window: W,
+                    connection: A,
+                    reason: ReleaseReason::Timeout,
+                },
+                LeaseOutcome::Input {
+                    connection: A,
+                    input: button_up(W, 1, 40, 60),
+                },
+            ]
+        );
+        assert!(!leases.may_input(A, W));
+        assert_eq!(leases.held(A).count(), 0);
+    }
+
+    #[test]
+    fn a_grant_supersedes_a_pending_request_with_busy() {
+        let mut leases = InputLeases::new();
+        seed(&mut leases, W, A, 1);
+        assert_eq!(
+            leases.apply(request(W, B, 9)),
+            vec![LeaseOutcome::Relayed {
+                to: A,
+                event: request(W, B, 9),
+            }]
+        );
+
+        assert_eq!(
+            leases.apply(LeaseEvent::Grant {
+                window: W,
+                connection: C,
+                lease: 2,
+            }),
+            vec![
+                LeaseOutcome::RequestRejected {
+                    to: B,
+                    window: W,
+                    request_id: 9,
+                    reason: RejectReason::Busy,
+                },
+                LeaseOutcome::Released {
+                    window: W,
+                    connection: A,
+                    reason: ReleaseReason::Released,
+                },
+                LeaseOutcome::Granted {
+                    window: W,
+                    connection: C,
+                    lease: 2,
+                },
+            ]
+        );
+        assert_eq!(leases.pending(W), None);
+        assert!(leases.may_input(C, W));
+    }
+
+    #[test]
+    fn grant_next_supersedes_a_pending_request_on_the_next_second() {
+        let mut leases = InputLeases::new();
+        seed(&mut leases, W, A, 1);
+        assert_eq!(
+            leases.apply(request(W, B, 9)),
+            vec![LeaseOutcome::Relayed {
+                to: A,
+                event: request(W, B, 9),
+            }]
+        );
+
+        assert_eq!(leases.grant_next(W, C), 2);
+        assert_eq!(
+            leases.tick(0),
+            vec![
+                LeaseOutcome::RequestRejected {
+                    to: B,
+                    window: W,
+                    request_id: 9,
+                    reason: RejectReason::Busy,
+                },
+                LeaseOutcome::Released {
+                    window: W,
+                    connection: A,
+                    reason: ReleaseReason::Released,
+                },
+            ],
+            "grant_next cannot return outcomes, so the refusal leads the next second"
+        );
+        assert_eq!(leases.pending(W), None);
+        assert!(leases.may_input(C, W));
     }
 
     #[test]
