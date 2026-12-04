@@ -4,6 +4,7 @@ mod dump;
 mod file_src;
 mod lobby;
 pub mod metrics;
+pub mod multi;
 mod overlay;
 mod signal_probe;
 mod stream_colour;

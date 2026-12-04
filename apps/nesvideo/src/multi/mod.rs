@@ -1,0 +1,9 @@
+//! Multi-window presentation.
+//!
+//! Plan 3A turns the v4 catalog into a set of windows this client presents at
+//! once. `plan` decides which catalog entries are presented and at what
+//! picture size; later modules own a presenter per window.
+
+pub mod plan;
+
+pub use plan::{PlanError, WindowPlan, WindowSpec, plan_windows};

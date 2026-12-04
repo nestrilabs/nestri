@@ -33,6 +33,28 @@ struct Args {
     #[arg(long, value_name = "ID", conflicts_with = "list_windows")]
     window: Option<u64>,
 
+    /// Present these v4 catalog windows, in this order.
+    ///
+    /// A comma-separated list of catalog ids. The user's order is kept and a
+    /// repeated id is presented once; an id the host does not catalogue is an
+    /// error. Requires `--v4`, and is mutually exclusive with `--window`,
+    /// `--all` and `--list-windows`.
+    #[arg(
+        long,
+        value_name = "ID,ID,...",
+        value_delimiter = ',',
+        conflicts_with_all = ["window", "all", "list_windows"]
+    )]
+    windows: Option<Vec<u64>>,
+
+    /// Present every open window in the v4 host's catalog.
+    ///
+    /// Catalog order is kept. A window whose committed picture size is zero
+    /// is refused rather than given a default. Requires `--v4`, and is
+    /// mutually exclusive with `--window`, `--windows` and `--list-windows`.
+    #[arg(long, conflicts_with_all = ["window", "windows", "list_windows"])]
+    all: bool,
+
     /// Print the v4 host's window catalog, one entry per line, and exit.
     ///
     /// Connects, reads the catalog and closes without subscribing and without
@@ -172,10 +194,14 @@ fn main() -> Result<()> {
         tracing_subscriber::fmt().with_env_filter(filter()).init();
     }
 
-    // `--window` and `--list-windows` are selections in a v4 catalog; without
-    // `--v4` there is no catalog to select from.
-    if !args.v4 && (args.window.is_some() || args.list_windows) {
-        bail!("--window and --list-windows select a v4 catalog window; pass --v4");
+    // `--window`, `--windows`, `--all` and `--list-windows` are selections in
+    // a v4 catalog; without `--v4` there is no catalog to select from.
+    if !args.v4
+        && (args.window.is_some() || args.windows.is_some() || args.all || args.list_windows)
+    {
+        bail!(
+            "--window, --windows, --all and --list-windows select a v4 catalog window; pass --v4"
+        );
     }
     if args.window == Some(0) {
         bail!("window 0 is not a v4 window id: ids start at 1");
@@ -246,6 +272,43 @@ fn main() -> Result<()> {
                 println!("{}", nesvideo::v4::window_line(info));
             }
             return Ok(());
+        }
+
+        // `--windows` and `--all` name a set of catalog entries. Planning the
+        // set is this slice's whole job: the presenters that open those
+        // windows arrive separately. Until they do, refuse rather than fall
+        // through to `--window`'s single choice, which would silently present
+        // one window out of the set that was asked for.
+        if args.all || args.windows.is_some() {
+            let requested = args.windows.as_deref().unwrap_or(&[]);
+            let plan = nesvideo::multi::plan::plan_windows(catalog, requested, args.all).map_err(
+                |error| {
+                    let ids = if catalog.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        catalog
+                            .iter()
+                            .map(|info| info.id.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    anyhow::anyhow!("{error}; {} window(s) available: {ids}", catalog.len())
+                },
+            )?;
+            if plan.windows.is_empty() {
+                bail!("the v4 host's window catalog is empty; there is nothing to present");
+            }
+            let planned = plan
+                .windows
+                .iter()
+                .map(|spec| format!("{} ({}x{})", spec.id, spec.width, spec.height))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "planned {} v4 window(s): {planned}; multi-window presentation is not \
+                 available in this build — use --window <ID> for one window",
+                plan.windows.len()
+            );
         }
 
         let chosen = nesvideo::v4::choose_window(catalog, args.window);
@@ -422,4 +485,48 @@ fn main() -> Result<()> {
     event_loop.run_app(&mut app)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Args;
+    use clap::Parser;
+
+    /// `--windows`, `--all`, `--window` and `--list-windows` name one
+    /// selection each; clap refuses a combination before any connection is
+    /// made.
+    #[test]
+    fn windows_and_all_are_mutually_exclusive_on_the_cli() {
+        assert!(Args::try_parse_from(["nesvideo", "--v4", "--windows", "1,2"]).is_ok());
+        assert!(Args::try_parse_from(["nesvideo", "--v4", "--all"]).is_ok());
+
+        let listed = Args::try_parse_from(["nesvideo", "--v4", "--windows", "3,1"])
+            .expect("a comma-separated id list parses");
+        assert_eq!(
+            listed.windows,
+            Some(vec![3, 1]),
+            "the ids keep the order they were written in"
+        );
+
+        assert!(
+            Args::try_parse_from(["nesvideo", "--v4", "--windows", "1", "--all"]).is_err(),
+            "--windows and --all are exclusive"
+        );
+        assert!(
+            Args::try_parse_from(["nesvideo", "--v4", "--windows", "1", "--window", "1"]).is_err(),
+            "--windows and --window are exclusive"
+        );
+        assert!(
+            Args::try_parse_from(["nesvideo", "--v4", "--all", "--window", "1"]).is_err(),
+            "--all and --window are exclusive"
+        );
+        assert!(
+            Args::try_parse_from(["nesvideo", "--v4", "--windows", "1", "--list-windows"]).is_err(),
+            "--windows and --list-windows are exclusive"
+        );
+        assert!(
+            Args::try_parse_from(["nesvideo", "--v4", "--all", "--list-windows"]).is_err(),
+            "--all and --list-windows are exclusive"
+        );
+    }
 }
