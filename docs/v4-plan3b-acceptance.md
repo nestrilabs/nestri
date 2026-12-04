@@ -90,7 +90,7 @@ are 1-based lines of `frames.jsonl`.
 ### Both clients start as viewers
 
 Both clients logged `v4 window selected window=1` and `v4 stream assigned`,
-with no grant in either log. A key sent to A before any request produced no
+with no grant before either client's first request. A key sent to A before any request produced no
 targeted frame and no host text:
 
 ```
@@ -98,8 +98,10 @@ $ # A is a viewer; send physical keycode 25 (AZERTY Z / US W)
 viewer_key frames_added=0 typed_added=0
 ```
 
-The same key later, once A held lease 1, produced frames 1–2 (logical
-`symbol=0x007a`, `usage=0`) and the host alacritty printed `z`:
+The same key later, while A controlled the window, produced frames 1–2 (logical
+`symbol=0x007a`, `usage=0`) and the host alacritty printed `z`. The first
+client's log was overwritten by a restart, so the lease-1 grant itself is
+inferred from B's `lease=2` and the frames; it is not directly logged.
 
 ```
 {"window":1,"kind":"key","mode":"logical","action":"down","symbol":122,"symbol_hex":"0x007a","usage":0,...}
@@ -144,13 +146,13 @@ viewer immediately afterwards added zero frames (`frames_added=0`).
 A held lease 3, then held Shift and pointer button 1 (frames 15 and 17:
 `logical down symbol=0xffe1`, then `pointer button_down` at 500000,500000).
 The client was killed with `SIGKILL` (epoch `1796414238.208`). The host's QUIC
-connection noticed the loss about 29 seconds later and emitted exactly the
+connection noticed the loss about 30.1 seconds later and emitted exactly the
 synthetic releases for that connection:
 
 ```
 frames 18  key     logical up   symbol=0xffe1 (Shift_L)
 frames 19  pointer button_up    x=500000 y=500000 button=0
-released after 29.0s
+released after 30.1s
 neshub.log 19:57:48.264  v4 control stream read failed: connection lost client=10
 ```
 
@@ -160,17 +162,18 @@ detection, not a missed release.
 ### Drag ownership
 
 While B was controller it held pointer button 1; frames 13–14 are B's
-`button_down`/`button_up` drag. A, a viewer, then pressed and released button 1
-over the same host window: `frames_added=0` — its `ControlUi` drops viewer
-pointer input before the wire, so a second client cannot claim the drag.
+`button_down`/`button_up` drag. The host's `DragHeld` refusal of an *accept*
+while the controller still holds a button is not reachable through the
+`nesvideo` UI: `ControlUi::resolve_request` releases held input before it sends
+`ControlDecision`, so the host sees the button-up first and grants. The host
+policy is covered by the unit test
+`a_handoff_is_refused_while_the_controller_holds_a_button`.
 
-The host's `DragHeld` refusal of an *accept* while the controller still holds a
-button is not reachable through the `nesvideo` UI: `ControlUi::resolve_request`
-releases held input before it sends `ControlDecision`, so the host sees the
-button-up first and grants. In the live run B's button-up (`frames 14`, from
-B's accept) preceded A's grant of lease 3. The host policy is covered by the
-unit test `a_handoff_is_refused_while_the_controller_holds_a_button`; the live
-step is recorded as **BLOCKED through the UI** rather than claimed as a pass.
+The live "second client drags during the first drag" step is **BLOCKED**: the
+run did not save a `frames_added` measurement for A pressing while B's button
+was still down. The client-side viewer drop is code-enforced
+(`multi/input.rs` returns `Dropped` when `!is_controller`) and unit-tested; it
+is not claimed as a live pass here.
 
 ### Logical AZERTY on a QWERTY host
 
@@ -190,8 +193,9 @@ The mode is the client's CLI choice; the host does not rewrite it.
 Client A was restarted with `--input-mode physical` and held lease 4. Sending
 the physical positions W, A, S, D produced frames 32–39 with usages
 `0x1a, 0x04, 0x16, 0x07`, all `mode=physical`, `symbol=0`. The host typed them
-in the same order (`TYPED:was`, then frame 42's `W` printed `w` after the
-terminal's line timeout; the frame sequence is the exact evidence). While the
+in the same order (`TYPED:wasd`, frames 32–39 plus Enter 40–41; `TYPED:was`
+was the earlier partial attempt; frame 42's `W` printed `w` after the
+terminal's line timeout). While the
 control menu was open, `D` was consumed as the menu's *Decline* action and is
 absent from the first sequence — closing the menu with the chord and resending
 produced the complete `0x1a,0x04,0x16,0x07` set.
@@ -205,10 +209,11 @@ DEBUG nesvideo: remote cursor presence connection=8 x=434815 y=450000 removed=fa
 ```
 
 A screenshot of A's picture at that position shows a blue circular marker with
-the label `#8` (`/tmp/task3b-10/cur2_show.png`, crop `crop2_show.png`). Pressing
+the label `#8` (`/tmp/task3b-10/cur3_show.png`, crop `crop3_show.png`). Pressing
 `H` in A's open control menu redrew the same picture without the marker
-(`cur2_hide.png`, crop `crop2_hide.png`); the cropped difference is 541 pixels
-above threshold, and the hidden crop is uniform background. Pressing `H` again
+(`cur3_hide.png`, crop `crop3_hide.png`); the named 480×360 crops differ on
+5616 pixels at max-channel >16 (4400 at >64), and the hidden crop is uniform
+background. `cur2_show.png` is the earlier capture, not this one. Pressing `H` again
 brought the marker back from the stored presence, with no new message needed.
 
 ## Suite totals
