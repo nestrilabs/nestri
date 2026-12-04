@@ -342,6 +342,10 @@ impl ControlUi {
         self.held_modifiers = ModifiersState::empty();
         self.chord_held = false;
         self.menu_held.clear();
+        // A composition belongs to the lease it started under. Carrying it
+        // into the next control session would suppress ordinary keys until the
+        // IME happened to send a Disabled event.
+        self.preedit_active = false;
         releases
     }
 
@@ -413,10 +417,11 @@ impl ControlUi {
             self.chord_held = false;
             return InputRoute::Dropped;
         }
-        // An active composition owns the keyboard. Its keys edit the preedit,
-        // and the committed text arrives separately; forwarding both would
-        // deliver the character twice. The local chord above still works.
-        if self.preedit_active {
+        // An active composition owns new key presses: its keys edit the
+        // preedit, and the committed text arrives separately. Releases still go
+        // through: a key or modifier that was held when the composition began
+        // must not stay down on the host. A duplicate up is harmless.
+        if self.preedit_active && !event.is_release() {
             return InputRoute::Dropped;
         }
         // A menu key's release and repeat are local too.
@@ -1111,6 +1116,91 @@ mod tests {
         ui.set_modifiers(ModifiersState::CONTROL | ModifiersState::SHIFT);
         assert_eq!(ui.key(&chord(KeyAction::Down)), InputRoute::Toggled);
         assert!(ui.overlay_open());
+    }
+
+    #[test]
+    fn a_key_held_before_a_preedit_is_released_during_it() {
+        use winit::event::Ime;
+
+        let mut ui = ui(7);
+        ui.request_control().expect("a viewer may ask");
+        ui.granted(1);
+        ui.set_modifiers(ModifiersState::SHIFT);
+
+        let shift_down = key(
+            KeyCode::ShiftLeft,
+            Key::Named(winit::keyboard::NamedKey::Shift),
+            None,
+            KeyAction::Down,
+        );
+        assert!(matches!(ui.key(&shift_down), InputRoute::Send(_)));
+        assert!(matches!(ui.key(&a_down()), InputRoute::Send(_)));
+
+        ui.ime_event(&Ime::Preedit("に".into(), Some((0, 1))));
+        assert!(ui.preedit_active());
+
+        // The key that was held before the composition still comes up.
+        let a_up = key(
+            KeyCode::KeyA,
+            Key::Character("a".into()),
+            None,
+            KeyAction::Up,
+        );
+        let InputRoute::Send(InputMessage::Key(mapped)) = ui.key(&a_up) else {
+            panic!("a held key's release is forwarded during a preedit");
+        };
+        assert_eq!(mapped.action, KeyAction::Up);
+        assert_eq!(mapped.window, 7);
+        assert_eq!(mapped.symbol, 'a' as u32);
+
+        // The modifier held across the start of the composition comes up too,
+        // with its own bit cleared from the mask.
+        let InputRoute::Send(InputMessage::Key(mapped)) = ui.key(&key(
+            KeyCode::ShiftLeft,
+            Key::Named(winit::keyboard::NamedKey::Shift),
+            None,
+            KeyAction::Up,
+        )) else {
+            panic!("a held modifier's release is forwarded during a preedit");
+        };
+        assert_eq!(mapped.action, KeyAction::Up);
+        assert_eq!(mapped.modifiers, 0, "the released Shift bit is cleared");
+
+        assert_eq!(
+            ui.key(&a_down()),
+            InputRoute::Dropped,
+            "a new press during the composition is still dropped"
+        );
+    }
+
+    #[test]
+    fn losing_the_lease_clears_the_preedit() {
+        use winit::event::Ime;
+
+        let mut ui = ui(7);
+        ui.request_control().expect("a viewer may ask");
+        ui.granted(1);
+        ui.ime_event(&Ime::Preedit("に".into(), Some((0, 1))));
+        assert!(ui.preedit_active());
+        let releases = ui.focus_lost();
+        assert!(releases.is_empty(), "nothing was held when focus was lost");
+        assert_eq!(ui.state(), ControlState::Viewer);
+        assert!(!ui.preedit_active(), "focus loss ends the composition");
+
+        ui.request_control().expect("a viewer may ask again");
+        ui.granted(2);
+        assert!(
+            matches!(ui.key(&a_down()), InputRoute::Send(_)),
+            "regaining control accepts ordinary keys again"
+        );
+
+        ui.ime_event(&Ime::Preedit("に".into(), Some((0, 1))));
+        assert!(ui.preedit_active());
+        ui.lose_control();
+        assert!(
+            !ui.preedit_active(),
+            "losing the lease ends the composition"
+        );
     }
 
     #[test]
