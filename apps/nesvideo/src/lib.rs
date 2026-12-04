@@ -1253,11 +1253,8 @@ impl NestriApp {
                     }
                 }
                 WindowEvent::Ime(ime) => {
-                    // Only a commit is text. A preedit is the composition still
-                    // being edited and would type characters not yet accepted.
-                    if let Some(text) = crate::input::map_ime(ime)
-                        && let InputRoute::Send(input) = control.ime_text(&text)
-                    {
+                    // Preedit suppresses raw keys; a commit becomes text.
+                    if let InputRoute::Send(input) = control.ime_event(ime) {
                         commands.push(v4::SessionCommand::Input(input));
                     }
                 }

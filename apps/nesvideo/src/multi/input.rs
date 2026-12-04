@@ -26,7 +26,7 @@ use nesprotocol::v4::ids::WindowId as RemoteWindowId;
 use nesprotocol::v4::input::{
     CONTROL_RELEASE_RELEASED, CursorPresence, KeyAction, KeyInput, PointerInput, PointerKind,
 };
-use winit::event::{ElementState, KeyEvent};
+use winit::event::{ElementState, Ime, KeyEvent};
 use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 
 use crate::input::{KeyMode, MappedKey, ModifierState, map_parts};
@@ -171,6 +171,10 @@ pub struct ControlUi {
     chord_held: bool,
     /// Menu keys whose press was consumed locally, so their release is too.
     menu_held: Vec<PhysicalKey>,
+    /// True while an input method is composing. The raw key events are feeding
+    /// that composition, not the game; forwarding them and then the committed
+    /// text would type the same character twice.
+    preedit_active: bool,
 }
 
 impl ControlUi {
@@ -191,6 +195,7 @@ impl ControlUi {
             pointer: (0, 0),
             chord_held: false,
             menu_held: Vec::new(),
+            preedit_active: false,
         }
     }
 
@@ -228,6 +233,14 @@ impl ControlUi {
 
     pub fn overlay_open(&self) -> bool {
         self.overlay
+    }
+
+    /// Whether an input method is composing text.
+    ///
+    /// While true, key events feed the composition and must not also reach the
+    /// game; the commit is delivered as text when it arrives.
+    pub fn preedit_active(&self) -> bool {
+        self.preedit_active
     }
 
     /// The menu as the text [`crate::debug_overlay::DebugOverlay::control`]
@@ -400,6 +413,12 @@ impl ControlUi {
             self.chord_held = false;
             return InputRoute::Dropped;
         }
+        // An active composition owns the keyboard. Its keys edit the preedit,
+        // and the committed text arrives separately; forwarding both would
+        // deliver the character twice. The local chord above still works.
+        if self.preedit_active {
+            return InputRoute::Dropped;
+        }
         // A menu key's release and repeat are local too.
         if let Some(physical) = event.physical
             && self.menu_held.contains(&physical)
@@ -457,6 +476,33 @@ impl ControlUi {
         }
 
         InputRoute::Send(InputMessage::Key(key_input(self.window, &mapped)))
+    }
+
+    /// Route one IME event.
+    ///
+    /// A non-empty preedit starts a composition and suppresses raw key
+    /// forwarding until it ends. A commit clears that state and sends the
+    /// committed text; `Disabled` clears it and resumes ordinary keys. A
+    /// preedit itself is never sent: it is text the person is still editing.
+    pub fn ime_event(&mut self, event: &Ime) -> InputRoute {
+        match event {
+            Ime::Preedit(text, _) => {
+                self.preedit_active = !text.is_empty();
+                InputRoute::Dropped
+            }
+            Ime::Commit(_) => {
+                self.preedit_active = false;
+                match crate::input::map_ime(event) {
+                    Some(text) => self.ime_text(&text),
+                    None => InputRoute::Dropped,
+                }
+            }
+            Ime::Disabled => {
+                self.preedit_active = false;
+                InputRoute::Dropped
+            }
+            _ => InputRoute::Dropped,
+        }
     }
 
     /// Route one IME commit as text for this window.
@@ -1013,6 +1059,58 @@ mod tests {
         assert_eq!(key.text.as_deref(), Some("日本"));
         assert_eq!((key.symbol, key.usage), (0, 0), "a commit has no position");
         assert_eq!(ui.ime_text(""), InputRoute::Dropped);
+    }
+
+    #[test]
+    fn a_preedit_suppresses_keys_until_commit_or_disable() {
+        use winit::event::Ime;
+
+        let mut ui = ui(7);
+        ui.request_control().expect("a viewer may ask");
+        ui.granted(1);
+        assert!(matches!(ui.key(&a_down()), InputRoute::Send(_)));
+
+        assert_eq!(
+            ui.ime_event(&Ime::Preedit("に".into(), Some((0, 1)))),
+            InputRoute::Dropped
+        );
+        assert!(ui.preedit_active(), "the composition is in progress");
+        assert_eq!(
+            ui.key(&a_down()),
+            InputRoute::Dropped,
+            "raw keys edit the preedit and must not also reach the game"
+        );
+
+        let InputRoute::Send(InputMessage::Key(key)) = ui.ime_event(&Ime::Commit("日本".into()))
+        else {
+            panic!("a commit is sent as text");
+        };
+        assert_eq!(key.text.as_deref(), Some("日本"));
+        assert!(!ui.preedit_active(), "the commit ends the composition");
+        assert!(
+            matches!(ui.key(&a_down()), InputRoute::Send(_)),
+            "ordinary keys resume after the commit"
+        );
+
+        ui.ime_event(&Ime::Preedit("か".into(), Some((0, 1))));
+        assert!(ui.preedit_active());
+        assert_eq!(ui.key(&a_down()), InputRoute::Dropped);
+        assert_eq!(ui.ime_event(&Ime::Disabled), InputRoute::Dropped);
+        assert!(
+            !ui.preedit_active(),
+            "disabling the IME ends the composition"
+        );
+        assert!(
+            matches!(ui.key(&a_down()), InputRoute::Send(_)),
+            "ordinary keys resume after the IME is disabled"
+        );
+
+        // The local chord still opens the menu while composing: it is UI, not
+        // game input, and the user must be able to reach it.
+        ui.ime_event(&Ime::Preedit("か".into(), Some((0, 1))));
+        ui.set_modifiers(ModifiersState::CONTROL | ModifiersState::SHIFT);
+        assert_eq!(ui.key(&chord(KeyAction::Down)), InputRoute::Toggled);
+        assert!(ui.overlay_open());
     }
 
     #[test]

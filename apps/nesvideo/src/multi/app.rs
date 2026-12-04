@@ -1079,9 +1079,7 @@ impl MultiWindowApp {
                     }
                 }
                 WindowEvent::Ime(ime) => {
-                    if let Some(text) = crate::input::map_ime(ime)
-                        && let InputRoute::Send(input) = presenter.control.ime_text(&text)
-                    {
+                    if let InputRoute::Send(input) = presenter.control.ime_event(ime) {
                         presenter
                             .session
                             .session

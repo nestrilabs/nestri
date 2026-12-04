@@ -244,9 +244,11 @@ ignored tests.
 
 ## Blocked steps
 
-- **Full IME text input** — BLOCKED / partial. The client now enables IME on the
-  v4 window, routes `WindowEvent::Ime(Commit(_))` through `ControlUi::ime_text`
-  as a text-carrying key event, and nescope turns that into text taps. But
+- **Full IME text input** — BLOCKED / partial. The client enables IME on the
+  v4 window, routes `WindowEvent::Ime(Commit(_))` through `ControlUi` as a
+  text-carrying key event, and suppresses raw key forwarding while a non-empty
+  preedit is being composed, so the character is not delivered once as a key
+  and again as a commit. But
   nescope has no text-input manager: `InputEvent::TextCommit` maps each character
   to a Unicode keysym and looks for that keysym on the **host** keymap
   (`keycode_for_keysym`). A character the host keymap cannot produce is refused
