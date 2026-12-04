@@ -56,9 +56,10 @@ producer policy.
   transport exists.
 - Wayland compositors own window placement; the cascade is only a request
   there. X11 applied it in the Task 7 probe.
-- The multi path currently accepts `--output-size`, `--colour-space` and
-  `--passes` without applying them; they are single-window measurement flags
-  and must either be threaded through `MultiConfig` or refused in a follow-up.
+- The multi path refuses `--output-size`, non-SDR `--colour-space`, `--passes`
+  and `--pass-param` at startup: each presenter builds its own `Reconstructor`
+  without a measurement chain, so accepting them would silently present
+  defaults. The single-window path keeps them.
 
 ## Acceptance
 

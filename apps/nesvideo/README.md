@@ -25,9 +25,12 @@ command-socket collision.
 
 `--all` presents every window in the settled catalog; `--windows 2,3` presents
 exactly those ids. Each window gets its own native winit window, presenter and
-v4 streaming connection, so one window closing or reconnecting does not stop
-its siblings. One `CatalogConnection` follows later open/change/close messages;
-a catalog loss stops discovery, not the existing streams.
+v4 streaming connection, so one window closing does not stop its siblings. A
+presenter whose transport drops re-dials up to three times with a bounded
+backoff (250 ms, 1 s, 2 s) and its own stop flag; a sibling keeps its session,
+and only an exhausted presenter closes its own window. One `CatalogConnection`
+follows later open/change/close messages; a catalog loss stops discovery, not
+the existing streams.
 
 ```bash
 nesvideo --v4 --ticket "$TICKET" --all

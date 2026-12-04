@@ -51,11 +51,14 @@ host's encoder count returned to two sessions on window 2/3.
 - **Catalog connection loss:** not exercised live. The catalog connection is an
   in-process task in the multi client, and the run has no way to sever only that
   transport (killing neshub would also kill the stream connections). The
-  non-destructive handling is covered by
-  `multi::app::a_catalog_failure_is_returned_and_does_not_touch_presenters` and
-  `MultiWindowApp::user_event`'s `Lost`/`Closed` arms, which only set
-  `catalog_lost`; Task 11 records this as `BLOCKED — no isolated catalog-only
-  transport fault injection`.
+  non-destructive state handling is unit-covered by
+  `multi::app::a_lost_or_closed_catalog_leaves_presenters_specs_and_pending_opens_unchanged`,
+  which drives the extracted `note_catalog_end` handler and finds the specs,
+  bound-presenter count, pending opens and stop flag unchanged; the
+  `CatalogConnection` read failure itself is covered by
+  `multi::catalog::a_catalog_failure_is_returned_and_does_not_touch_presenters`.
+  Neither is a live isolated loss, so Task 11 keeps the live case as `BLOCKED —
+  no isolated catalog-only transport fault injection`.
 - **Source switch:** `BLOCKED — the run used the compositor-only path
   (`DISABLE_NESCAPTURE=1` on the client, no nescapture implicit layer loaded),
   so every window advertised `sources=0x01` and there was no LAYER producer to
@@ -63,6 +66,10 @@ host's encoder count returned to two sessions on window 2/3.
   compositor switch, one refusal, one cancel, one re-subscribe and the keyframe
   gate; Plan 3A changes only the catalog-to-presenter routing, not the per-
   window source selection.
+- **2A `--layer-capture`:** unit-covered only (`neshub`'s v4 host and
+  capture-loop tests, including its end-to-end loopback). The 3A live run did
+  not start the 2A synthetic layer host, so no live 2A layer-capture claim is
+  made here.
 
 ## Limitations observed
 
@@ -80,10 +87,15 @@ host's encoder count returned to two sessions on window 2/3.
 
 ## Suite
 
+After the final Plan 3A fix wave (2026-12-04):
+
 ```text
-cargo test --workspace: 1332 passed, 0 failed, 29 ignored (43 targets)
+cargo test --workspace: 1336 passed, 0 failed, 29 ignored (43 targets)
+cargo test -p nesvideo: 144 passed, 0 failed (137 lib + 7 bin)
 cargo check --workspace --all-targets: exit 0
-cargo fmt -p nescope -p neshub -p nesvideo -p nesclient -- --check: clean
-cargo fmt --all -- --check: fails only on the pre-existing
-  apps/nesinit/src/services.rs:911 assertion formatting
+cargo fmt -p nesvideo -p neshub -- --check: clean
 ```
+
+The counts include the fix wave's presenter-retry, replayed-picture,
+user-close and catalog-loss tests; the original 3A live evidence above is
+unchanged.
