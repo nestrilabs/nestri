@@ -1439,11 +1439,37 @@ pub(crate) fn grant_intent(control: &mut ControlUi, lease: u64) -> (bool, Vec<Se
     (false, commands)
 }
 
+/// Queue a shutdown batch, then set the stop flag.
+///
+/// This ordering is the whole point: a driver that sees stop with nothing left
+/// to read is allowed to end, and would drop the releases and `Finish` still
+/// being queued. Split out so the order is testable without a live session.
+pub(crate) fn queue_shutdown(
+    commands: impl IntoIterator<Item = SessionCommand>,
+    mut send: impl FnMut(SessionCommand) -> bool,
+    stop: &AtomicBool,
+) {
+    for command in commands {
+        let _ = send(command);
+    }
+    stop.store(true, Ordering::SeqCst);
+}
+
 /// Everything a closing presenter must queue, ending in `Finish`.
 ///
 /// Key-ups and the `ControlReleased` come first on the same ordered queue, so
 /// the driver drains them before it exits. The caller never aborts.
 pub(crate) fn shutdown_commands(control: &mut ControlUi) -> Vec<SessionCommand> {
+    let mut commands = release_commands(control);
+    commands.push(SessionCommand::Finish);
+    commands
+}
+
+/// The releases a control state needs when it stops addressing its window.
+///
+/// Held keys and buttons first, then one `ControlReleased`. No `Finish`: this
+/// also runs when the presenter moves to another window but the session lives.
+pub(crate) fn release_commands(control: &mut ControlUi) -> Vec<SessionCommand> {
     let window = control.window();
     let mut commands = Vec::new();
     if control.state() != ControlState::Viewer {
@@ -1455,7 +1481,6 @@ pub(crate) fn shutdown_commands(control: &mut ControlUi) -> Vec<SessionCommand> 
             reason: CONTROL_RELEASE_RELEASED,
         }));
     }
-    commands.push(SessionCommand::Finish);
     commands
 }
 

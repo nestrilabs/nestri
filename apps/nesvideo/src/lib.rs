@@ -796,6 +796,10 @@ impl NestriApp {
                     self.v4_control_events = Some(control_events);
                     self.v4_presence = PresenceTracker::new();
                     self.v4_cursors = RemoteCursors::new();
+                    // The driver publishes the window it actually selected; a
+                    // followed primary or an empty catalog can differ from the
+                    // launch-time choice.
+                    self.v4_sync_control_window();
                 }
                 Err(error) => {
                     tracing::error!("v4 session: {error:#}");
@@ -1191,6 +1195,8 @@ impl NestriApp {
     /// input path skipped, so a file/live/gamepad session keeps its existing
     /// behaviour untouched.
     fn route_v4_window_event(&mut self, event: &WindowEvent) -> bool {
+        // A late or followed selection may have landed since the last turn.
+        self.v4_sync_control_window();
         if self.v4_control.is_none() {
             return false;
         }
@@ -1380,6 +1386,35 @@ impl NestriApp {
             );
         }
         self.v4_send_all(commands);
+    }
+
+    /// Follow the driver's current selection into the app's control state.
+    ///
+    /// `config.window` is only the launch-time choice. A late primary (an empty
+    /// catalog at dial time) or a followed replacement is published by the
+    /// driver; the `ControlUi` and presence must address that window, or every
+    /// key would be dropped as a viewer and every presence update named the
+    /// window that is gone.
+    fn v4_sync_control_window(&mut self) {
+        let Some(selected) = self
+            .v4_handle
+            .as_ref()
+            .map(v4::V4SessionHandle::selected_window)
+        else {
+            return;
+        };
+        let (commands, changed) =
+            v4::sync_control_window(&mut self.v4_control, selected, self.input_mode);
+        if !changed {
+            return;
+        }
+        self.v4_send_all(commands);
+        self.v4_presence = PresenceTracker::new();
+        self.v4_cursors = RemoteCursors::new();
+        tracing::info!(
+            window = ?selected,
+            "the session's selected window changed; control follows it"
+        );
     }
 
     fn window(&self) -> Option<Arc<Window>> {
@@ -2246,6 +2281,9 @@ impl ApplicationHandler for NestriApp {
     /// and without it a stall freezes the stats bar that would have explained
     /// the stall.
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        // The driver may have selected a late primary since the last turn;
+        // apply it before control frames are matched against a window.
+        self.v4_sync_control_window();
         // Host control frames are delivered here, before the redraw decision,
         // so a grant or a release that arrived since the last wake changes the
         // menu and the next event's route. The v2 path has no receiver and

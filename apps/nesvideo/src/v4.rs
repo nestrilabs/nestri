@@ -124,8 +124,9 @@ pub struct V4SessionConfig {
 /// release; the event loop only queues a bounded amount of real input.
 pub struct V4SessionHandle {
     /// Kept to own the driver's lifetime; dropping it detaches and never
-    /// aborts, so a queued `Finish` still drains.
-    _task: tokio::task::JoinHandle<()>,
+    /// aborts, so a queued `Finish` still drains. `None` once a close has
+    /// waited for the driver, so a second shutdown cannot join it twice.
+    task: Option<tokio::task::JoinHandle<()>>,
     commands: mpsc::UnboundedSender<SessionCommand>,
     /// Commands sent but not yet taken by the driver, for [`command_fits`].
     /// The queue itself is unbounded so releases cannot fail to enqueue.
@@ -135,6 +136,11 @@ pub struct V4SessionHandle {
     /// selected `WindowChanged` and on every reprofile, so the shell maps
     /// pointer input into the picture the renderer actually letterboxes.
     picture_size: Arc<AtomicU64>,
+    /// The window the driver currently presents, or `0` for none. It starts at
+    /// the launch-time selection and follows a later primary, so the app's
+    /// `ControlUi` addresses the live window rather than the one on the
+    /// command line.
+    selected_window: Arc<AtomicU64>,
 }
 
 /// Pack a committed picture size into one atomic word. Zero dimensions are
@@ -1128,12 +1134,14 @@ impl V4SessionHandle {
         commands: mpsc::UnboundedSender<SessionCommand>,
         queued: Arc<AtomicUsize>,
         picture_size: Arc<AtomicU64>,
+        selected_window: Arc<AtomicU64>,
     ) -> Self {
         Self {
-            _task: task,
+            task: Some(task),
             commands,
             queued,
             picture_size,
+            selected_window,
         }
     }
 }
@@ -1239,6 +1247,9 @@ pub fn start_presenter_session(
             .map(|(width, height)| pack_picture_size(width, height))
             .unwrap_or(0),
     ));
+    // The launch-time selection is the first value; the driver publishes every
+    // later selection and a followed primary over it.
+    let selected_window = Arc::new(AtomicU64::new(config.window.unwrap_or(0)));
 
     let task = runtime.spawn(drive_session(
         config,
@@ -1249,6 +1260,7 @@ pub fn start_presenter_session(
         queued.clone(),
         control_event_tx,
         picture_size.clone(),
+        selected_window.clone(),
         stop,
         window,
         decode_counts,
@@ -1257,7 +1269,13 @@ pub fn start_presenter_session(
 
     Ok(PresenterSession {
         decode,
-        session: V4SessionHandle::from_task(task, commands_tx.clone(), queued, picture_size),
+        session: V4SessionHandle::from_task(
+            task,
+            commands_tx.clone(),
+            queued,
+            picture_size,
+            selected_window,
+        ),
         commands: commands_tx,
         control_events,
     })
@@ -1271,6 +1289,34 @@ pub fn start_presenter_session(
 /// address input to, so it has no input state either.
 pub(crate) fn single_window_control(config: &V4SessionConfig) -> Option<ControlUi> {
     config.window.map(ControlUi::new)
+}
+
+/// Rebuild the single-window control state when the driver's selection changes.
+///
+/// The launch-time `config.window` is only the first value: a followed primary
+/// may select a window later, or replace one that closed. Held keys and the
+/// lease belong to the old window, so the returned commands release them before
+/// the new id is addressed. `None` means the driver has no window (an empty
+/// initial catalog, or a followed window that closed), and clears the control
+/// state. The bool is whether anything changed.
+pub(crate) fn sync_control_window(
+    control: &mut Option<ControlUi>,
+    selected: Option<WindowId>,
+    mode: crate::input::KeyMode,
+) -> (Vec<SessionCommand>, bool) {
+    if control.as_ref().map(ControlUi::window) == selected {
+        return (Vec::new(), false);
+    }
+    let commands = match control.take() {
+        Some(mut old) => crate::multi::app::release_commands(&mut old),
+        None => Vec::new(),
+    };
+    *control = selected.map(|window| {
+        let mut next = ControlUi::new(window);
+        next.set_mode(mode);
+        next
+    });
+    (commands, true)
 }
 
 /// Apply one host control frame to one presenter's control state.
@@ -1653,6 +1699,11 @@ async fn close_if_finished(client: V4Client, finished: bool) {
     }
 }
 
+/// Record the driver's current selection for the app. Zero is "no window".
+fn publish_selection(selected_window: &AtomicU64, window: Option<WindowId>) {
+    selected_window.store(window.unwrap_or(0), Ordering::Relaxed);
+}
+
 /// Drive one v4 connection until it closes or the app stops.
 ///
 /// Control flows one way and media the other: the transport owns the wire, the
@@ -1673,6 +1724,7 @@ pub(crate) async fn run_session(
     queued: &AtomicUsize,
     control_events: mpsc::Sender<ControlMessage>,
     picture_size: &Arc<AtomicU64>,
+    selected_window: &Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     _window: Arc<Window>,
     decode_counts: Arc<nesrecon::FrameCounts>,
@@ -1749,6 +1801,7 @@ pub(crate) async fn run_session(
     }
 
     let mut selected = chosen.as_ref().map(|info| info.id);
+    publish_selection(selected_window, selected);
 
     // Selection is intent, not a round trip: the streaming catalog has already
     // been read, so the core emits the subscribe immediately. Log success only
@@ -2089,6 +2142,7 @@ pub(crate) async fn run_session(
                                 };
                             }
                             selected = None;
+                            publish_selection(selected_window, selected);
                             tracing::warn!(
                                 "no primary window remains; staying open for a later primary"
                             );
@@ -2152,6 +2206,7 @@ pub(crate) async fn run_session(
                                         };
                                     }
                                     selected = Some(primary);
+                                    publish_selection(selected_window, selected);
                                     tracing::info!(
                                         window = primary,
                                         "selected the host's later primary window"
@@ -2193,6 +2248,7 @@ pub(crate) async fn run_session(
                                         };
                                     }
                                     selected = Some(next);
+                                    publish_selection(selected_window, selected);
                                     tracing::info!(
                                         window = next,
                                         "selected the host's later primary window"
@@ -2287,6 +2343,7 @@ async fn drive_session(
     queued: Arc<AtomicUsize>,
     control_events: mpsc::Sender<ControlMessage>,
     picture_size: Arc<AtomicU64>,
+    selected_window: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     window: Arc<Window>,
     decode_counts: Arc<nesrecon::FrameCounts>,
@@ -2303,6 +2360,7 @@ async fn drive_session(
             &queued,
             control_events.clone(),
             &picture_size,
+            &selected_window,
             stop.clone(),
             window.clone(),
             decode_counts.clone(),
@@ -3103,14 +3161,28 @@ mod tests {
         let task = runtime.spawn(async {});
         let (commands, _receiver) = mpsc::unbounded_channel();
         let picture = Arc::new(AtomicU64::new(pack_picture_size(1280, 720)));
+        let selected = Arc::new(AtomicU64::new(V4_WINDOW));
         let handle = V4SessionHandle::from_task(
             task,
             commands,
             Arc::new(AtomicUsize::new(0)),
             picture.clone(),
+            selected.clone(),
         );
 
         assert_eq!(handle.picture_size(), Some((1280, 720)));
+        assert_eq!(
+            handle.selected_window(),
+            Some(V4_WINDOW),
+            "the handle publishes the driver's live selection"
+        );
+        // What the driver does on a followed primary change and on its close.
+        selected.store(0, Ordering::Relaxed);
+        assert_eq!(
+            handle.selected_window(),
+            None,
+            "zero is no selected window, not a window named zero"
+        );
         // What the driver does on a selected WindowChanged / reprofile.
         picture.store(pack_picture_size(1920, 1080), Ordering::Relaxed);
         assert_eq!(
@@ -3159,6 +3231,93 @@ mod tests {
             single_window_control(&unselected).is_none(),
             "there is no window to address input to"
         );
+    }
+
+    /// A late or followed selection is the driver's, not the launch config's:
+    /// the app's `ControlUi` is rebuilt for the window that is actually
+    /// presented, and the old window's held state is released first.
+    #[test]
+    fn a_late_followed_selection_rebuilds_the_control_window() {
+        use crate::multi::input::{ControlState, InputRoute, UiKeyEvent};
+
+        let mut control = None;
+        let (commands, changed) =
+            sync_control_window(&mut control, None, crate::input::KeyMode::Logical);
+        assert!(!changed, "no selection and no state is already in sync");
+        assert!(commands.is_empty());
+        assert!(control.is_none(), "an empty initial catalog has no target");
+
+        // The host's later primary is selected by the driver.
+        let (commands, changed) =
+            sync_control_window(&mut control, Some(7), crate::input::KeyMode::Physical);
+        assert!(changed, "a late selection creates the control state");
+        assert!(commands.is_empty(), "a new viewer holds nothing to release");
+        let current = control.as_ref().expect("a selected window");
+        assert_eq!(current.window(), 7);
+        assert_eq!(current.mode(), crate::input::KeyMode::Physical);
+
+        // The same selection is not rebuilt.
+        let (commands, changed) =
+            sync_control_window(&mut control, Some(7), crate::input::KeyMode::Logical);
+        assert!(!changed);
+        assert!(commands.is_empty());
+        assert_eq!(
+            control.as_ref().expect("still selected").mode(),
+            crate::input::KeyMode::Physical,
+            "an unchanged selection keeps the presenter's live state"
+        );
+
+        // Become the controller, hold a key, then follow the selection to a
+        // different window: the old key and lease are released first.
+        let current = control.as_mut().expect("a selected window");
+        current.request_control().expect("a viewer may ask");
+        current.granted(3);
+        let down = UiKeyEvent {
+            logical: Some(winit::keyboard::Key::Character("a".into())),
+            physical: Some(winit::keyboard::PhysicalKey::Code(
+                winit::keyboard::KeyCode::KeyA,
+            )),
+            text: Some("a".into()),
+            action: KeyAction::Down,
+        };
+        assert!(matches!(current.key(&down), InputRoute::Send(_)));
+        assert_eq!(current.state(), ControlState::Controller { lease: 3 });
+
+        let (commands, changed) =
+            sync_control_window(&mut control, Some(9), crate::input::KeyMode::Logical);
+        assert!(changed);
+        assert_eq!(
+            commands,
+            vec![
+                SessionCommand::Input(nesclient::v4::InputMessage::Key(
+                    nesprotocol::v4::input::KeyInput {
+                        window: 7,
+                        mode: nesprotocol::v4::input::InputMode::Physical,
+                        action: KeyAction::Up,
+                        symbol: 0,
+                        usage: 0x04,
+                        modifiers: 0,
+                        text: None,
+                    }
+                )),
+                SessionCommand::Control(ControlMessage::ControlReleased {
+                    window: 7,
+                    reason: CONTROL_RELEASE_RELEASED,
+                }),
+            ],
+            "the old window's key-up and lease release precede the move"
+        );
+        assert_eq!(control.as_ref().expect("new selection").window(), 9);
+        assert_eq!(
+            control.as_ref().expect("new selection").state(),
+            ControlState::Viewer,
+            "the new window starts as a viewer"
+        );
+
+        // The followed window closes and no primary replaces it.
+        let (_, changed) = sync_control_window(&mut control, None, crate::input::KeyMode::Logical);
+        assert!(changed);
+        assert!(control.is_none(), "there is no window left to address");
     }
 
     /// A release from the host is the same in the single-window app as in a

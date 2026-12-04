@@ -102,6 +102,7 @@ pub(crate) fn start_supervised_presenter_session(
             .map(|(width, height)| crate::v4::pack_picture_size(width, height))
             .unwrap_or(0),
     ));
+    let selected_window = Arc::new(AtomicU64::new(config.window.unwrap_or(0)));
 
     let task = runtime.spawn(supervise(
         config,
@@ -112,6 +113,7 @@ pub(crate) fn start_supervised_presenter_session(
         queued.clone(),
         control_event_tx,
         picture_size.clone(),
+        selected_window.clone(),
         stop,
         window,
         decode_counts,
@@ -119,7 +121,13 @@ pub(crate) fn start_supervised_presenter_session(
 
     Ok(PresenterSession {
         decode,
-        session: V4SessionHandle::from_task(task, commands_tx.clone(), queued, picture_size),
+        session: V4SessionHandle::from_task(
+            task,
+            commands_tx.clone(),
+            queued,
+            picture_size,
+            selected_window,
+        ),
         commands: commands_tx,
         control_events,
     })
@@ -142,6 +150,7 @@ async fn supervise(
     queued: Arc<std::sync::atomic::AtomicUsize>,
     control_events: tokio::sync::mpsc::Sender<nesprotocol::v4::control::ControlMessage>,
     picture_size: Arc<AtomicU64>,
+    selected_window: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     window: Arc<Window>,
     decode_counts: Arc<nesrecon::FrameCounts>,
@@ -162,6 +171,7 @@ async fn supervise(
             &queued,
             control_events.clone(),
             &picture_size,
+            &selected_window,
             stop.clone(),
             window.clone(),
             decode_counts.clone(),
