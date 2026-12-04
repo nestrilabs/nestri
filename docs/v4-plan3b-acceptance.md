@@ -226,7 +226,9 @@ brought the marker back from the stored presence, with no new message needed.
 
 ```
 $ cargo test --workspace
-43 test-result suites: 1481 passed; 0 failed; 29 ignored; 0 measured
+43 test-result suites: 1481 passed; 0 failed; 29 ignored; 0 measured (recorded run)
+
+final fix-wave suite: 1493 passed; 0 failed; 29 ignored
 
 $ cargo check --workspace --all-targets
 EXIT 0 (pre-existing warnings only)
