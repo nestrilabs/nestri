@@ -77,7 +77,7 @@
 //! 0x028D  PointerInput::kind (u8, a `PointerKind`)
 //! 0x028E  PointerInput::button (u8)
 //! 0x028F  PointerInput::amount (i32, thousandths of a scroll step)
-//! 0x0290  ControlRequested::request_id (u64)
+//! 0x0290  ControlRequested::request_id (u64, assigned by the host)
 //! 0x0291  ControlRequested::requester_label (UTF-8, absent for none)
 //! 0x0292  ControlGranted::controller_label (UTF-8, absent for none)
 //! 0x0293  ControlGranted::lease (u64)
@@ -290,7 +290,7 @@ pub const TAG_POINTER_KIND: u16 = 0x028D;
 pub const TAG_POINTER_BUTTON: u16 = 0x028E;
 /// Tag for a pointer's scroll amount (`i32`, thousandths of a step).
 pub const TAG_POINTER_AMOUNT: u16 = 0x028F;
-/// Tag for a control request's id (`u64`), chosen by the requester.
+/// Tag for a control request's id (`u64`), assigned by the host.
 pub const TAG_REQUEST_ID: u16 = 0x0290;
 /// Tag for the requester's display label (UTF-8, absent for none).
 pub const TAG_REQUESTER_LABEL: u16 = 0x0291;
@@ -634,7 +634,7 @@ pub enum ControlMessage {
     ControlRequested {
         /// The window the request is about.
         window: WindowId,
-        /// The requester's id for this request, echoed in the decision.
+        /// The id the host assigned to this request, echoed in the decision.
         request_id: u64,
         /// A display label for the requester, when it has one.
         requester_label: Option<String>,
