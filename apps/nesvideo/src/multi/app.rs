@@ -11,7 +11,10 @@
 //! The pure part is [`PresenterRegistry`]: a spec-indexed slot table with
 //! winit-id lookup, removal and iteration. It is generic over the bound
 //! presenter so the routing rules can be tested without a display, a Vulkan
-//! device or a host. [`MultiWindowApp`] binds the real [`Presenter`] into it.
+//! device or a host. Placement and focus live in [`crate::multi::placement`]
+//! and are pure the same way: a cascade is a function of an index, a size and
+//! a monitor rectangle, and focus is a marker on one window. [`MultiWindowApp`]
+//! binds the real [`Presenter`] into it.
 //!
 //! `main` does not choose this app yet; Plan 3A Task 10 does. Until then the
 //! single-window [`crate::NestriApp`] path is untouched.
@@ -25,7 +28,7 @@ use anyhow::{Context, Result, bail};
 use nesclient::NestriTicket;
 use nesprotocol::v4::ids::WindowId as RemoteWindowId;
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{Window, WindowId};
@@ -33,6 +36,7 @@ use winit::window::{Window, WindowId};
 use nesrecon::{PresentSurface, Reconstructor};
 
 use crate::WinitSurface;
+use crate::multi::placement::{FocusOwner, MonitorRect, PlacementMemory};
 use crate::multi::plan::{WindowPlan, WindowSpec};
 use crate::multi::presenter::{PresenterSession, presenter_profile, start_presenter_session};
 use crate::v4::{V4SessionConfig, v4_id_from_codec};
@@ -64,6 +68,10 @@ pub struct Presenter {
     /// This presenter's own shutdown request. The app-level stop is separate:
     /// one window's stream ending closes that window, not its siblings.
     pub stop: Arc<AtomicBool>,
+    /// The surface size the renderer's swapchain was last made for, in
+    /// physical pixels. A `Resized` event is applied only when it names a
+    /// different, non-zero size; see [`resize_needed`].
+    pub surface_size: (u32, u32),
 }
 
 impl Drop for Presenter {
@@ -152,6 +160,26 @@ impl<P> PresenterRegistry<P> {
         self.len() == 0
     }
 
+    /// Whether a winit window is bound to a presenter right now.
+    pub(crate) fn contains(&self, window: WindowId) -> bool {
+        self.slots.iter().any(|slot| {
+            slot.bound
+                .as_ref()
+                .is_some_and(|bound| bound.window == window)
+        })
+    }
+
+    /// The planned spec bound to a winit window, for state the app keeps by
+    /// remote id rather than by native window.
+    pub(crate) fn spec_for(&self, window: WindowId) -> Option<&WindowSpec> {
+        self.slots.iter().find_map(|slot| {
+            slot.bound
+                .as_ref()
+                .filter(|bound| bound.window == window)
+                .map(|_| &slot.spec)
+        })
+    }
+
     /// Bind a presenter to its planned spec and winit window.
     ///
     /// Fails with the presenter handed back when the spec is not in the plan
@@ -233,6 +261,14 @@ pub struct MultiWindowApp {
     presenters: PresenterRegistry<Presenter>,
     config: MultiConfig,
     stop: Arc<AtomicBool>,
+    /// Where each remote window was last placed, for the life of the app --
+    /// which is one process's presentation run. Keyed by remote id so a
+    /// presenter that closes and is presented again returns to its own
+    /// position instead of cascading anew.
+    placement: PlacementMemory,
+    /// Which presenter last gained focus. A marker only: nothing in the
+    /// lifecycle reads it to stop, re-profile or retire a presenter.
+    focus: FocusOwner,
     /// The runtime the presenter sessions are spawned on. Captured in `new`
     /// from the caller's runtime, which must be entered before the event loop
     /// is built.
@@ -252,6 +288,8 @@ impl MultiWindowApp {
             presenters: PresenterRegistry::new(plan),
             config,
             stop,
+            placement: PlacementMemory::new(),
+            focus: FocusOwner::default(),
             runtime: tokio::runtime::Handle::current(),
             last_redraw: HashMap::new(),
             started: false,
@@ -272,10 +310,27 @@ impl MultiWindowApp {
         // exists, so there is nothing half-built to tear down.
         ensure_unique_specs(&specs)?;
 
-        for spec in specs {
-            let attrs = Window::default_attributes()
+        // One monitor for the whole plan: a cascade across displays is not
+        // meaningful when the plan has no notion of which display a remote
+        // window belongs to.
+        let monitor = presentation_monitor(event_loop);
+
+        for (index, spec) in specs.into_iter().enumerate() {
+            let mut attrs = Window::default_attributes()
                 .with_title(format!("Nestri window {}", spec.id))
                 .with_inner_size(PhysicalSize::new(spec.width, spec.height));
+            // Placement is in physical pixels, the same units as the inner
+            // size and as `Resized`. A platform that reports no monitor
+            // rectangle has nothing to place against; where a platform places
+            // windows itself (Wayland compositors do), the request is simply
+            // not honoured.
+            if let Some(monitor) = monitor {
+                let (x, y) =
+                    self.placement
+                        .place(spec.id, index, (spec.width, spec.height), monitor);
+                attrs = attrs.with_position(PhysicalPosition::new(x, y));
+                tracing::debug!(window = spec.id, x, y, "placing presenter");
+            }
             let window = Arc::new(
                 event_loop
                     .create_window(attrs)
@@ -318,6 +373,7 @@ impl MultiWindowApp {
                 session,
                 renderer,
                 stop,
+                surface_size: (spec.width, spec.height),
             };
             if let Err(mut rejected) = self.presenters.attach(spec.id, window_id, presenter) {
                 // Backstop only: `ensure_unique_specs` and winit's unique
@@ -359,12 +415,14 @@ impl MultiWindowApp {
             drop(window_keepalive);
         }
         self.last_redraw.clear();
+        self.focus = FocusOwner::default();
     }
 
     /// Close one presenter, keeping every sibling.
     ///
     /// Order: stop the session, drop the presenter (pictures back, decoder,
-    /// renderer/surface), then let the native window go last.
+    /// renderer/surface), then let the native window go last. A closed window
+    /// that owned focus leaves no owner; no sibling is promoted.
     fn close_presenter(&mut self, window: WindowId) -> bool {
         let Some((_spec, mut presenter)) = self.presenters.remove(window) else {
             return false;
@@ -374,6 +432,7 @@ impl MultiWindowApp {
         drop(presenter);
         drop(window_keepalive);
         self.last_redraw.remove(&window);
+        self.focus.release(window);
         true
     }
 }
@@ -381,25 +440,66 @@ impl MultiWindowApp {
 /// What one window event asks the app to do.
 ///
 /// The pure part of `window_event`, kept separate so the routing rules can be
-/// tested without a window and extended by placement/focus in Task 7. Winit
-/// delivers the `WindowId` beside the event rather than inside it, so [`decide`]
-/// takes both; every variant names the window it applies to.
+/// tested without a window. Winit delivers the `WindowId` beside the event
+/// rather than inside it, so [`decide`] takes both; every variant names the
+/// window it applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppAction {
     Close(WindowId),
     Redraw(WindowId),
+    /// A gained focus. A marker for one presenter, never a lifecycle change
+    /// for another.
+    Focus(WindowId),
     Resize(WindowId, u32, u32),
     Ignore,
 }
 
 /// Decide what one window event asks of the presenter that owns `window`.
+///
+/// `Focused(true)` is an action because the shell records which presenter is
+/// the focus owner; `Focused(false)` is not, because the window that lost focus
+/// is not necessarily the window that gained it, and a later `Focused(true)`
+/// names that one. A user drag (`Moved`) is placement memory rather than an
+/// action, and is recorded where the event arrives.
 pub fn decide(window: WindowId, event: &WindowEvent) -> AppAction {
     match event {
         WindowEvent::CloseRequested => AppAction::Close(window),
         WindowEvent::RedrawRequested => AppAction::Redraw(window),
+        WindowEvent::Focused(true) => AppAction::Focus(window),
         WindowEvent::Resized(size) => AppAction::Resize(window, size.width, size.height),
         _ => AppAction::Ignore,
     }
+}
+
+/// Whether a reported surface size asks the renderer for a new swapchain.
+///
+/// `current` is the size the swapchain was last made for. winit has already
+/// given the native window its new size when it sends `Resized`; asking it to
+/// size the window again (`request_inner_size`) would be a second, competing
+/// resize, so what the shell applies is the renderer. A repeated size is the
+/// same surface reported again and needs nothing, and a zero width or height is
+/// a minimized window, not a surface to recreate.
+pub(crate) fn resize_needed(current: (u32, u32), reported: (u32, u32)) -> bool {
+    reported.0 != 0 && reported.1 != 0 && reported != current
+}
+
+/// The physical rectangle of the monitor presenters are placed on.
+///
+/// The primary monitor is the choice, falling back to the first available one
+/// when the platform names no primary (Wayland never does). `None` when no
+/// monitor is reported at all: without monitor geometry there is nothing to
+/// place against, and the platform's own placement stands.
+///
+/// winit exposes a monitor's full geometry and not its work area, so clamping
+/// accounts for no panel or dock; a window manager may still slide a window it
+/// considers obstructed. That is a limit of the API, not of the clamp.
+fn presentation_monitor(event_loop: &ActiveEventLoop) -> Option<MonitorRect> {
+    let monitor = event_loop
+        .primary_monitor()
+        .or_else(|| event_loop.available_monitors().next())?;
+    let position = monitor.position();
+    let size = monitor.size();
+    Some((position.x, position.y, size.width, size.height))
 }
 
 /// Refuse a plan that names the same remote window twice.
@@ -435,6 +535,15 @@ impl ApplicationHandler for MultiWindowApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // A move the platform reports is where this remote window now lives.
+        // Remembering it (rather than acting on it) is placement state for the
+        // next time the window is presented.
+        if let WindowEvent::Moved(position) = &event
+            && let Some(remote) = self.presenters.spec_for(id).map(|spec| spec.id)
+        {
+            self.placement.remember(remote, (position.x, position.y));
+        }
+
         match decide(id, &event) {
             AppAction::Close(window) => {
                 self.close_presenter(window);
@@ -457,8 +566,34 @@ impl ApplicationHandler for MultiWindowApp {
                 }
                 self.last_redraw.insert(window, Instant::now());
             }
-            AppAction::Resize(window, _, _) => {
-                if let Some(presenter) = self.presenters.presenter_mut(window) {
+            AppAction::Focus(window) => {
+                // A marker, nothing else: the presenter that gains focus gains
+                // only the marker, and the one that loses it keeps its session,
+                // its profile and its window. Nothing here stops, re-dials or
+                // retires a presenter.
+                if self.presenters.contains(window) {
+                    let previous = self.focus.focus(window);
+                    if previous != Some(window) {
+                        tracing::debug!(
+                            window = ?window,
+                            previous = ?previous,
+                            "focus owner changed"
+                        );
+                    }
+                }
+            }
+            AppAction::Resize(window, width, height) => {
+                let Some(presenter) = self.presenters.presenter_mut(window) else {
+                    return;
+                };
+                // winit has already given this window its new size; applying
+                // the event means making the renderer follow the surface it
+                // now presents, once per distinct size. `surface_size` records
+                // the reported size even when it is zero, so a window restored
+                // from minimized is resized back.
+                let recreate = resize_needed(presenter.surface_size, (width, height));
+                presenter.surface_size = (width, height);
+                if recreate {
                     presenter.renderer.resize();
                 }
             }
@@ -534,6 +669,9 @@ mod tests {
     #[derive(Debug, Default)]
     struct CountingPresenter {
         redraws: u32,
+        /// Stands in for the per-presenter session stop flag: `close_presenter`
+        /// sets it for exactly the presenter it removes.
+        stopped: bool,
     }
 
     /// One slot per planned spec, and one presenter bound to each. A spec has
@@ -585,10 +723,11 @@ mod tests {
         assert_eq!(registry.len(), 2);
     }
 
-    /// Closing one presenter removes only its window; the sibling and its
-    /// planned slot survive.
+    /// Closing one presenter stops exactly that presenter: its slot empties,
+    /// its stop flag is set, and the sibling keeps its presenter, its state and
+    /// its own unset stop flag.
     #[test]
-    fn closing_one_native_window_keeps_the_other_presenters() {
+    fn closing_a_presenter_does_not_close_its_siblings() {
         let mut registry =
             PresenterRegistry::new(plan(vec![spec(2, 1280, 720), spec(7, 800, 600)]));
         registry
@@ -597,22 +736,86 @@ mod tests {
         registry
             .attach(7, winit_id(101), CountingPresenter::default())
             .expect("the second spec has a slot");
+        registry
+            .presenter_mut(winit_id(101))
+            .expect("the second window is presented")
+            .redraws = 9;
 
-        let (closed, _presenter) = registry
+        let (closed, mut presenter) = registry
             .remove(winit_id(100))
             .expect("the first window is presented");
+        // What `MultiWindowApp::close_presenter` does before dropping the
+        // presenter it took out of the registry.
+        presenter.stopped = true;
 
         assert_eq!(closed.id, 2);
+        assert!(
+            presenter.stopped,
+            "the closed presenter's session is stopped"
+        );
         assert!(registry.presenter_mut(winit_id(100)).is_none());
         assert_eq!(registry.len(), 1);
-        assert!(
-            registry.presenter_mut(winit_id(101)).is_some(),
-            "the sibling presenter is untouched"
-        );
+
+        let sibling = registry
+            .presenter_mut(winit_id(101))
+            .expect("the sibling presenter is untouched");
+        assert!(!sibling.stopped, "the sibling's session keeps running");
+        assert_eq!(sibling.redraws, 9, "the sibling's state is untouched");
         assert_eq!(
             registry.specs().count(),
             2,
             "the planned slot survives its closed presenter"
+        );
+    }
+
+    /// Focus is a marker on one presenter. Moving it leaves both presenters
+    /// bound and running: no session is stopped, no profile is renegotiated,
+    /// no slot is emptied.
+    #[test]
+    fn focus_moves_only_to_the_clicked_presenter() {
+        let mut registry =
+            PresenterRegistry::new(plan(vec![spec(2, 1280, 720), spec(7, 800, 600)]));
+        registry
+            .attach(2, winit_id(100), CountingPresenter::default())
+            .expect("the first spec has a slot");
+        registry
+            .attach(7, winit_id(101), CountingPresenter::default())
+            .expect("the second spec has a slot");
+        let mut focus = FocusOwner::default();
+
+        assert!(registry.contains(winit_id(100)));
+        assert_eq!(focus.focus(winit_id(100)), None);
+        assert!(focus.is_owner(winit_id(100)));
+        assert!(!focus.is_owner(winit_id(101)));
+
+        assert_eq!(focus.focus(winit_id(101)), Some(winit_id(100)));
+        assert!(focus.is_owner(winit_id(101)));
+        assert!(!focus.is_owner(winit_id(100)));
+
+        assert_eq!(registry.len(), 2, "focus retires no presenter");
+        assert_eq!(registry.specs().count(), 2, "focus empties no slot");
+        for (_window, _spec, presenter) in registry.iter_mut() {
+            assert!(!presenter.stopped, "focus stops no presenter's session");
+        }
+    }
+
+    /// Winit has already resized the native window before it sends
+    /// `Resized(w, h)`; the shell must not ask for a different size. What it
+    /// applies is the renderer, and only when the surface size actually
+    /// changed: a repeated event must not recreate the swapchain, and a
+    /// minimized (zero) size is not a surface to recreate.
+    #[test]
+    fn a_resize_is_applied_once_per_distinct_surface_size() {
+        assert!(resize_needed((1280, 720), (800, 600)));
+        assert!(!resize_needed((800, 600), (800, 600)));
+        assert!(
+            !resize_needed((800, 600), (0, 0)),
+            "minimized is not a size"
+        );
+        assert!(!resize_needed((800, 600), (800, 0)));
+        assert!(
+            resize_needed((0, 0), (800, 600)),
+            "restoring from minimized resizes the swapchain back"
         );
     }
 
@@ -706,6 +909,16 @@ mod tests {
         );
         assert_eq!(
             decide(id, &WindowEvent::Focused(true)),
+            AppAction::Focus(id),
+            "a gained focus names the presenter that owns it"
+        );
+        assert_eq!(
+            decide(id, &WindowEvent::Focused(false)),
+            AppAction::Ignore,
+            "losing focus leaves the last owner in place; the OS decides where it went next"
+        );
+        assert_eq!(
+            decide(id, &WindowEvent::Occluded(true)),
             AppAction::Ignore,
             "an event this shell does not act on routes nowhere"
         );

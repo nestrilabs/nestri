@@ -5,9 +5,11 @@
 //! picture size; later modules own a presenter per window.
 
 pub mod app;
+pub mod placement;
 pub mod plan;
 pub mod presenter;
 
 pub use app::{MultiConfig, MultiWindowApp, Presenter};
+pub use placement::{FocusOwner, PlacementMemory, cascade_position};
 pub use plan::{PlanError, WindowPlan, WindowSpec, plan_windows};
 pub use presenter::{PresenterSession, presenter_profile, start_presenter_session};
