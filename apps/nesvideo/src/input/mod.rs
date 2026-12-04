@@ -206,14 +206,51 @@ pub fn map_parts(
         return None;
     }
 
+    // A release carries the mask the press was mapped under, minus the
+    // modifier being released. X11 reports the pre-event modifier state, so a
+    // Shift up still says Shift is held; sending that mask would make the host
+    // re-press Shift to match it before injecting the release.
+    let modifiers = match released_modifier_bit(physical, logical) {
+        Some(bit) if action == KeyAction::Up => state.modifiers() & !bit,
+        _ => state.modifiers(),
+    };
+
     Some(MappedKey {
         mode,
         symbol,
         usage,
-        modifiers: state.modifiers(),
+        modifiers,
         text,
         action,
     })
+}
+
+/// The wire mask bit for a modifier key's own release, if this event is one.
+///
+/// The physical code is checked first because it survives a layout that labels
+/// the key differently; the logical name is the fallback for events without a
+/// code. Caps and Num are locks, not held modifiers, and are not here.
+fn released_modifier_bit(physical: Option<PhysicalKey>, logical: Option<&Key>) -> Option<u16> {
+    if let Some(PhysicalKey::Code(code)) = physical {
+        return match code {
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => Some(INPUT_MODIFIER_SHIFT),
+            KeyCode::ControlLeft | KeyCode::ControlRight => Some(INPUT_MODIFIER_CTRL),
+            KeyCode::AltLeft | KeyCode::AltRight => Some(INPUT_MODIFIER_ALT),
+            KeyCode::SuperLeft | KeyCode::SuperRight => Some(INPUT_MODIFIER_LOGO),
+            _ => None,
+        };
+    }
+    match logical {
+        Some(Key::Named(winit::keyboard::NamedKey::Shift)) => Some(INPUT_MODIFIER_SHIFT),
+        Some(Key::Named(winit::keyboard::NamedKey::Control)) => Some(INPUT_MODIFIER_CTRL),
+        Some(Key::Named(winit::keyboard::NamedKey::Alt | winit::keyboard::NamedKey::AltGraph)) => {
+            Some(INPUT_MODIFIER_ALT)
+        }
+        Some(Key::Named(winit::keyboard::NamedKey::Super | winit::keyboard::NamedKey::Meta)) => {
+            Some(INPUT_MODIFIER_LOGO)
+        }
+        _ => None,
+    }
 }
 
 /// Whether a logical event's text is a commit rather than the key's own label.
@@ -431,6 +468,74 @@ mod tests {
 
         state.reset();
         assert_eq!(state.modifiers(), 0, "focus loss clears every bit");
+    }
+
+    #[test]
+    fn a_modifier_release_does_not_carry_its_own_bit() {
+        // X11 reports the modifier state before the release, so the up event for
+        // Shift still says Shift is held. The mask must not: the host would
+        // reconcile to it by pressing Shift before injecting the release.
+        let mut state = ModifierState::default();
+        state.set_modifiers(ModifiersState::SHIFT | ModifiersState::CONTROL);
+
+        let shift = Key::Named(NamedKey::Shift);
+        let mapped = map_parts(
+            KeyMode::Logical,
+            Some(&shift),
+            Some(PhysicalKey::Code(KeyCode::ShiftLeft)),
+            None,
+            KeyAction::Up,
+            &mut state,
+        )
+        .expect("a shift release maps");
+        assert_eq!(
+            mapped.modifiers & INPUT_MODIFIER_SHIFT,
+            0,
+            "the released Shift bit is cleared"
+        );
+        assert_ne!(
+            mapped.modifiers & INPUT_MODIFIER_CTRL,
+            0,
+            "the modifier that is still held stays in the mask"
+        );
+
+        let control = Key::Named(NamedKey::Control);
+        let mapped = map_parts(
+            KeyMode::Logical,
+            Some(&control),
+            Some(PhysicalKey::Code(KeyCode::ControlRight)),
+            None,
+            KeyAction::Up,
+            &mut state,
+        )
+        .expect("a control release maps");
+        assert_eq!(
+            mapped.modifiers & INPUT_MODIFIER_CTRL,
+            0,
+            "the released Control bit is cleared"
+        );
+        assert_ne!(
+            mapped.modifiers & INPUT_MODIFIER_SHIFT,
+            0,
+            "unrelated held modifiers are untouched"
+        );
+
+        // A press still carries the state as winit reported it. Only the key
+        // that is being released loses its own bit.
+        let mapped = map_parts(
+            KeyMode::Logical,
+            Some(&shift),
+            Some(PhysicalKey::Code(KeyCode::ShiftLeft)),
+            None,
+            KeyAction::Down,
+            &mut state,
+        )
+        .expect("a shift press maps");
+        assert_ne!(
+            mapped.modifiers & INPUT_MODIFIER_SHIFT,
+            0,
+            "a press is not stripped of its modifier"
+        );
     }
 
     #[test]

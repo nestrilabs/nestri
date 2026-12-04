@@ -8358,6 +8358,7 @@ mod tests {
             host.input_leases().held(CLIENT).collect::<Vec<_>>(),
             vec![InputMessage::Key(KeyInput {
                 action: KeyAction::Up,
+                modifiers: 0,
                 text: None,
                 ..key
             })]
@@ -8426,6 +8427,7 @@ mod tests {
             released[0].event,
             InputMessage::Key(KeyInput {
                 action: KeyAction::Up,
+                modifiers: 0,
                 text: None,
                 ..key_at(INPUT_WINDOW, KeyAction::Down)
             })
@@ -8651,6 +8653,7 @@ mod tests {
             vec![
                 InputMessage::Key(KeyInput {
                     action: KeyAction::Up,
+                    modifiers: 0,
                     text: None,
                     ..key
                 }),

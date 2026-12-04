@@ -1154,10 +1154,15 @@ fn outcome_window(outcome: &LeaseOutcome) -> Option<WindowId> {
     }
 }
 
-/// The release a held key needs: same identity and modifiers, an up action.
+/// The release a held key needs: same identity, an up action and no modifiers.
+///
+/// The mask must be zero. A release does not cause the key's character, and
+/// sending the press-time mask would make the host reconcile to it by pressing
+/// a modifier that this release is ending.
 fn key_up(key: &KeyInput) -> InputMessage {
     InputMessage::Key(KeyInput {
         action: KeyAction::Up,
+        modifiers: 0,
         text: None,
         ..key.clone()
     })
@@ -1198,6 +1203,7 @@ mod tests {
     fn key_up(window: WindowId, symbol: u32) -> InputMessage {
         InputMessage::Key(KeyInput {
             action: KeyAction::Up,
+            modifiers: 0,
             text: None,
             ..key(window, symbol, KeyAction::Down)
         })
@@ -1708,14 +1714,15 @@ mod tests {
         leases.remember_input(A, W, InputMessage::Key(key(W, 0x61, KeyAction::Down)));
         assert_eq!(leases.held(A).collect::<Vec<_>>(), vec![key_up(W, 0x61)]);
 
-        // A repeat replaces the down event and keeps the key held, with the
-        // latest modifier mask.
+        // A repeat replaces the down event and keeps the key held. Its
+        // eventual synthetic release carries no modifier mask: the up event
+        // must not re-press a modifier it is ending.
         leases.remember_input(A, W, InputMessage::Key(key(W, 0x61, KeyAction::Repeat)));
         assert_eq!(
             leases.held(A).collect::<Vec<_>>(),
             vec![InputMessage::Key(KeyInput {
                 action: KeyAction::Up,
-                modifiers: INPUT_MODIFIER_CTRL,
+                modifiers: 0,
                 text: None,
                 ..key(W, 0x61, KeyAction::Down)
             })]
@@ -1961,7 +1968,7 @@ mod tests {
             leases.held(A).collect::<Vec<_>>(),
             vec![InputMessage::Key(KeyInput {
                 action: KeyAction::Up,
-                modifiers: INPUT_MODIFIER_CTRL | INPUT_MODIFIER_SHIFT,
+                modifiers: 0,
                 text: None,
                 ..key(W, 0x61, KeyAction::Down)
             })]
