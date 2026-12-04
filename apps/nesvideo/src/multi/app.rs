@@ -30,24 +30,26 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use nesclient::NestriTicket;
-use nesprotocol::v4::control::WindowInfo;
+use nesprotocol::v4::control::{ControlMessage, WindowInfo};
 use nesprotocol::v4::ids::WindowId as RemoteWindowId;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::WindowEvent;
+use winit::event::{MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{Window, WindowId};
 
 use nesrecon::{PresentSurface, Reconstructor};
 
 use crate::WinitSurface;
+use crate::input::KeyMode;
 use crate::multi::catalog::CatalogUpdate;
+use crate::multi::input::{ControlState, ControlUi, InputRoute, UiKeyEvent};
 use crate::multi::placement::{FocusOwner, MonitorRect, PlacementMemory};
 use crate::multi::plan::{WindowPlan, WindowSpec};
 use crate::multi::presenter::{
     PresenterSession, presenter_profile, start_supervised_presenter_session,
 };
-use crate::v4::{V4SessionConfig, v4_id_from_codec};
+use crate::v4::{SessionControl, V4SessionConfig, v4_id_from_codec};
 
 /// How often a presenter with no frame arriving is repainted.
 ///
@@ -80,6 +82,10 @@ pub struct Presenter {
     /// physical pixels. A `Resized` event is applied only when it names a
     /// different, non-zero size; see [`resize_needed`].
     pub surface_size: (u32, u32),
+    /// This presenter's side of the window's control handoff: viewer by
+    /// default, controller only while a grant that answered its own request
+    /// applies. It holds the local menu and every held key/button.
+    pub control: ControlUi,
 }
 
 impl Drop for Presenter {
@@ -339,6 +345,23 @@ impl<P> PresenterRegistry<P> {
         })
     }
 
+    /// The presenter bound to a remote window, for control state keyed by the
+    /// host's id rather than the native window.
+    pub(crate) fn presenter_for_spec_mut(&mut self, spec: RemoteWindowId) -> Option<&mut P> {
+        self.slots
+            .iter_mut()
+            .find(|slot| slot.spec.id == spec)
+            .and_then(|slot| slot.bound.as_mut().map(|bound| &mut bound.presenter))
+    }
+
+    /// The presenter bound to a remote window, read only.
+    pub(crate) fn presenter_for_spec(&self, spec: RemoteWindowId) -> Option<&P> {
+        self.slots
+            .iter()
+            .find(|slot| slot.spec.id == spec)
+            .and_then(|slot| slot.bound.as_ref().map(|bound| &bound.presenter))
+    }
+
     /// Take the presenter for a winit window, leaving its planned slot empty.
     pub(crate) fn remove(&mut self, window: WindowId) -> Option<(WindowSpec, P)> {
         for slot in &mut self.slots {
@@ -416,6 +439,10 @@ pub struct MultiWindowApp {
     /// reports a `Closed`, which clears the marker and lets a later `Opened`
     /// (a genuinely new window) be admitted again.
     user_closed: HashSet<RemoteWindowId>,
+    /// How a controller's keys are expressed: the client's layout (logical,
+    /// the default) or physical HID positions. Applying it to a presenter
+    /// changes its next mapped event, not its lease.
+    pub input_mode: KeyMode,
 }
 
 impl MultiWindowApp {
@@ -452,7 +479,125 @@ impl MultiWindowApp {
             started: false,
             catalog_lost: None,
             user_closed: HashSet::new(),
+            input_mode: KeyMode::Logical,
         }
+    }
+
+    /// Choose how a controller's keys are expressed.
+    ///
+    /// A held key keeps the mode it was pressed in; only the next mapped event
+    /// uses the new one. This changes no lease and no subscription.
+    pub fn set_input_mode(&mut self, mode: KeyMode) {
+        self.input_mode = mode;
+        for (_window, _spec, presenter) in self.presenters.iter_mut() {
+            presenter.control.set_mode(mode);
+        }
+    }
+
+    /// Ask the host for one presented window's input lease.
+    ///
+    /// Only a window this app presents can be asked for: with no presenter
+    /// bound there is no session to send through and no state to become a
+    /// controller. Returns the request's local correlation id, or `None` when
+    /// the window is not presented or this presenter is already asking or
+    /// driving.
+    pub fn request_control(&mut self, window: RemoteWindowId) -> Option<u64> {
+        let presenter = self.presenters.presenter_for_spec_mut(window)?;
+        let (request_id, _message) = control_request_for(true, &mut presenter.control)?;
+        presenter
+            .session
+            .session
+            .send_control(SessionControl::Request { window });
+        tracing::info!(window, request_id, "requesting control");
+        Some(request_id)
+    }
+
+    /// Give a window's lease up, releasing every held key and button first.
+    ///
+    /// Returns `false` when the presenter was already a viewer. The releases
+    /// are queued before the `ControlReleased`, on the same control stream, so
+    /// a peer never sees the release before the ups it ends.
+    pub fn release_control(&mut self, window: RemoteWindowId) -> bool {
+        let Some(presenter) = self.presenters.presenter_for_spec_mut(window) else {
+            return false;
+        };
+        if presenter.control.state() == ControlState::Viewer {
+            return false;
+        }
+        for release in presenter.control.release_control() {
+            presenter.session.session.send_input(release);
+        }
+        presenter
+            .session
+            .session
+            .send_control(SessionControl::Release { window });
+        tracing::info!(window, "released control");
+        true
+    }
+
+    /// Apply a grant only when it answers this presenter's own request.
+    ///
+    /// A grant the host broadcasts for another client's request is not this
+    /// presenter's lease; applying it would make every viewer a controller.
+    /// Returns `true` exactly when the presenter moved to controller.
+    pub fn apply_input_grant(&mut self, window: RemoteWindowId, lease: u64) -> bool {
+        let Some(presenter) = self.presenters.presenter_for_spec_mut(window) else {
+            return false;
+        };
+        if !presenter.control.granted(lease) {
+            return false;
+        }
+        // The driver records the lease through the session so a later release
+        // emits exactly one ControlReleased.
+        presenter
+            .session
+            .session
+            .send_control(SessionControl::Grant { window, lease });
+        tracing::info!(window, lease, "control granted");
+        true
+    }
+
+    /// This window's control state, if it is presented.
+    pub fn control_state(&self, window: RemoteWindowId) -> Option<ControlState> {
+        self.presenters
+            .presenter_for_spec(window)
+            .map(|presenter| presenter.control.state())
+    }
+
+    /// The control menu's text for one presented window, when it is open.
+    ///
+    /// This is what a [`crate::debug_overlay::DebugOverlay`] draws as its
+    /// `control` block; the menu itself is local UI and sends nothing.
+    pub fn control_menu(&self, window: RemoteWindowId) -> Option<String> {
+        self.presenters
+            .presenter_for_spec(window)
+            .filter(|presenter| presenter.control.overlay_open())
+            .map(|presenter| presenter.control.control_menu_text())
+    }
+
+    /// Answer a relayed control request for one presented window.
+    ///
+    /// Accepting releases every held key and button before the decision, then
+    /// hands the lease away; declining keeps it. Returns `false` when no
+    /// request was pending. The host answers the requester with the grant or a
+    /// rejection, and this presenter returns to viewer when the release lands.
+    pub fn decide_control(&mut self, window: RemoteWindowId, accept: bool) -> bool {
+        let Some(presenter) = self.presenters.presenter_for_spec_mut(window) else {
+            return false;
+        };
+        let decision = presenter.control.resolve_request(accept);
+        let Some(request_id) = decision.request_id else {
+            return false;
+        };
+        for release in decision.releases {
+            presenter.session.session.send_input(release);
+        }
+        presenter
+            .session
+            .session
+            .send_control(SessionControl::Decide { request_id, accept });
+        tracing::info!(window, request_id, accept, "answered a control request");
+        true
     }
 
     /// Open one native window and one presenter per planned spec.
@@ -570,12 +715,15 @@ impl MultiWindowApp {
         .with_context(|| format!("starting the v4 session for window {}", spec.id))?;
 
         let window_id = window.id();
+        let mut control = ControlUi::new(spec.id);
+        control.set_mode(self.input_mode);
         let presenter = Presenter {
             window,
             session,
             renderer,
             stop,
             surface_size: (spec.width, spec.height),
+            control,
         };
         if let Err(mut rejected) = self.presenters.attach(spec.id, window_id, presenter) {
             // Backstop only: duplicate admission and winit's unique WindowIds
@@ -601,6 +749,25 @@ impl MultiWindowApp {
     /// by [`Presenter`]'s drop, before the decoder and device it shares go.
     fn stop_presenter(presenter: &mut Presenter) {
         presenter.session.session.stop();
+    }
+
+    /// Give a closing presenter's lease up and release everything it held.
+    ///
+    /// The releases are queued before the abort, so the host never keeps a key
+    /// whose window is gone from this client.
+    fn release_presenter_control(presenter: &mut Presenter) {
+        if presenter.control.state() == ControlState::Viewer {
+            return;
+        }
+        for release in presenter.control.release_control() {
+            presenter.session.session.send_input(release);
+        }
+        presenter
+            .session
+            .session
+            .send_control(SessionControl::Release {
+                window: presenter.control.window(),
+            });
     }
 
     /// Apply one catalog follow-up to the presenter set.
@@ -629,6 +796,7 @@ impl MultiWindowApp {
             // The native window outlives the presenter: the renderer destroys
             // its surface on that window during the presenter's drop.
             let window_keepalive = presenter.window.clone();
+            Self::release_presenter_control(&mut presenter);
             Self::stop_presenter(&mut presenter);
             drop(presenter);
             drop(window_keepalive);
@@ -749,6 +917,203 @@ impl MultiWindowApp {
         self.catalog_lost.as_deref()
     }
 
+    /// Route one native window's key, pointer or focus event to its presenter.
+    ///
+    /// The presenter's [`ControlUi`] is the whole policy: a viewer's key opens
+    /// the menu on the chord and is otherwise dropped; a controller's mapped
+    /// event is queued on that presenter's session, already carrying the
+    /// remote window id. Losing focus releases everything held and gives the
+    /// lease back, so the host never keeps a key this client stopped holding.
+    fn route_input(&mut self, window: WindowId, remote: RemoteWindowId, event: &WindowEvent) {
+        let Some(presenter) = self.presenters.presenter_mut(window) else {
+            return;
+        };
+        match event {
+            WindowEvent::ModifiersChanged(modifiers) => {
+                presenter.control.set_modifiers(modifiers.state());
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let key = UiKeyEvent::from_winit(event);
+                match presenter.control.key(&key) {
+                    InputRoute::Send(input) => {
+                        if !presenter.session.session.send_input(input) {
+                            tracing::warn!(
+                                window = remote,
+                                "input queue full; dropping a key or pointer event"
+                            );
+                        }
+                    }
+                    InputRoute::Toggled => tracing::info!(
+                        window = remote,
+                        open = presenter.control.overlay_open(),
+                        "control menu toggled"
+                    ),
+                    InputRoute::Dropped => {}
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = normalized_position(*position, presenter.surface_size);
+                if let InputRoute::Send(input) = presenter.control.pointer_motion(x, y) {
+                    presenter.session.session.send_input(input);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let Some(button) = pointer_button(*button) else {
+                    return;
+                };
+                let pressed = *state == winit::event::ElementState::Pressed;
+                if let InputRoute::Send(input) = presenter.control.pointer_button(button, pressed) {
+                    presenter.session.session.send_input(input);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (horizontal, amount) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        if x.abs() >= y.abs() && *x != 0.0 {
+                            (true, (x * 1000.0) as i32)
+                        } else {
+                            (false, (y * 1000.0) as i32)
+                        }
+                    }
+                    MouseScrollDelta::PixelDelta(position) => {
+                        if position.x.abs() >= position.y.abs() && position.x != 0.0 {
+                            (true, position.x.round() as i32)
+                        } else {
+                            (false, position.y.round() as i32)
+                        }
+                    }
+                };
+                if let InputRoute::Send(input) = presenter.control.scroll(horizontal, amount) {
+                    presenter.session.session.send_input(input);
+                }
+            }
+            WindowEvent::Focused(false) => {
+                let was_controller = presenter.control.is_controller();
+                let releases = presenter.control.focus_lost();
+                for release in releases {
+                    presenter.session.session.send_input(release);
+                }
+                if was_controller {
+                    presenter
+                        .session
+                        .session
+                        .send_control(SessionControl::Release { window: remote });
+                    tracing::info!(
+                        window = remote,
+                        "window lost focus; released held input and the lease"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Deliver every host control frame each presenter has received.
+    ///
+    /// Grants are applied here and only here: this presenter applies one when
+    /// its own [`ControlUi`] is asking, so a grant broadcast for another
+    /// client's request leaves it a viewer. Releases always return it to
+    /// viewer and release held input first.
+    fn drain_control_events(&mut self) {
+        let targets: Vec<(WindowId, RemoteWindowId)> = self
+            .presenters
+            .iter_mut()
+            .map(|(window, spec, _presenter)| (window, spec.id))
+            .collect();
+        // Grants are applied after the per-presenter borrow ends, through the
+        // same public entry point a caller uses, so "only its own request"
+        // has exactly one implementation.
+        let mut grants: Vec<(RemoteWindowId, u64)> = Vec::new();
+        for (window, remote) in targets {
+            let Some(presenter) = self.presenters.presenter_mut(window) else {
+                continue;
+            };
+            while let Ok(message) = presenter.session.control_events.try_recv() {
+                match message {
+                    ControlMessage::ControlGranted { window, lease, .. } if window == remote => {
+                        grants.push((remote, lease));
+                    }
+                    other => Self::apply_control_message(presenter, remote, other),
+                }
+            }
+        }
+        for (window, lease) in grants {
+            self.apply_input_grant(window, lease);
+        }
+    }
+
+    /// Apply one host control frame to the presenter that received it.
+    ///
+    /// Grants are not here: [`Self::drain_control_events`] collects them and
+    /// goes through [`Self::apply_input_grant`], the one place that decides a
+    /// grant answers this presenter's own request.
+    fn apply_control_message(
+        presenter: &mut Presenter,
+        remote: RemoteWindowId,
+        message: ControlMessage,
+    ) {
+        match message {
+            ControlMessage::ControlReleased { window, reason } if window == remote => {
+                for release in presenter.control.lose_control() {
+                    presenter.session.session.send_input(release);
+                }
+                tracing::info!(
+                    window = remote,
+                    reason,
+                    "the lease ended; released held input and returned to viewer"
+                );
+            }
+            ControlMessage::ControlRequested {
+                window,
+                request_id,
+                requester_label,
+            } if window == remote => {
+                if presenter.control.pending_request(request_id) {
+                    tracing::info!(
+                        window = remote,
+                        request_id,
+                        requester = requester_label.as_deref().unwrap_or("another client"),
+                        "control requested; the menu now offers grant or decline"
+                    );
+                }
+            }
+            ControlMessage::ControlRejected {
+                window,
+                request_id,
+                reason,
+            } if window == remote => {
+                presenter.control.lose_control();
+                tracing::info!(
+                    window = remote,
+                    request_id,
+                    reason,
+                    "control request refused; back to viewer"
+                );
+            }
+            ControlMessage::InputRejected { window, reason } if window == remote => {
+                // The host says this client is not the window's controller (or
+                // its lease is stale). That belief was wrong: drop local
+                // control and release everything held rather than keep sending
+                // events the host will refuse.
+                if presenter.control.is_controller() {
+                    for release in presenter.control.lose_control() {
+                        presenter.session.session.send_input(release);
+                    }
+                    presenter
+                        .session
+                        .session
+                        .send_control(SessionControl::Release { window });
+                }
+                tracing::warn!(
+                    window = remote,
+                    reason,
+                    "the host refused input; released control"
+                );
+            }
+            other => tracing::debug!(?other, "unrelated control message"),
+        }
+    }
+
     /// Whether presentation still has work: a bound presenter, or a planned or
     /// catalog-admitted window whose `Open` is waiting for the event-loop
     /// handler.
@@ -769,6 +1134,7 @@ impl MultiWindowApp {
     fn stop_all(&mut self) {
         for mut presenter in self.presenters.drain() {
             let window_keepalive = presenter.window.clone();
+            Self::release_presenter_control(&mut presenter);
             Self::stop_presenter(&mut presenter);
             drop(presenter);
             drop(window_keepalive);
@@ -793,6 +1159,7 @@ impl MultiWindowApp {
             self.user_closed.insert(spec.id);
         }
         let window_keepalive = presenter.window.clone();
+        Self::release_presenter_control(&mut presenter);
         Self::stop_presenter(&mut presenter);
         drop(presenter);
         drop(window_keepalive);
@@ -847,6 +1214,56 @@ pub fn decide(window: WindowId, event: &WindowEvent) -> AppAction {
         WindowEvent::Focused(true) => AppAction::Focus(window),
         WindowEvent::Resized(size) => AppAction::Resize(window, size.width, size.height),
         _ => AppAction::Ignore,
+    }
+}
+
+/// The `ControlRequest` a presented window may send, and its local id.
+///
+/// Presentation is the gate: a window this app does not present has no session
+/// to ask through, so no request is produced even if its UI state said viewer.
+/// Split out so the rule is testable without a native window.
+pub(crate) fn control_request_for(
+    presented: bool,
+    control: &mut ControlUi,
+) -> Option<(u64, ControlMessage)> {
+    if !presented {
+        return None;
+    }
+    let request_id = control.request_control()?;
+    Some((
+        request_id,
+        ControlMessage::ControlRequest {
+            window: control.window(),
+        },
+    ))
+}
+
+/// A pointer position as millionths of the surface's width and height.
+///
+/// The wire's pointer coordinates are normalized so the same event means the
+/// same point whatever the client's scale. A zero-sized (minimized) surface has
+/// no coordinate space; it reports the origin rather than dividing by zero.
+pub(crate) fn normalized_position(position: PhysicalPosition<f64>, size: (u32, u32)) -> (u32, u32) {
+    if size.0 == 0 || size.1 == 0 {
+        return (0, 0);
+    }
+    let x = (position.x / f64::from(size.0)).clamp(0.0, 1.0);
+    let y = (position.y / f64::from(size.1)).clamp(0.0, 1.0);
+    (
+        (x * 1_000_000.0).round() as u32,
+        (y * 1_000_000.0).round() as u32,
+    )
+}
+
+/// The wire button index for a winit mouse button, if this build sends it.
+fn pointer_button(button: MouseButton) -> Option<u8> {
+    match button {
+        MouseButton::Left => Some(0),
+        MouseButton::Middle => Some(1),
+        MouseButton::Right => Some(2),
+        MouseButton::Back => Some(3),
+        MouseButton::Forward => Some(4),
+        MouseButton::Other(other) => Some(other as u8),
     }
 }
 
@@ -1071,6 +1488,12 @@ impl ApplicationHandler<CatalogEvent> for MultiWindowApp {
             self.placement.remember(remote, (position.x, position.y));
         }
 
+        // Input is per presenter, and the presenter decides from its own lease.
+        // The chord and a viewer's other keys never reach the wire.
+        if let Some(remote) = self.presenters.spec_for(id).map(|spec| spec.id) {
+            self.route_input(id, remote, &event);
+        }
+
         match decide(id, &event) {
             AppAction::Close(window) => {
                 self.close_presenter(window, true);
@@ -1138,6 +1561,10 @@ impl ApplicationHandler<CatalogEvent> for MultiWindowApp {
             event_loop.exit();
             return;
         }
+
+        // Lease and input frames arrive on each presenter's session; apply them
+        // every turn so a grant becomes controller before the next key event.
+        self.drain_control_events();
 
         // A presenter whose own stop is set has ended -- a host-side close, a
         // selection error, a dead connection. Close exactly those windows and
@@ -1406,7 +1833,101 @@ mod tests {
         );
     }
 
-    /// The per-window session config names the spec's committed picture, not a
+    /// A presenter that is not bound has no session to ask through: no
+    /// `ControlRequest` is produced for a window this app does not present,
+    /// even if a control UI for it said viewer. Once presented, exactly one
+    /// request is generated per viewer state.
+    #[tokio::test]
+    async fn control_requests_are_only_sent_for_a_selected_window() {
+        let mut control = ControlUi::new(7);
+
+        assert!(
+            control_request_for(false, &mut control).is_none(),
+            "an unpresented window asks for nothing"
+        );
+        assert_eq!(
+            control.state(),
+            ControlState::Viewer,
+            "the refused request left the presenter a viewer"
+        );
+
+        let (request_id, message) =
+            control_request_for(true, &mut control).expect("a presented viewer may ask");
+        assert_eq!(
+            message,
+            ControlMessage::ControlRequest { window: 7 },
+            "the request names the remote window"
+        );
+        assert_eq!(control.state(), ControlState::Requesting { request_id });
+        assert!(
+            control_request_for(true, &mut control).is_none(),
+            "a second request while one is in flight is not sent"
+        );
+
+        // The app entry point uses the same gate: a planned but unbound window
+        // is not presented, so it asks for nothing.
+        let ticket = nesclient::NestriTicket::new(
+            iroh::EndpointAddr::from(iroh::SecretKey::generate().public()),
+            "control-request-test".to_owned(),
+        );
+        let config = MultiConfig {
+            ticket,
+            codec: nesrecon::VideoCodec::H264,
+            bitrate_kbps: 4_000,
+        };
+        let mut app = MultiWindowApp::new(
+            plan(vec![spec(7, 1280, 720)]),
+            config,
+            CatalogMode::Only(HashSet::from([7])),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(
+            app.request_control(7),
+            None,
+            "the planned window has no presenter yet"
+        );
+        assert!(
+            !app.apply_input_grant(7, 9),
+            "a grant for an unpresented window is not this presenter's"
+        );
+        assert!(!app.release_control(7), "there is nothing to release");
+        assert_eq!(app.control_state(7), None);
+        assert_eq!(app.input_mode, KeyMode::Logical, "logical is the default");
+    }
+
+    /// Pointer coordinates travel as normalized millionths, clamped to the
+    /// surface; a minimized surface has no coordinate space.
+    #[test]
+    fn a_pointer_position_is_normalized_to_the_surface() {
+        let size = (1280, 720);
+        assert_eq!(
+            normalized_position(PhysicalPosition::new(640.0, 360.0), size),
+            (500_000, 500_000)
+        );
+        assert_eq!(
+            normalized_position(PhysicalPosition::new(-10.0, 900.0), size),
+            (0, 1_000_000),
+            "outside the surface is clamped, not wrapped"
+        );
+        assert_eq!(
+            normalized_position(PhysicalPosition::new(320.0, 180.0), (0, 0)),
+            (0, 0),
+            "a minimized surface has no position"
+        );
+    }
+
+    /// The wire's button indices are the ones `nescope` injects: left, middle,
+    /// right, then the side buttons.
+    #[test]
+    fn pointer_buttons_keep_their_wire_indices() {
+        assert_eq!(pointer_button(MouseButton::Left), Some(0));
+        assert_eq!(pointer_button(MouseButton::Middle), Some(1));
+        assert_eq!(pointer_button(MouseButton::Right), Some(2));
+        assert_eq!(pointer_button(MouseButton::Back), Some(3));
+        assert_eq!(pointer_button(MouseButton::Forward), Some(4));
+    }
+
+    /// The per-presenter session config names the spec's committed picture, not a
     /// default, and selects that catalog window explicitly.
     #[test]
     fn presenter_config_names_the_specs_picture() {

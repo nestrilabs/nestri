@@ -26,7 +26,9 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use nesclient::NestriTicket;
-use nesclient::v4::{ClientInput, ClientOutput, ClientSession, HostRefusal, V4Client, V4Event};
+use nesclient::v4::{
+    ClientInput, ClientOutput, ClientSession, HostRefusal, InputMessage, V4Client, V4Event,
+};
 use nesprotocol::v4::codec::{CODEC_ID_AV1, CODEC_ID_H264, CODEC_ID_H265, CODEC_ID_PYROWAVE};
 use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile, ControlMessage, WindowInfo};
 use nesprotocol::v4::errors::{CAPTURE_UNAVAILABLE, PROFILE_LOCKED};
@@ -111,14 +113,50 @@ pub struct V4SessionConfig {
 ///
 /// `next` is cancellation-safe (Task 5), so aborting the task cannot tear a
 /// control frame; it drops the client, which closes the connection.
+///
+/// The two senders are the app's only way into the driver: input events and
+/// lease commands are queued here and written by the one task that owns the
+/// transport. A full queue drops the event (`false`) rather than blocking the
+/// winit event loop.
 pub struct V4SessionHandle {
     task: tokio::task::JoinHandle<()>,
+    input: mpsc::Sender<InputMessage>,
+    control: mpsc::Sender<SessionControl>,
+}
+
+/// Control the app asks one session driver to originate.
+///
+/// This is a driver command, not a wire message: the driver applies it through
+/// [`ClientSession`], so local lease bookkeeping and the one control writer
+/// stay in one place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionControl {
+    /// Record a grant the app accepted as answering its own request. Emits no
+    /// wire message; the host already sent the grant.
+    Grant { window: WindowId, lease: u64 },
+    /// Ask the host for the window's lease.
+    Request { window: WindowId },
+    /// Give the window's lease up.
+    Release { window: WindowId },
+    /// Answer a relayed control request.
+    Decide { request_id: u64, accept: bool },
 }
 
 impl V4SessionHandle {
     /// Stop the session and close its connection.
     pub fn stop(&self) {
         self.task.abort();
+    }
+
+    /// Queue one input event for the driver. `false` when the queue is full or
+    /// the session has ended; a dropped event is never retried by blocking.
+    pub fn send_input(&self, input: InputMessage) -> bool {
+        self.input.try_send(input).is_ok()
+    }
+
+    /// Queue one lease command for the driver.
+    pub fn send_control(&self, control: SessionControl) -> bool {
+        self.control.try_send(control).is_ok()
     }
 }
 
@@ -975,16 +1013,50 @@ pub struct PresenterSession {
     pub decode: nesrecon::VideoDecodeHandle,
     /// The v4 transport task.
     pub session: V4SessionHandle,
+    /// Input events for this presenter's remote window. A viewer queues
+    /// nothing; the app only sends through this when its control lease applies.
+    pub input: mpsc::Sender<InputMessage>,
+    /// Lease commands for the driver (request, release, grant bookkeeping,
+    /// decisions). The driver applies them; the app never writes the wire.
+    pub control: mpsc::Sender<SessionControl>,
+    /// Host control frames (`ControlRequested`, `ControlGranted`,
+    /// `ControlReleased`, `ControlRejected`, `InputRejected`) in arrival order.
+    ///
+    /// The driver forwards these without applying a grant: only the app knows
+    /// whether the grant answers this presenter's request.
+    pub control_events: mpsc::Receiver<ControlMessage>,
 }
 
+/// How many input events one driver accepts before the event loop's next turn.
+///
+/// Deep enough for a fast burst of key and pointer events, bounded so a stuck
+/// driver cannot grow the queue without limit. A full queue drops the event:
+/// the real input state is the next event, not this one.
+pub(crate) const INPUT_QUEUE: usize = 64;
+
+/// How many lease commands one driver accepts. These are rare (a request, a
+/// release, one decision per handoff), so a small bound is already generous.
+pub(crate) const CONTROL_QUEUE: usize = 32;
+
+/// How many host control frames the app may have unread.
+pub(crate) const CONTROL_EVENT_QUEUE: usize = 64;
+
 impl V4SessionHandle {
-    /// Wrap an already-spawned driver task.
+    /// Wrap an already-spawned driver task and the senders into it.
     ///
     /// A multi-window presenter runs its own supervisor around [`run_session`];
     /// this lets it return the same handle type the single-window path uses so
     /// shutdown is one `stop()` call either way.
-    pub(crate) fn from_task(task: tokio::task::JoinHandle<()>) -> Self {
-        Self { task }
+    pub(crate) fn from_task(
+        task: tokio::task::JoinHandle<()>,
+        input: mpsc::Sender<InputMessage>,
+        control: mpsc::Sender<SessionControl>,
+    ) -> Self {
+        Self {
+            task,
+            input,
+            control,
+        }
     }
 }
 
@@ -1080,11 +1152,18 @@ pub fn start_presenter_session(
         idr,
     } = spawn_presenter_decoder(window.clone(), decode_device)?;
 
+    let (input_tx, input_rx) = mpsc::channel(INPUT_QUEUE);
+    let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
+    let (control_event_tx, control_events) = mpsc::channel(CONTROL_EVENT_QUEUE);
+
     let task = runtime.spawn(drive_session(
         config,
         profile,
         encoded,
         idr,
+        Some(input_rx),
+        Some(control_rx),
+        control_event_tx,
         stop,
         window,
         decode_counts,
@@ -1093,7 +1172,10 @@ pub fn start_presenter_session(
 
     Ok(PresenterSession {
         decode,
-        session: V4SessionHandle::from_task(task),
+        session: V4SessionHandle::from_task(task, input_tx.clone(), control_tx.clone()),
+        input: input_tx,
+        control: control_tx,
+        control_events,
     })
 }
 
@@ -1115,7 +1197,9 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
     let selected = config.window;
     let profile = profile_for(&config)?;
 
-    let PresenterSession { decode, session } = start_presenter_session(
+    let PresenterSession {
+        decode, session, ..
+    } = start_presenter_session(
         config.clone(),
         profile,
         window,
@@ -1285,6 +1369,34 @@ pub(crate) enum SessionEnd {
     Terminal { reason: String },
 }
 
+/// Wait on an optional receiver, forever when it is gone.
+///
+/// A closed input or control queue means the app has no way to send any more;
+/// the branch must then never fire rather than wake on a closed channel.
+async fn recv_or_wait<T>(receiver: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+    match receiver {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Apply one app lease command through the session, returning what to send.
+///
+/// The app never builds wire frames: a grant is recorded locally (the host
+/// already sent it), and the three originated commands go through the same
+/// [`ClientSession`] calls the single-window path uses.
+fn control_outputs(session: &mut ClientSession, control: SessionControl) -> Vec<ClientOutput> {
+    match control {
+        SessionControl::Grant { window, lease } => {
+            session.apply_input_grant(window, lease);
+            Vec::new()
+        }
+        SessionControl::Request { window } => session.request_control(window),
+        SessionControl::Release { window } => session.release_control(window),
+        SessionControl::Decide { request_id, accept } => session.decide_control(request_id, accept),
+    }
+}
+
 /// Drive one v4 connection until it closes or the app stops.
 ///
 /// Control flows one way and media the other: the transport owns the wire, the
@@ -1301,6 +1413,9 @@ pub(crate) async fn run_session(
     profile: ClientProfile,
     encoded_tx: mpsc::Sender<(Vec<u8>, VideoCodec)>,
     idr_rx: &mut mpsc::Receiver<()>,
+    input: &mut Option<mpsc::Receiver<InputMessage>>,
+    control: &mut Option<mpsc::Receiver<SessionControl>>,
+    control_events: mpsc::Sender<ControlMessage>,
     stop: Arc<AtomicBool>,
     _window: Arc<Window>,
     decode_counts: Arc<nesrecon::FrameCounts>,
@@ -1461,6 +1576,45 @@ pub(crate) async fn run_session(
                     break 'session SessionEnd::Terminal {
                         reason: format!("the v4 host refused the window: {message}"),
                     };
+                }
+            }
+            // Input is selected beside the transport, never behind a frame: a
+            // key press waits at most one ready arm, not one decoded picture.
+            // The app has already made the lease decision; the session only
+            // checks that the window is selected.
+            input_event = recv_or_wait(input) => {
+                match input_event {
+                    Some(input_event) => {
+                        let outputs = client.session.send_input(input_event);
+                        if !outputs.is_empty()
+                            && let Err(error) = client.send(outputs).await
+                        {
+                            break 'session SessionEnd::Retryable {
+                                assigned,
+                                reason: format!("v4 input: {error:#}"),
+                            };
+                        }
+                    }
+                    // The presenter dropped its sender; nothing can arrive.
+                    None => *input = None,
+                }
+            }
+            // Lease commands from the app: request, release, grant bookkeeping,
+            // decision. Still one writer: every output goes through `send`.
+            control_command = recv_or_wait(control) => {
+                match control_command {
+                    Some(control_command) => {
+                        let outputs = control_outputs(&mut client.session, control_command);
+                        if !outputs.is_empty()
+                            && let Err(error) = client.send(outputs).await
+                        {
+                            break 'session SessionEnd::Retryable {
+                                assigned,
+                                reason: format!("v4 control command: {error:#}"),
+                            };
+                        }
+                    }
+                    None => *control = None,
                 }
             }
             event = client.next() => {
@@ -1769,9 +1923,17 @@ pub(crate) async fn run_session(
                     }
                     // 2B has no audio; a datagram for it is not this slice's.
                     Ok(V4Event::Audio { .. }) => {}
-                    // This slice has no control UI yet; the lease and input
-                    // events are for Task 7's presenter.
-                    Ok(V4Event::Control(_)) => {}
+                    // Lease and input events belong to the presenter's control
+                    // UI. Forward them unchanged: in particular a grant is not
+                    // applied here, because only the app knows whether it
+                    // answers this presenter's own request.
+                    Ok(V4Event::Control(message)) => {
+                        if control_events.send(message).await.is_err() {
+                            tracing::debug!(
+                                "the presenter stopped reading control events; continuing"
+                            );
+                        }
+                    }
                     Ok(V4Event::Closed) => {
                         break 'session SessionEnd::Retryable {
                             assigned,
@@ -1805,6 +1967,9 @@ async fn drive_session(
     mut profile: ClientProfile,
     encoded: mpsc::Sender<(Vec<u8>, VideoCodec)>,
     mut idr: mpsc::Receiver<()>,
+    mut input: Option<mpsc::Receiver<InputMessage>>,
+    mut control: Option<mpsc::Receiver<SessionControl>>,
+    control_events: mpsc::Sender<ControlMessage>,
     stop: Arc<AtomicBool>,
     window: Arc<Window>,
     decode_counts: Arc<nesrecon::FrameCounts>,
@@ -1817,6 +1982,9 @@ async fn drive_session(
             profile.clone(),
             encoded.clone(),
             &mut idr,
+            &mut input,
+            &mut control,
+            control_events.clone(),
             stop.clone(),
             window.clone(),
             decode_counts.clone(),
@@ -2602,6 +2770,93 @@ mod tests {
         assert!(
             !refusal_closes_window(Some(&no_source), Some(V4_WINDOW)),
             "CAPTURE_UNAVAILABLE leaves the presentation open for a retry"
+        );
+    }
+
+    /// The driver's input and lease commands go through the one session: an
+    /// input event becomes its control output only for a selected window, and
+    /// a grant is recorded locally so a later release emits exactly once.
+    #[test]
+    fn app_input_and_lease_commands_share_one_session() {
+        use nesprotocol::v4::input::{CONTROL_RELEASE_RELEASED, InputMode, KeyAction, KeyInput};
+
+        let mut session = ClientSession::new(test_profile());
+        session_control(
+            &mut session,
+            ControlMessage::WindowOpened(catalog_window(7, true)),
+        );
+        assert_eq!(session.select(7).len(), 1, "the window is selected");
+
+        let key = KeyInput {
+            window: 7,
+            mode: InputMode::Logical,
+            action: KeyAction::Down,
+            symbol: 'a' as u32,
+            usage: 0,
+            modifiers: 0,
+            text: None,
+        };
+        assert_eq!(
+            session.send_input(InputMessage::Key(key.clone())),
+            vec![ClientOutput::Control(ControlMessage::KeyInput(key))]
+        );
+
+        assert_eq!(
+            control_outputs(
+                &mut session,
+                SessionControl::Grant {
+                    window: 7,
+                    lease: 4
+                }
+            ),
+            Vec::new(),
+            "a grant is host-originated; there is nothing to write"
+        );
+        assert_eq!(session.input_lease(7), Some(4));
+        assert_eq!(
+            control_outputs(&mut session, SessionControl::Request { window: 7 }),
+            vec![ClientOutput::Control(ControlMessage::ControlRequest {
+                window: 7
+            })]
+        );
+        assert_eq!(
+            control_outputs(
+                &mut session,
+                SessionControl::Decide {
+                    request_id: 12,
+                    accept: false
+                }
+            ),
+            vec![ClientOutput::Control(ControlMessage::ControlDecision {
+                request_id: 12,
+                accept: false
+            })]
+        );
+        assert_eq!(
+            control_outputs(&mut session, SessionControl::Release { window: 7 }),
+            vec![ClientOutput::Control(ControlMessage::ControlReleased {
+                window: 7,
+                reason: CONTROL_RELEASE_RELEASED,
+            })],
+            "the recorded lease lets a later release name the window once"
+        );
+        assert_eq!(
+            control_outputs(&mut session, SessionControl::Release { window: 7 }),
+            Vec::new(),
+            "a second release has no local lease to end"
+        );
+    }
+
+    /// A dropped input or command sender must not make the select wake on a
+    /// closed channel; the driver keeps serving media.
+    #[tokio::test]
+    async fn a_closed_input_queue_never_wakes_the_driver() {
+        let mut input: Option<mpsc::Receiver<InputMessage>> = None;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), recv_or_wait(&mut input))
+                .await
+                .is_err(),
+            "a closed queue waits forever instead of spinning"
         );
     }
 }

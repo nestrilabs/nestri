@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod catalog;
+pub mod input;
 pub mod placement;
 pub mod plan;
 pub mod presenter;

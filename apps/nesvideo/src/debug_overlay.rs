@@ -91,6 +91,12 @@ impl OverlayMode {
 
 pub struct DebugOverlay {
     pub mode: OverlayMode,
+    /// The control menu's lines, when a presenter has the local menu open.
+    ///
+    /// The presenter owns the state machine; this overlay only draws the text
+    /// it builds. It is always local UI -- showing or hiding it sends nothing
+    /// to the host.
+    pub control: Option<String>,
     /// Whether this session was started from the host list and can be left
     /// back to it, which puts a button for that at the top of the panel.
     pub can_leave: bool,
@@ -253,6 +259,7 @@ impl DebugOverlay {
     pub fn new() -> Self {
         Self {
             mode: OverlayMode::default(),
+            control: None,
             can_leave: false,
             leave_requested: false,
             decode_fps: 0.0,
@@ -548,6 +555,13 @@ impl DebugOverlay {
                 if self.can_leave {
                     if ui.button("Leave session (Ctrl+Shift+L)").clicked() {
                         self.leave_requested = true;
+                    }
+                    ui.separator();
+                }
+                if let Some(control) = &self.control {
+                    ui.label(RichText::new("[Control]").color(Rgba::rgb8(255, 220, 140)));
+                    for line in control.lines() {
+                        ui.label(line);
                     }
                     ui.separator();
                 }

@@ -92,11 +92,19 @@ pub(crate) fn start_supervised_presenter_session(
         idr,
     } = spawn_presenter_decoder(window.clone(), decode_device)?;
 
+    let (input_tx, input_rx) = tokio::sync::mpsc::channel(crate::v4::INPUT_QUEUE);
+    let (control_tx, control_rx) = tokio::sync::mpsc::channel(crate::v4::CONTROL_QUEUE);
+    let (control_event_tx, control_events) =
+        tokio::sync::mpsc::channel(crate::v4::CONTROL_EVENT_QUEUE);
+
     let task = runtime.spawn(supervise(
         config,
         profile,
         encoded,
         idr,
+        Some(input_rx),
+        Some(control_rx),
+        control_event_tx,
         stop,
         window,
         decode_counts,
@@ -104,7 +112,10 @@ pub(crate) fn start_supervised_presenter_session(
 
     Ok(PresenterSession {
         decode,
-        session: V4SessionHandle::from_task(task),
+        session: V4SessionHandle::from_task(task, input_tx.clone(), control_tx.clone()),
+        input: input_tx,
+        control: control_tx,
+        control_events,
     })
 }
 
@@ -121,6 +132,9 @@ async fn supervise(
     mut profile: ClientProfile,
     encoded: tokio::sync::mpsc::Sender<(Vec<u8>, nesrecon::VideoCodec)>,
     mut idr: tokio::sync::mpsc::Receiver<()>,
+    mut input: Option<tokio::sync::mpsc::Receiver<nesclient::v4::InputMessage>>,
+    mut control: Option<tokio::sync::mpsc::Receiver<crate::v4::SessionControl>>,
+    control_events: tokio::sync::mpsc::Sender<nesprotocol::v4::control::ControlMessage>,
     stop: Arc<AtomicBool>,
     window: Arc<Window>,
     decode_counts: Arc<nesrecon::FrameCounts>,
@@ -137,6 +151,9 @@ async fn supervise(
             profile.clone(),
             encoded.clone(),
             &mut idr,
+            &mut input,
+            &mut control,
+            control_events.clone(),
             stop.clone(),
             window.clone(),
             decode_counts.clone(),
