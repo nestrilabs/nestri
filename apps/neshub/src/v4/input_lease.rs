@@ -12,9 +12,16 @@
 //! A request that finds no controller is not granted immediately: the design
 //! gives the current viewers a short grace period to ask too. The table never
 //! reads a clock. [`InputLeases::tick`] receives the host's monotonic tick
-//! count, and a request is granted once [`GRACE_TICKS`] ticks have elapsed
-//! since it arrived. Two hosts fed the same events at the same ticks reach the
-//! same table, which is what makes the state machine testable without sleeping.
+//! count, and every timer is measured in those ticks: grace after
+//! [`GRACE_TICKS`], an unanswered request after [`PENDING_TTL_TICKS`], and an
+//! idle controller after [`InputLeases::idle_ticks`]. Two hosts fed the same
+//! events at the same ticks reach the same table, which is what makes the
+//! state machine testable without sleeping.
+//!
+//! The host calls [`InputLeases::tick`] **before applying each frame's
+//! events**, with one tick per frame. That call is what stamps a request's
+//! grace and pending deadlines, and what releases an idle controller or
+//! expires a request even when no control message arrives.
 //!
 //! # Deterministic outcomes
 //!
@@ -32,19 +39,13 @@
 //! the release and disconnect paths return the same events through
 //! [`LeaseOutcome::Input`] after they clear the state.
 //!
-//! # What this module does not decide
+//! # Request ids
 //!
-//! The idle timeout is a host policy over wall-clock activity, not a table
-//! policy: the table never sees elapsed idle time and is not given a duration
-//! to apply. The host calls [`LeaseEvent::Release`] when its own idle timer
-//! fires. The table does own the grace timeout because its duration is fixed
-//! by the design (three ticks) and is expressed in the ticks the host passes
-//! to [`InputLeases::tick`].
-//!
-//! The table also does not assign request ids: Task 1's protocol says the host
+//! The table does not assign request ids: Task 1's protocol says the host
 //! assigns them, and [`LeaseEvent::Request`] carries the one the host chose. A
-//! `ControlDecision` names only a request id, so request ids must be unique
-//! across all pending requests of one table while they are pending.
+//! [`LeaseEvent::Decision`] names only a request id, so request ids must be
+//! unique across all pending requests of one table while they are pending; a
+//! duplicate is refused with [`RejectReason::Busy`].
 
 // Task 4 wires the table into `V4Host`; until then its public surface is
 // exercised only by this module's tests.
@@ -53,7 +54,12 @@
 use std::collections::BTreeMap;
 
 use nesprotocol::v4::ids::WindowId;
-use nesprotocol::v4::input::{KeyAction, KeyInput, PointerInput, PointerKind};
+use nesprotocol::v4::input::{
+    CONTROL_REJECT_BUSY, CONTROL_REJECT_DECLINED, CONTROL_REJECT_DRAG_HELD,
+    CONTROL_REJECT_NOT_CONTROLLER, CONTROL_REJECT_STALE, CONTROL_REJECT_TIMEOUT,
+    CONTROL_RELEASE_DISCONNECT, CONTROL_RELEASE_RELEASED, CONTROL_RELEASE_REVOKED,
+    CONTROL_RELEASE_TIMEOUT, KeyAction, KeyInput, PointerInput, PointerKind,
+};
 
 /// One connected v4 client, as the host's client table names it.
 ///
@@ -67,6 +73,19 @@ pub type ConnectionId = u64;
 /// Three ticks is the design's short grace period: enough for a second viewer
 /// to ask and be seen, short enough that a first request does not feel lost.
 pub const GRACE_TICKS: u64 = 3;
+
+/// How many ticks a request may wait for a controller's decision.
+///
+/// Fifteen seconds at one tick per second. A controller that never answers must
+/// not leave the window Busy forever, so the request is answered with
+/// [`RejectReason::Timeout`] and the pending slot is freed.
+pub const PENDING_TTL_TICKS: u64 = 15;
+
+/// How many ticks of no controller input may pass before the lease is released.
+///
+/// Fifteen minutes at one tick per second. The host may change
+/// [`InputLeases::idle_ticks`] to apply its own policy.
+pub const DEFAULT_IDLE_TICKS: u64 = 900;
 
 /// One input event the host may hold down.
 ///
@@ -111,10 +130,8 @@ pub struct PendingRequest {
 
 /// Why the table refused a lease operation.
 ///
-/// These are table-level outcomes, not wire rejection reasons: the host maps
-/// [`Self::NotController`] to `INPUT_REJECT_NOT_CONTROLLER` and decides what a
-/// declined handoff means for the requester (the wire has no "declined"
-/// message).
+/// [`Self::to_wire`] maps each reason to the `ControlRejected` byte the host
+/// sends; the host builds that message from a [`LeaseOutcome::RequestRejected`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
     /// One request is already pending for the window; it must be decided first.
@@ -125,6 +142,56 @@ pub enum RejectReason {
     UnknownRequest,
     /// The lease is not newer than the one the window already carries.
     StaleLease,
+    /// The controller declined the handoff.
+    Declined,
+    /// The request waited [`PENDING_TTL_TICKS`] without an answer.
+    Timeout,
+    /// The controller still holds a pointer button, so the handoff would steal
+    /// a drag.
+    DragHeld,
+}
+
+impl RejectReason {
+    /// The `ControlRejected` reason byte for this outcome.
+    ///
+    /// [`Self::UnknownRequest`] has no peer on the wire because a decision for
+    /// an unknown id is host-internal; it maps to `STALE`, the closest
+    /// "nothing is pending" statement if a host ever needs to send it.
+    pub const fn to_wire(self) -> u16 {
+        match self {
+            Self::Busy => CONTROL_REJECT_BUSY,
+            Self::NotController => CONTROL_REJECT_NOT_CONTROLLER,
+            Self::UnknownRequest | Self::StaleLease => CONTROL_REJECT_STALE,
+            Self::Declined => CONTROL_REJECT_DECLINED,
+            Self::Timeout => CONTROL_REJECT_TIMEOUT,
+            Self::DragHeld => CONTROL_REJECT_DRAG_HELD,
+        }
+    }
+}
+
+/// Why a lease ended, so the host can send the matching `ControlReleased`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseReason {
+    /// The controller gave it up, or handed it to another viewer.
+    Released,
+    /// No controller input arrived within [`InputLeases::idle_ticks`].
+    Timeout,
+    /// The controller's connection went away.
+    Disconnect,
+    /// The host revoked the lease.
+    Revoked,
+}
+
+impl ReleaseReason {
+    /// The `ControlReleased` reason byte for this outcome.
+    pub const fn to_wire(self) -> u16 {
+        match self {
+            Self::Released => CONTROL_RELEASE_RELEASED,
+            Self::Timeout => CONTROL_RELEASE_TIMEOUT,
+            Self::Disconnect => CONTROL_RELEASE_DISCONNECT,
+            Self::Revoked => CONTROL_RELEASE_REVOKED,
+        }
+    }
 }
 
 /// One thing the host asked the table to do.
@@ -199,15 +266,32 @@ pub enum LeaseOutcome {
         /// The request to relay.
         event: LeaseEvent,
     },
-    /// The operation was refused; the host may answer the sender.
+    /// A host-internal operation was refused; there is no requester to answer.
+    ///
+    /// Request-triggered refusals use [`Self::RequestRejected`], which carries
+    /// the window, request id and connection needed for `ControlRejected`.
     Rejected(RejectReason),
-    /// A lease ended; the host should send `ControlReleased` and stop routing
-    /// that connection's input for the window.
+    /// A viewer's request was refused, and the host should send it
+    /// `ControlRejected { window, request_id, reason }`.
+    RequestRejected {
+        /// The connection to answer.
+        to: ConnectionId,
+        /// The window the refused request was about.
+        window: WindowId,
+        /// The host-assigned id the request carries.
+        request_id: u64,
+        /// Why it was refused.
+        reason: RejectReason,
+    },
+    /// A lease ended; the host should send `ControlReleased` with `reason` and
+    /// stop routing that connection's input for the window.
     Released {
         /// The window whose lease ended.
         window: WindowId,
         /// The former controller.
         connection: ConnectionId,
+        /// Why it ended.
+        reason: ReleaseReason,
     },
     /// One synthetic release for input the table was holding.
     ///
@@ -262,11 +346,16 @@ impl HeldInput {
     }
 }
 
-/// One window's controller and its one waiting request.
+/// One window's controller, its one waiting request, and its lease history.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct WindowState {
     controller: Option<Controller>,
     pending: Option<Pending>,
+    /// The highest lease number this window has ever carried. It survives a
+    /// release or disconnect, so a late grant cannot move the window backwards.
+    last_lease: u64,
+    /// The tick of the last grant or controller input, for the idle timeout.
+    last_activity: u64,
 }
 
 /// A pending request plus the tick it was recorded at.
@@ -286,12 +375,23 @@ struct Pending {
 pub struct InputLeases {
     /// The last tick the host supplied. Requests are timestamped with it.
     now: u64,
-    /// The last lease number the table issued or accepted.
+    /// The last lease number the table issued or accepted, across all windows.
     next_lease: u64,
+    /// How many ticks without controller input release a lease.
+    ///
+    /// Defaults to [`DEFAULT_IDLE_TICKS`]; the host may set its own policy.
+    pub idle_ticks: u64,
+    /// How many ticks a pending request may wait for a decision.
+    ///
+    /// Defaults to [`PENDING_TTL_TICKS`]; the host may set its own policy.
+    pub pending_ttl_ticks: u64,
     /// One entry per window that has had a request or a grant.
     windows: BTreeMap<WindowId, WindowState>,
     /// One entry per connection holding at least one key or button.
     held: BTreeMap<ConnectionId, HeldInput>,
+    /// Releases produced by [`Self::grant_next`], which returns only a lease.
+    /// The next [`Self::tick`] returns them so no key is left down.
+    deferred: Vec<LeaseOutcome>,
 }
 
 impl Default for InputLeases {
@@ -306,8 +406,11 @@ impl InputLeases {
         Self {
             now: 0,
             next_lease: 0,
+            idle_ticks: DEFAULT_IDLE_TICKS,
+            pending_ttl_ticks: PENDING_TTL_TICKS,
             windows: BTreeMap::new(),
             held: BTreeMap::new(),
+            deferred: Vec::new(),
         }
     }
 
@@ -365,46 +468,140 @@ impl InputLeases {
         }
     }
 
-    /// Advance the table's tick and grant any request whose grace has elapsed.
+    /// Advance the table's tick, expire stale roles, and grant due requests.
     ///
-    /// A backwards tick is clamped to the last tick seen: the host's counter is
-    /// monotonic, and clamping keeps a bad call from granting early. Windows
-    /// are visited in id order, so two grants due at once are returned in that
-    /// order.
+    /// The host calls this **before applying each frame's events**, with one
+    /// monotonic tick per frame; the tick recorded here is the one `apply`
+    /// stamps grace and pending requests with. A backwards tick is clamped to
+    /// the last tick seen, so a bad call cannot grant early.
+    ///
+    /// Each window is handled in id order, and for one window in this order:
+    /// an idle controller is released (with its synthetic ups), a request on
+    /// an empty window is granted after [`GRACE_TICKS`], and a request waiting
+    /// on a controller is refused with [`RejectReason::Timeout`] after
+    /// [`Self::pending_ttl_ticks`]. Releasing an idle controller makes its
+    /// waiting request the next grace candidate, so a disconnect-like timeout
+    /// does not strand a viewer.
     pub fn tick(&mut self, now: u64) -> Vec<LeaseOutcome> {
         self.now = self.now.max(now);
+        let now = self.now;
+        let idle_ticks = self.idle_ticks;
+        let pending_ttl_ticks = self.pending_ttl_ticks;
 
-        let mut due = Vec::new();
-        for (&window, state) in &self.windows {
-            if state.controller.is_some() {
+        // Releases from `grant_next` have no return path of their own; they
+        // lead the tick's outcomes so a key is never left down.
+        let mut outcomes = std::mem::take(&mut self.deferred);
+        let windows: Vec<WindowId> = self.windows.keys().copied().collect();
+
+        for window in windows {
+            // 1. An idle controller loses the lease and everything it holds.
+            let idle = {
+                let state = &self.windows[&window];
+                state
+                    .controller
+                    .filter(|_| now.saturating_sub(state.last_activity) >= idle_ticks)
+            };
+            if let Some(controller) = idle {
+                let state = self.windows.get_mut(&window).expect("window was just read");
+                state.controller = None;
+                if let Some(pending) = state.pending.as_mut() {
+                    // The waiting viewer inherits the empty window and a fresh
+                    // grace period rather than expiring with the controller.
+                    pending.since = now;
+                }
+                outcomes.push(LeaseOutcome::Released {
+                    window,
+                    connection: controller.connection,
+                    reason: ReleaseReason::Timeout,
+                });
+                for input in self.take_held_window(controller.connection, window) {
+                    outcomes.push(LeaseOutcome::Input {
+                        connection: controller.connection,
+                        input,
+                    });
+                }
                 continue;
             }
-            if let Some(pending) = state.pending
-                && self.now.saturating_sub(pending.since) >= GRACE_TICKS
-            {
-                due.push((window, pending));
+
+            // 2. No controller: the first request wins once grace has elapsed.
+            let due = {
+                let state = &self.windows[&window];
+                if state.controller.is_none() {
+                    state
+                        .pending
+                        .filter(|pending| now.saturating_sub(pending.since) >= GRACE_TICKS)
+                } else {
+                    None
+                }
+            };
+            if let Some(pending) = due {
+                let lease = self.issue_lease();
+                let state = self.windows.get_mut(&window).expect("window was just read");
+                state.pending = None;
+                state.controller = Some(Controller {
+                    connection: pending.connection,
+                    lease,
+                });
+                state.last_lease = lease;
+                state.last_activity = now;
+                outcomes.push(LeaseOutcome::Granted {
+                    window,
+                    connection: pending.connection,
+                    lease,
+                });
+                continue;
+            }
+
+            // 3. A controller that never answers must not hold the window Busy.
+            let expired = {
+                let state = &self.windows[&window];
+                if state.controller.is_some() {
+                    state
+                        .pending
+                        .filter(|pending| now.saturating_sub(pending.since) >= pending_ttl_ticks)
+                } else {
+                    None
+                }
+            };
+            if let Some(pending) = expired {
+                let state = self.windows.get_mut(&window).expect("window was just read");
+                state.pending = None;
+                outcomes.push(LeaseOutcome::RequestRejected {
+                    to: pending.connection,
+                    window,
+                    request_id: pending.request_id,
+                    reason: RejectReason::Timeout,
+                });
             }
         }
-
-        let mut outcomes = Vec::with_capacity(due.len());
-        for (window, pending) in due {
-            let lease = self.issue_lease();
-            let state = self
-                .windows
-                .get_mut(&window)
-                .expect("a due window is still in the table");
-            state.pending = None;
-            state.controller = Some(Controller {
-                connection: pending.connection,
-                lease,
-            });
-            outcomes.push(LeaseOutcome::Granted {
-                window,
-                connection: pending.connection,
-                lease,
-            });
-        }
         outcomes
+    }
+
+    /// Issue and record the next lease for `window` and return its number.
+    ///
+    /// This is the host's policy override: it allocates a globally monotonic
+    /// lease and records `connection` as controller without a request. A
+    /// previous controller's release and synthetic ups cannot be returned here
+    /// because the signature returns only the lease; they are queued for the
+    /// next [`Self::tick`], which the host calls before each frame.
+    ///
+    /// A window's `last_lease` high-water is raised here too, so a later
+    /// [`LeaseEvent::Grant`] at or below it is refused.
+    pub fn grant_next(&mut self, window: WindowId, connection: ConnectionId) -> u64 {
+        let lease = self.issue_lease();
+        let outcomes = self.on_grant(window, connection, lease);
+        debug_assert!(
+            outcomes.iter().any(
+                |outcome| matches!(outcome, LeaseOutcome::Granted { lease: granted, .. } if *granted == lease)
+            ),
+            "a fresh lease is always newer than the window's last lease"
+        );
+        for outcome in outcomes {
+            if !matches!(outcome, LeaseOutcome::Granted { .. }) {
+                self.deferred.push(outcome);
+            }
+        }
+        lease
     }
 
     /// Record one input event for `connection`, if it currently controls `window`.
@@ -426,6 +623,10 @@ impl InputLeases {
     ) {
         if input.window() != window || !self.may_input(connection, window) {
             return;
+        }
+
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.last_activity = self.now;
         }
 
         match input {
@@ -512,19 +713,34 @@ impl InputLeases {
         connection: ConnectionId,
         request_id: u64,
     ) -> Vec<LeaseOutcome> {
-        let state = self.windows.entry(window).or_default();
-
-        if let Some(controller) = state.controller
-            && controller.connection == connection
+        if self
+            .controller(window)
+            .is_some_and(|controller| controller.connection == connection)
         {
             // Already what the request asks for; no relay and no Busy.
             return vec![LeaseOutcome::None];
         }
 
-        if state.pending.is_some() {
+        // A decision names only a request id, so an id already pending on any
+        // window cannot be reused until that request is decided.
+        let duplicate_id = self.windows.values().any(|state| {
+            state
+                .pending
+                .is_some_and(|pending| pending.request_id == request_id)
+        });
+        let window_busy = self
+            .windows
+            .get(&window)
+            .is_some_and(|state| state.pending.is_some());
+        if duplicate_id || window_busy {
             // One request at a time: the first one must be decided before a
             // second can be relayed, whatever the controller is doing.
-            return vec![LeaseOutcome::Rejected(RejectReason::Busy)];
+            return vec![LeaseOutcome::RequestRejected {
+                to: connection,
+                window,
+                request_id,
+                reason: RejectReason::Busy,
+            }];
         }
 
         let pending = Pending {
@@ -532,6 +748,7 @@ impl InputLeases {
             request_id,
             since: self.now,
         };
+        let state = self.windows.entry(window).or_default();
 
         match state.controller {
             Some(controller) => {
@@ -575,19 +792,46 @@ impl InputLeases {
             // A pending request exists only for a controlled window, except
             // during the no-controller grace period, which no controller can
             // decide. Either way there is nobody entitled to decide.
-            return vec![LeaseOutcome::Rejected(RejectReason::NotController)];
+            return vec![LeaseOutcome::RequestRejected {
+                to: connection,
+                window,
+                request_id,
+                reason: RejectReason::NotController,
+            }];
         };
 
         if controller.connection != connection {
-            return vec![LeaseOutcome::Rejected(RejectReason::NotController)];
+            return vec![LeaseOutcome::RequestRejected {
+                to: connection,
+                window,
+                request_id,
+                reason: RejectReason::NotController,
+            }];
         }
 
         if !accept {
             let state = self.windows.get_mut(&window).expect("window was just read");
             state.pending = None;
-            // A decline is a valid no-op for the table: the requester stays a
-            // viewer. The host may tell it, but the wire has no decline message.
-            return vec![LeaseOutcome::None];
+            // The requester stays a viewer, and is told why: silence would
+            // look like a lost request.
+            return vec![LeaseOutcome::RequestRejected {
+                to: pending.connection,
+                window,
+                request_id,
+                reason: RejectReason::Declined,
+            }];
+        }
+
+        if self.holds_button(controller.connection, window) {
+            // A drag belongs to the controller until every button is up; a
+            // handoff here would steal the gesture mid-motion. The request
+            // stays pending for a decision after the drag ends.
+            return vec![LeaseOutcome::RequestRejected {
+                to: connection,
+                window,
+                request_id,
+                reason: RejectReason::DragHeld,
+            }];
         }
 
         let state = self.windows.get_mut(&window).expect("window was just read");
@@ -599,6 +843,7 @@ impl InputLeases {
             outcomes.push(LeaseOutcome::Released {
                 window,
                 connection: previous.connection,
+                reason: ReleaseReason::Released,
             });
             for input in self.take_held_window(previous.connection, window) {
                 outcomes.push(LeaseOutcome::Input {
@@ -617,12 +862,23 @@ impl InputLeases {
             connection: pending.connection,
             lease,
         });
+        state.last_lease = lease;
+        state.last_activity = self.now;
         outcomes.push(LeaseOutcome::Granted {
             window,
             connection: pending.connection,
             lease,
         });
         outcomes
+    }
+
+    /// Whether `connection` holds a pointer button on `window`.
+    fn holds_button(&self, connection: ConnectionId, window: WindowId) -> bool {
+        self.held.get(&connection).is_some_and(|held| {
+            held.buttons
+                .keys()
+                .any(|(held_window, _)| *held_window == window)
+        })
     }
 
     fn on_grant(
@@ -640,14 +896,16 @@ impl InputLeases {
 
         let previous = {
             let state = self.windows.entry(window).or_default();
-            if let Some(controller) = state.controller
-                && lease <= controller.lease
-            {
+            // The high-water survives release and disconnect: a grant at or
+            // below it is stale even when the window has no controller.
+            if lease <= state.last_lease {
                 return vec![LeaseOutcome::Rejected(RejectReason::StaleLease)];
             }
             let previous = state.controller;
             state.controller = Some(Controller { connection, lease });
             state.pending = None;
+            state.last_lease = lease;
+            state.last_activity = self.now;
             previous
         };
 
@@ -660,6 +918,7 @@ impl InputLeases {
             outcomes.push(LeaseOutcome::Released {
                 window,
                 connection: previous.connection,
+                reason: ReleaseReason::Released,
             });
             for input in self.take_held_window(previous.connection, window) {
                 outcomes.push(LeaseOutcome::Input {
@@ -694,7 +953,11 @@ impl InputLeases {
             pending.since = self.now;
         }
 
-        let mut outcomes = vec![LeaseOutcome::Released { window, connection }];
+        let mut outcomes = vec![LeaseOutcome::Released {
+            window,
+            connection,
+            reason: ReleaseReason::Released,
+        }];
         for input in self.take_held_window(connection, window) {
             outcomes.push(LeaseOutcome::Input { connection, input });
         }
@@ -724,7 +987,11 @@ impl InputLeases {
                 // The waiting viewer inherits the empty window and its grace.
                 pending.since = self.now;
             }
-            outcomes.push(LeaseOutcome::Released { window, connection });
+            outcomes.push(LeaseOutcome::Released {
+                window,
+                connection,
+                reason: ReleaseReason::Disconnect,
+            });
         }
 
         // A connection that asked on a window it did not control is gone; its
@@ -933,7 +1200,12 @@ mod tests {
         // A second viewer cannot displace the first request while it waits.
         assert_eq!(
             leases.apply(request(W, B, 2)),
-            vec![LeaseOutcome::Rejected(RejectReason::Busy)]
+            vec![LeaseOutcome::RequestRejected {
+                to: B,
+                window: W,
+                request_id: 2,
+                reason: RejectReason::Busy,
+            }]
         );
         assert_eq!(
             leases.pending(W),
@@ -1008,12 +1280,17 @@ mod tests {
         // Only one request may wait for the controller's decision.
         assert_eq!(
             leases.apply(request(W, C, 10)),
-            vec![LeaseOutcome::Rejected(RejectReason::Busy)]
+            vec![LeaseOutcome::RequestRejected {
+                to: C,
+                window: W,
+                request_id: 10,
+                reason: RejectReason::Busy,
+            }]
         );
 
         // A controlled window does not grant on grace: only the controller can
         // hand it over.
-        assert!(leases.tick(100).is_empty());
+        assert!(leases.tick(GRACE_TICKS).is_empty());
         assert_eq!(
             leases.controller(W),
             Some(Controller {
@@ -1043,7 +1320,12 @@ mod tests {
                 request_id: 9,
                 accept: false,
             }),
-            vec![LeaseOutcome::None]
+            vec![LeaseOutcome::RequestRejected {
+                to: B,
+                window: W,
+                request_id: 9,
+                reason: RejectReason::Declined,
+            }]
         );
 
         assert_eq!(
@@ -1073,15 +1355,7 @@ mod tests {
         seed(&mut leases, W, A, 1);
 
         leases.remember_input(A, W, InputMessage::Key(key(W, 0x61, KeyAction::Down)));
-        leases.remember_input(
-            A,
-            W,
-            InputMessage::Pointer(pointer_at(W, 1, PointerKind::ButtonDown, 250_000, 500_000)),
-        );
-        assert_eq!(
-            leases.held(A).collect::<Vec<_>>(),
-            vec![key_up(W, 0x61), button_up(W, 1, 250_000, 500_000),]
-        );
+        assert_eq!(leases.held(A).collect::<Vec<_>>(), vec![key_up(W, 0x61)]);
 
         assert_eq!(
             leases.apply(request(W, B, 9)),
@@ -1100,14 +1374,11 @@ mod tests {
                 LeaseOutcome::Released {
                     window: W,
                     connection: A,
+                    reason: ReleaseReason::Released,
                 },
                 LeaseOutcome::Input {
                     connection: A,
                     input: key_up(W, 0x61),
-                },
-                LeaseOutcome::Input {
-                    connection: A,
-                    input: button_up(W, 1, 250_000, 500_000),
                 },
                 LeaseOutcome::Granted {
                     window: W,
@@ -1148,6 +1419,7 @@ mod tests {
                 LeaseOutcome::Released {
                     window: W,
                     connection: A,
+                    reason: ReleaseReason::Disconnect,
                 },
                 LeaseOutcome::Input {
                     connection: A,
@@ -1202,6 +1474,7 @@ mod tests {
                 LeaseOutcome::Released {
                     window: W,
                     connection: A,
+                    reason: ReleaseReason::Released,
                 },
                 LeaseOutcome::Granted {
                     window: W,
@@ -1232,7 +1505,12 @@ mod tests {
                 request_id: 9,
                 accept: true,
             }),
-            vec![LeaseOutcome::Rejected(RejectReason::NotController)]
+            vec![LeaseOutcome::RequestRejected {
+                to: B,
+                window: W,
+                request_id: 9,
+                reason: RejectReason::NotController,
+            }]
         );
         assert_eq!(
             leases.apply(LeaseEvent::Decision {
@@ -1254,6 +1532,7 @@ mod tests {
                 LeaseOutcome::Released {
                     window: W,
                     connection: A,
+                    reason: ReleaseReason::Released,
                 },
                 LeaseOutcome::Granted {
                     window: W,
@@ -1309,6 +1588,7 @@ mod tests {
                 LeaseOutcome::Released {
                     window: W,
                     connection: A,
+                    reason: ReleaseReason::Released,
                 },
                 LeaseOutcome::Input {
                     connection: A,
@@ -1483,6 +1763,7 @@ mod tests {
             vec![LeaseOutcome::Released {
                 window: W,
                 connection: A,
+                reason: ReleaseReason::Disconnect,
             }]
         );
         assert_eq!(leases.controller(W), None);
@@ -1529,6 +1810,291 @@ mod tests {
                 text: None,
                 ..key(W, 0x61, KeyAction::Down)
             })]
+        );
+    }
+
+    #[test]
+    fn reasons_map_to_their_wire_codes() {
+        assert_eq!(RejectReason::Busy.to_wire(), CONTROL_REJECT_BUSY);
+        assert_eq!(RejectReason::Declined.to_wire(), CONTROL_REJECT_DECLINED);
+        assert_eq!(
+            RejectReason::NotController.to_wire(),
+            CONTROL_REJECT_NOT_CONTROLLER
+        );
+        assert_eq!(RejectReason::StaleLease.to_wire(), CONTROL_REJECT_STALE);
+        assert_eq!(RejectReason::Timeout.to_wire(), CONTROL_REJECT_TIMEOUT);
+        assert_eq!(RejectReason::DragHeld.to_wire(), CONTROL_REJECT_DRAG_HELD);
+
+        assert_eq!(ReleaseReason::Released.to_wire(), CONTROL_RELEASE_RELEASED);
+        assert_eq!(ReleaseReason::Timeout.to_wire(), CONTROL_RELEASE_TIMEOUT);
+        assert_eq!(
+            ReleaseReason::Disconnect.to_wire(),
+            CONTROL_RELEASE_DISCONNECT
+        );
+        assert_eq!(ReleaseReason::Revoked.to_wire(), CONTROL_RELEASE_REVOKED);
+    }
+
+    #[test]
+    fn a_lease_never_regresses_after_release_or_disconnect() {
+        let mut leases = InputLeases::new();
+        let lease = leases.grant_next(W, A);
+        assert_eq!(lease, 1);
+        assert!(leases.may_input(A, W));
+
+        assert_eq!(
+            leases.apply(LeaseEvent::Release {
+                window: W,
+                connection: A,
+            }),
+            vec![LeaseOutcome::Released {
+                window: W,
+                connection: A,
+                reason: ReleaseReason::Released,
+            }]
+        );
+        assert_eq!(leases.controller(W), None);
+
+        // The high-water survives the release: the old lease is still stale.
+        assert_eq!(
+            leases.apply(LeaseEvent::Grant {
+                window: W,
+                connection: B,
+                lease,
+            }),
+            vec![LeaseOutcome::Rejected(RejectReason::StaleLease)]
+        );
+        assert_eq!(
+            leases.apply(LeaseEvent::Grant {
+                window: W,
+                connection: B,
+                lease: lease + 1,
+            }),
+            vec![LeaseOutcome::Granted {
+                window: W,
+                connection: B,
+                lease: lease + 1,
+            }]
+        );
+
+        // And it survives a disconnect too.
+        assert_eq!(
+            leases.apply(LeaseEvent::Disconnect { connection: B }),
+            vec![LeaseOutcome::Released {
+                window: W,
+                connection: B,
+                reason: ReleaseReason::Disconnect,
+            }]
+        );
+        assert_eq!(
+            leases.apply(LeaseEvent::Grant {
+                window: W,
+                connection: C,
+                lease: lease + 1,
+            }),
+            vec![LeaseOutcome::Rejected(RejectReason::StaleLease)]
+        );
+        assert_eq!(
+            leases.apply(LeaseEvent::Grant {
+                window: W,
+                connection: C,
+                lease: lease + 2,
+            }),
+            vec![LeaseOutcome::Granted {
+                window: W,
+                connection: C,
+                lease: lease + 2,
+            }]
+        );
+    }
+
+    #[test]
+    fn an_idle_controller_loses_its_lease_and_held_inputs() {
+        let mut leases = InputLeases::new();
+        assert_eq!(leases.idle_ticks, DEFAULT_IDLE_TICKS);
+        leases.tick(100);
+        seed(&mut leases, W, A, 1);
+        leases.remember_input(A, W, InputMessage::Key(key(W, 0x61, KeyAction::Down)));
+
+        assert!(
+            leases.tick(100 + DEFAULT_IDLE_TICKS - 1).is_empty(),
+            "one tick short of the idle limit keeps the lease"
+        );
+        assert!(leases.may_input(A, W));
+
+        assert_eq!(
+            leases.tick(100 + DEFAULT_IDLE_TICKS),
+            vec![
+                LeaseOutcome::Released {
+                    window: W,
+                    connection: A,
+                    reason: ReleaseReason::Timeout,
+                },
+                LeaseOutcome::Input {
+                    connection: A,
+                    input: key_up(W, 0x61),
+                },
+            ]
+        );
+        assert_eq!(leases.controller(W), None);
+        assert!(!leases.may_input(A, W));
+        assert_eq!(leases.held(A).count(), 0);
+    }
+
+    #[test]
+    fn an_unanswered_request_expires_and_reaches_the_requester() {
+        let mut leases = InputLeases::new();
+        assert_eq!(leases.pending_ttl_ticks, PENDING_TTL_TICKS);
+        seed(&mut leases, W, A, 1);
+        assert_eq!(
+            leases.apply(request(W, B, 9)),
+            vec![LeaseOutcome::Relayed {
+                to: A,
+                event: request(W, B, 9),
+            }]
+        );
+
+        assert!(leases.tick(PENDING_TTL_TICKS - 1).is_empty());
+        assert_eq!(
+            leases.pending(W),
+            Some(PendingRequest {
+                connection: B,
+                request_id: 9,
+            })
+        );
+
+        assert_eq!(
+            leases.tick(PENDING_TTL_TICKS),
+            vec![LeaseOutcome::RequestRejected {
+                to: B,
+                window: W,
+                request_id: 9,
+                reason: RejectReason::Timeout,
+            }]
+        );
+        assert_eq!(leases.pending(W), None);
+        assert!(leases.may_input(A, W));
+
+        // The expired request no longer makes the window Busy.
+        let next = request(W, C, 10);
+        assert_eq!(
+            leases.apply(next.clone()),
+            vec![LeaseOutcome::Relayed { to: A, event: next }]
+        );
+    }
+
+    #[test]
+    fn a_duplicate_request_id_is_refused() {
+        let mut leases = InputLeases::new();
+        seed(&mut leases, W, A, 1);
+        seed(&mut leases, OTHER, B, 2);
+
+        assert_eq!(
+            leases.apply(request(W, C, 9)),
+            vec![LeaseOutcome::Relayed {
+                to: A,
+                event: request(W, C, 9),
+            }]
+        );
+
+        // The same id cannot identify a second pending request on another
+        // window: a decision names only the id.
+        assert_eq!(
+            leases.apply(request(OTHER, C, 9)),
+            vec![LeaseOutcome::RequestRejected {
+                to: C,
+                window: OTHER,
+                request_id: 9,
+                reason: RejectReason::Busy,
+            }]
+        );
+        assert_eq!(leases.pending(OTHER), None);
+
+        // A different id on a window that already has a pending request is
+        // Busy for the ordinary reason.
+        assert_eq!(
+            leases.apply(request(W, C, 10)),
+            vec![LeaseOutcome::RequestRejected {
+                to: C,
+                window: W,
+                request_id: 10,
+                reason: RejectReason::Busy,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_handoff_is_refused_while_the_controller_holds_a_button() {
+        let mut leases = InputLeases::new();
+        seed(&mut leases, W, A, 1);
+        leases.remember_input(
+            A,
+            W,
+            InputMessage::Pointer(pointer_at(W, 1, PointerKind::ButtonDown, 100, 200)),
+        );
+        assert_eq!(
+            leases.apply(request(W, B, 9)),
+            vec![LeaseOutcome::Relayed {
+                to: A,
+                event: request(W, B, 9),
+            }]
+        );
+
+        assert_eq!(
+            leases.apply(LeaseEvent::Decision {
+                connection: A,
+                request_id: 9,
+                accept: true,
+            }),
+            vec![LeaseOutcome::RequestRejected {
+                to: A,
+                window: W,
+                request_id: 9,
+                reason: RejectReason::DragHeld,
+            }]
+        );
+        assert_eq!(
+            leases.controller(W),
+            Some(Controller {
+                connection: A,
+                lease: 1,
+            })
+        );
+        assert_eq!(
+            leases.pending(W),
+            Some(PendingRequest {
+                connection: B,
+                request_id: 9,
+            })
+        );
+        assert_eq!(
+            leases.held(A).collect::<Vec<_>>(),
+            vec![button_up(W, 1, 100, 200)]
+        );
+
+        // Once the drag ends, the same pending request can be accepted.
+        leases.remember_input(
+            A,
+            W,
+            InputMessage::Pointer(pointer_at(W, 1, PointerKind::ButtonUp, 100, 200)),
+        );
+        assert_eq!(
+            leases.apply(LeaseEvent::Decision {
+                connection: A,
+                request_id: 9,
+                accept: true,
+            }),
+            vec![
+                LeaseOutcome::Released {
+                    window: W,
+                    connection: A,
+                    reason: ReleaseReason::Released,
+                },
+                LeaseOutcome::Granted {
+                    window: W,
+                    connection: B,
+                    lease: 2,
+                },
+            ]
         );
     }
 }
