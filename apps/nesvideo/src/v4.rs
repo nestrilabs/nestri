@@ -945,6 +945,12 @@ pub struct PresenterSession {
 /// it is refused rather than silently preferred. The caller keeps the window
 /// and renderer; this returns only the pair that drives them. A decoded frame
 /// only ever asks the caller's window for a redraw.
+///
+/// `fatal_on_selection_error` decides what a window that vanished between the
+/// discovery and streaming catalogs does. The single-window app owns the whole
+/// process, so it exits with the reason; a multi-window presenter owns one
+/// window among siblings, so it must fail only itself by setting `stop` and
+/// returning. The process must never exit from a multi presenter.
 pub fn start_presenter_session(
     config: V4SessionConfig,
     profile: ClientProfile,
@@ -952,6 +958,7 @@ pub fn start_presenter_session(
     decode_device: Option<nesrecon::SharedVulkanDevice>,
     runtime: &tokio::runtime::Handle,
     stop: Arc<AtomicBool>,
+    fatal_on_selection_error: bool,
 ) -> anyhow::Result<PresenterSession> {
     check_presenter_picture(config.window_size, &profile)?;
 
@@ -991,6 +998,7 @@ pub fn start_presenter_session(
         stop,
         window,
         decode_counts,
+        fatal_on_selection_error,
     ));
 
     Ok(PresenterSession {
@@ -1024,6 +1032,9 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
         decode_device,
         &app._runtime,
         app.stop_signal.clone(),
+        // The single-window app owns the whole process: a vanished window is
+        // a startup error with a non-zero exit, as before.
+        true,
     )?;
 
     *app.stream_codec.blocking_lock() = Some(match selected {
@@ -1178,6 +1189,7 @@ async fn run_session(
     app_stop: Arc<AtomicBool>,
     window: Arc<Window>,
     decode_counts: Arc<nesrecon::FrameCounts>,
+    fatal_on_selection_error: bool,
 ) {
     let (mut client, snapshot) = match dial_streaming(&ticket, profile).await {
         Ok(dialed) => dialed,
@@ -1197,7 +1209,20 @@ async fn run_session(
     let requested = if explicit { config.window } else { None };
     let mut selected = match chosen_from_streaming_catalog(&snapshot, requested) {
         Ok(selected) => selected,
-        Err(error) => exit_selection_error(error),
+        Err(error) => {
+            if fatal_on_selection_error {
+                exit_selection_error(error);
+            }
+            // One presenter among siblings: this window cannot be presented,
+            // but the process and the other windows must live. Setting this
+            // presenter's own stop is what makes `about_to_wait` close it.
+            tracing::error!(
+                "v4 window selection failed for this presenter; closing only this window: {error:#}"
+            );
+            app_stop.store(true, Ordering::SeqCst);
+            window.request_redraw();
+            return;
+        }
     };
 
     // Selection is intent, not a round trip: the streaming catalog has already

@@ -16,7 +16,7 @@
 //! `main` does not choose this app yet; Plan 3A Task 10 does. Until then the
 //! single-window [`crate::NestriApp`] path is untouched.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -47,15 +47,29 @@ const IDLE_REDRAW: Duration = Duration::from_millis(66);
 
 /// One presented window: its native window, its v4 session and its renderer.
 ///
-/// `session` is declared before `renderer` so it drops first. That alone is not
-/// enough: the renderer gives its decoded pictures back
-/// (`release_decoded_pictures`) before either drops, because a picture borrows
-/// a decoder-owned image. The owner does that in [`MultiWindowApp`]; the drop
-/// order then joins the decoder before the device it shared goes away.
+/// `session` is declared before `renderer` so it drops first. `window` is
+/// declared before both and is kept alive by each presenter operation until
+/// after the presenter is dropped (and by the renderer's surface in any case),
+/// so the surface never outlives the native window it presents to.
+///
+/// The drop glue runs [`Reconstructor::release_decoded_pictures`] before any
+/// field drops: a picture borrows a decoder-owned image, so it has to go back
+/// while the decoder is still alive. `MultiWindowApp::stop_presenter` then
+/// aborts the session, and the field order joins the decoder before the
+/// renderer destroys the shared device.
 pub struct Presenter {
     pub window: Arc<Window>,
     pub session: PresenterSession,
     pub renderer: Reconstructor,
+    /// This presenter's own shutdown request. The app-level stop is separate:
+    /// one window's stream ending closes that window, not its siblings.
+    pub stop: Arc<AtomicBool>,
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        self.renderer.release_decoded_pictures();
+    }
 }
 
 /// What every presenter in one run shares: where to connect, what codec to ask
@@ -149,6 +163,15 @@ impl<P> PresenterRegistry<P> {
         window: WindowId,
         presenter: P,
     ) -> std::result::Result<(), P> {
+        // A winit id resolves to one presenter, so it cannot be bound twice
+        // even to two different planned specs.
+        if self.slots.iter().any(|slot| {
+            slot.bound
+                .as_ref()
+                .is_some_and(|bound| bound.window == window)
+        }) {
+            return Err(presenter);
+        }
         let Some(slot) = self.slots.iter_mut().find(|slot| slot.spec.id == spec) else {
             return Err(presenter);
         };
@@ -245,6 +268,9 @@ impl MultiWindowApp {
         if specs.is_empty() {
             bail!("the v4 window plan is empty; there is nothing to present");
         }
+        // Refuse a duplicate plan before a single window, device or session
+        // exists, so there is nothing half-built to tear down.
+        ensure_unique_specs(&specs)?;
 
         for spec in specs {
             let attrs = Window::default_attributes()
@@ -269,13 +295,20 @@ impl MultiWindowApp {
             )
             .with_context(|| format!("negotiating the profile for window {}", spec.id))?;
 
+            // One presenter, one stop. A stream ending or a window vanishing
+            // closes this presenter only; the app-level stop remains the
+            // all-windows exit in `about_to_wait`.
+            let stop = Arc::new(AtomicBool::new(false));
             let session = start_presenter_session(
                 self.config.presenter_config(&spec),
                 profile,
                 window.clone(),
                 renderer.shared_decode_device(),
                 &self.runtime,
-                self.stop.clone(),
+                stop.clone(),
+                // A multi presenter must never exit the process: a missing
+                // window closes this presenter and leaves its siblings alone.
+                false,
             )
             .with_context(|| format!("starting the v4 session for window {}", spec.id))?;
 
@@ -284,13 +317,17 @@ impl MultiWindowApp {
                 window,
                 session,
                 renderer,
+                stop,
             };
             if let Err(mut rejected) = self.presenters.attach(spec.id, window_id, presenter) {
-                // The plan holds a duplicate id. Tear this presenter down
-                // before refusing the run rather than leaking its device.
+                // Backstop only: `ensure_unique_specs` and winit's unique
+                // WindowIds should make this unreachable. Keep the window
+                // alive across the drop and tear the presenter down cleanly.
+                let window_keepalive = rejected.window.clone();
                 Self::stop_presenter(&mut rejected);
                 drop(rejected);
-                bail!("window {} appears more than once in the plan", spec.id);
+                drop(window_keepalive);
+                bail!("window {} could not be bound to its presenter", spec.id);
             }
             self.last_redraw.insert(window_id, Instant::now());
             tracing::info!(
@@ -303,32 +340,81 @@ impl MultiWindowApp {
         Ok(())
     }
 
-    /// Release the pictures the renderer holds, then abort the session that
-    /// feeds it. Dropping the presenter afterwards drops `session` before
-    /// `renderer`, which is the order the shared Vulkan device needs.
+    /// Abort the session that feeds a presenter. Decoded pictures are released
+    /// by [`Presenter`]'s drop, before the decoder and device it shares go.
     fn stop_presenter(presenter: &mut Presenter) {
-        presenter.renderer.release_decoded_pictures();
         presenter.session.session.stop();
     }
 
     /// Tear down every presenter. Idempotent: a second call finds nothing.
+    ///
+    /// The native window is held across each presenter's drop: the presenter
+    /// releases decoded pictures and destroys its surface on that window, so
+    /// the window must outlive it.
     fn stop_all(&mut self) {
         for mut presenter in self.presenters.drain() {
+            let window_keepalive = presenter.window.clone();
             Self::stop_presenter(&mut presenter);
+            drop(presenter);
+            drop(window_keepalive);
         }
         self.last_redraw.clear();
     }
 
     /// Close one presenter, keeping every sibling.
+    ///
+    /// Order: stop the session, drop the presenter (pictures back, decoder,
+    /// renderer/surface), then let the native window go last.
     fn close_presenter(&mut self, window: WindowId) -> bool {
         let Some((_spec, mut presenter)) = self.presenters.remove(window) else {
             return false;
         };
+        let window_keepalive = presenter.window.clone();
         Self::stop_presenter(&mut presenter);
         drop(presenter);
+        drop(window_keepalive);
         self.last_redraw.remove(&window);
         true
     }
+}
+
+/// What one window event asks the app to do.
+///
+/// The pure part of `window_event`, kept separate so the routing rules can be
+/// tested without a window and extended by placement/focus in Task 7. Winit
+/// delivers the `WindowId` beside the event rather than inside it, so [`decide`]
+/// takes both; every variant names the window it applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppAction {
+    Close(WindowId),
+    Redraw(WindowId),
+    Resize(WindowId, u32, u32),
+    Ignore,
+}
+
+/// Decide what one window event asks of the presenter that owns `window`.
+pub fn decide(window: WindowId, event: &WindowEvent) -> AppAction {
+    match event {
+        WindowEvent::CloseRequested => AppAction::Close(window),
+        WindowEvent::RedrawRequested => AppAction::Redraw(window),
+        WindowEvent::Resized(size) => AppAction::Resize(window, size.width, size.height),
+        _ => AppAction::Ignore,
+    }
+}
+
+/// Refuse a plan that names the same remote window twice.
+///
+/// Run before any window, Vulkan device or session is created so a bad plan
+/// costs nothing to reject. `plan_windows` already dedupes, but `WindowPlan`
+/// can be built by hand and one window cannot have two presenters.
+fn ensure_unique_specs(specs: &[WindowSpec]) -> Result<()> {
+    let mut seen = HashSet::with_capacity(specs.len());
+    for spec in specs {
+        if !seen.insert(spec.id) {
+            bail!("window {} appears more than once in the plan", spec.id);
+        }
+    }
+    Ok(())
 }
 
 impl ApplicationHandler for MultiWindowApp {
@@ -349,40 +435,59 @@ impl ApplicationHandler for MultiWindowApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        match event {
-            WindowEvent::CloseRequested => {
-                self.close_presenter(id);
+        match decide(id, &event) {
+            AppAction::Close(window) => {
+                self.close_presenter(window);
                 if self.presenters.is_empty() {
                     self.stop.store(true, Ordering::SeqCst);
                     event_loop.exit();
                 }
             }
-            WindowEvent::RedrawRequested => {
+            AppAction::Redraw(window) => {
                 // No presenter for this id: no placeholder, no session, nothing
                 // to present. The live v4 path owns its own window only.
-                let Some(presenter) = self.presenters.presenter_mut(id) else {
+                let Some(presenter) = self.presenters.presenter_mut(window) else {
                     return;
                 };
                 if let Err(error) = presenter
                     .renderer
                     .render(&mut presenter.session.decode, None)
                 {
-                    tracing::error!(window = ?id, "multi-window render: {error:#}");
+                    tracing::error!(window = ?window, "multi-window render: {error:#}");
                 }
-                self.last_redraw.insert(id, Instant::now());
+                self.last_redraw.insert(window, Instant::now());
             }
-            WindowEvent::Resized(_) => {
-                if let Some(presenter) = self.presenters.presenter_mut(id) {
+            AppAction::Resize(window, _, _) => {
+                if let Some(presenter) = self.presenters.presenter_mut(window) {
                     presenter.renderer.resize();
                 }
             }
-            _ => {}
+            AppAction::Ignore => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.stop.load(Ordering::Relaxed) {
             self.stop_all();
+            event_loop.exit();
+            return;
+        }
+
+        // A presenter whose own stop is set has ended -- a host-side close, a
+        // selection error, a dead connection. Close exactly those windows and
+        // leave their siblings running. Collect first, then remove: closing
+        // borrows the registry mutably.
+        let ended: Vec<WindowId> = self
+            .presenters
+            .iter_mut()
+            .filter(|(_, _spec, presenter)| presenter.stop.load(Ordering::Relaxed))
+            .map(|(window, _spec, _presenter)| window)
+            .collect();
+        for window in ended {
+            self.close_presenter(window);
+        }
+        if self.presenters.is_empty() {
+            self.stop.store(true, Ordering::SeqCst);
             event_loop.exit();
             return;
         }
@@ -470,6 +575,12 @@ mod tests {
                 .attach(2, winit_id(102), CountingPresenter::default())
                 .is_err(),
             "one spec is one presenter, not two"
+        );
+        assert!(
+            registry
+                .attach(7, winit_id(100), CountingPresenter::default())
+                .is_err(),
+            "one winit WindowId resolves to one presenter, not two"
         );
         assert_eq!(registry.len(), 2);
     }
@@ -573,5 +684,45 @@ mod tests {
         );
         assert_eq!(session.codec, nesrecon::VideoCodec::H264);
         assert_eq!(session.bitrate_kbps, 4_000);
+    }
+
+    /// `window_event` is a pure decision: each lifecycle event names the window
+    /// it belongs to, and anything else is ignored.
+    #[test]
+    fn window_events_decide_their_action() {
+        let id = winit_id(100);
+
+        assert_eq!(
+            decide(id, &WindowEvent::CloseRequested),
+            AppAction::Close(id)
+        );
+        assert_eq!(
+            decide(id, &WindowEvent::RedrawRequested),
+            AppAction::Redraw(id)
+        );
+        assert_eq!(
+            decide(id, &WindowEvent::Resized(PhysicalSize::new(1280, 720))),
+            AppAction::Resize(id, 1280, 720)
+        );
+        assert_eq!(
+            decide(id, &WindowEvent::Focused(true)),
+            AppAction::Ignore,
+            "an event this shell does not act on routes nowhere"
+        );
+    }
+
+    /// A duplicate remote id is refused by the pure check, before the shell has
+    /// created a window, device or session for it.
+    #[test]
+    fn a_duplicate_remote_id_is_refused_before_any_window_is_opened() {
+        let duplicated = vec![spec(7, 1280, 720), spec(7, 800, 600)];
+
+        let error = ensure_unique_specs(&duplicated).expect_err("window 7 is planned twice");
+
+        assert!(error.to_string().contains("window 7"), "{error}");
+        assert!(
+            ensure_unique_specs(&[spec(7, 1280, 720), spec(8, 800, 600)]).is_ok(),
+            "distinct windows are presentable"
+        );
     }
 }
