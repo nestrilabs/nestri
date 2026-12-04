@@ -16,6 +16,7 @@
 //! control frame.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use anyhow::Context;
 use iroh::Endpoint;
@@ -256,13 +257,23 @@ impl V4Client {
 
     /// End the session on purpose.
     ///
-    /// Sends the application close and then closes the endpoint, which drains
-    /// the connection instead of tearing the socket down under it. Without the
-    /// drain the close frame can be lost and the peer keeps the session until
-    /// its QUIC idle timeout; a client that is leaving knows it is leaving.
+    /// Drops the control sender so the writer task drains every queued frame,
+    /// then waits (bounded) for it to finish the stream, and only then closes
+    /// the connection. The endpoint close is a drain, not a teardown, so the
+    /// frames already queued — a final key-up or `ControlReleased` — are the
+    /// ones the host sees before the connection goes.
     pub async fn close(self) {
-        self.connection.close(0u32.into(), b"v4 client closed");
-        self._endpoint.close().await;
+        let Self {
+            connection,
+            control_tx,
+            _writer,
+            _endpoint,
+            ..
+        } = self;
+        drop(control_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), _writer).await;
+        connection.close(0u32.into(), b"v4 client closed");
+        _endpoint.close().await;
     }
 
     /// Send control messages produced by the session.

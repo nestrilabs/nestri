@@ -93,6 +93,7 @@ pub(crate) fn start_supervised_presenter_session(
     } = spawn_presenter_decoder(window.clone(), decode_device)?;
 
     let (commands_tx, commands_rx) = tokio::sync::mpsc::unbounded_channel();
+    let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (control_event_tx, control_events) =
         tokio::sync::mpsc::channel(crate::v4::CONTROL_EVENT_QUEUE);
 
@@ -102,6 +103,7 @@ pub(crate) fn start_supervised_presenter_session(
         encoded,
         idr,
         Some(commands_rx),
+        queued.clone(),
         control_event_tx,
         stop,
         window,
@@ -110,7 +112,7 @@ pub(crate) fn start_supervised_presenter_session(
 
     Ok(PresenterSession {
         decode,
-        session: V4SessionHandle::from_task(task, commands_tx.clone()),
+        session: V4SessionHandle::from_task(task, commands_tx.clone(), queued),
         commands: commands_tx,
         control_events,
     })
@@ -130,6 +132,7 @@ async fn supervise(
     encoded: tokio::sync::mpsc::Sender<(Vec<u8>, nesrecon::VideoCodec)>,
     mut idr: tokio::sync::mpsc::Receiver<()>,
     mut commands: Option<tokio::sync::mpsc::UnboundedReceiver<crate::v4::SessionCommand>>,
+    queued: Arc<std::sync::atomic::AtomicUsize>,
     control_events: tokio::sync::mpsc::Sender<nesprotocol::v4::control::ControlMessage>,
     stop: Arc<AtomicBool>,
     window: Arc<Window>,
@@ -148,6 +151,7 @@ async fn supervise(
             encoded.clone(),
             &mut idr,
             &mut commands,
+            &queued,
             control_events.clone(),
             stop.clone(),
             window.clone(),

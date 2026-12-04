@@ -236,6 +236,11 @@ impl ControlUi {
 
     pub fn toggle_overlay(&mut self) {
         self.overlay = !self.overlay;
+        if !self.overlay {
+            // A closed menu must not keep swallowing later presses of the
+            // keys it used while it was open.
+            self.menu_held.clear();
+        }
     }
 
     pub fn cursors_hidden(&self) -> bool {
@@ -384,13 +389,8 @@ impl ControlUi {
     pub fn key(&mut self, event: &UiKeyEvent) -> InputRoute {
         if self.is_chord(event) {
             self.chord_held = true;
-            // The chord only opens the menu. A second chord is still local UI,
-            // but it neither closes the menu nor sends a `D`.
-            if !self.overlay {
-                self.overlay = true;
-                return InputRoute::Toggled;
-            }
-            return InputRoute::Dropped;
+            self.toggle_overlay();
+            return InputRoute::Toggled;
         }
         // Swallow only the chord's own D release. Another key released while
         // the chord is still held must still reach the host, or it is stuck.
@@ -779,18 +779,29 @@ mod tests {
 
         assert_eq!(
             ui.key(&chord(KeyAction::Down)),
-            InputRoute::Dropped,
-            "a second chord opens nothing and sends nothing"
+            InputRoute::Toggled,
+            "a second chord closes the menu"
         );
-        assert!(ui.overlay_open(), "the chord never closes the menu");
+        assert!(!ui.overlay_open(), "the chord toggles it closed");
         assert_eq!(ui.key(&chord(KeyAction::Up)), InputRoute::Dropped);
+        assert_eq!(
+            ui.key(&menu_key(KeyCode::KeyR, KeyAction::Down)),
+            InputRoute::Dropped,
+            "a closed menu does not swallow R"
+        );
 
-        // The same chord while driving is still local UI, and the D down it
-        // swallowed is not left held.
+        // Reopened while driving: still local UI, and the D down it swallowed
+        // is not left held.
+        assert_eq!(ui.key(&chord(KeyAction::Down)), InputRoute::Toggled);
+        assert_eq!(ui.key(&chord(KeyAction::Up)), InputRoute::Dropped);
         ui.request_control().expect("a viewer may ask");
         ui.granted(3);
-        assert_eq!(ui.key(&chord(KeyAction::Down)), InputRoute::Dropped);
+        assert_eq!(ui.key(&chord(KeyAction::Down)), InputRoute::Toggled);
         assert_eq!(ui.key(&chord(KeyAction::Up)), InputRoute::Dropped);
+        assert!(
+            !ui.overlay_open(),
+            "the menu closed again without leaving D held"
+        );
         assert!(ui.lose_control().is_empty(), "the chord left no key held");
     }
 

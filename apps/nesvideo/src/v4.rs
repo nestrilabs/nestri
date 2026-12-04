@@ -21,7 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -33,6 +33,7 @@ use nesprotocol::v4::codec::{CODEC_ID_AV1, CODEC_ID_H264, CODEC_ID_H265, CODEC_I
 use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile, ControlMessage, WindowInfo};
 use nesprotocol::v4::errors::{CAPTURE_UNAVAILABLE, PROFILE_LOCKED};
 use nesprotocol::v4::ids::{StreamId, WindowId};
+use nesprotocol::v4::input::{KeyAction, PointerKind};
 use nesprotocol::v4::media::{FEC_EXT_TAG, MediaHeader, StreamDescriptor};
 use nesprotocol::v4::wire::{encode_envelope, find_tlv, read_tlvs};
 use nesrecon::VideoCodec;
@@ -125,6 +126,9 @@ pub struct V4SessionHandle {
     /// aborts, so a queued `Finish` still drains.
     _task: tokio::task::JoinHandle<()>,
     commands: mpsc::UnboundedSender<SessionCommand>,
+    /// Commands sent but not yet taken by the driver, for [`command_fits`].
+    /// The queue itself is unbounded so releases cannot fail to enqueue.
+    queued: Arc<AtomicUsize>,
 }
 
 /// One command for a session driver, in arrival order.
@@ -133,6 +137,11 @@ pub struct V4SessionHandle {
 /// `ControlReleased` must reach the host even when a frame or a full bounded
 /// channel would otherwise delay them. `Finish` is always last and makes the
 /// driver drain everything before it and close the connection.
+///
+/// The queue is unbounded so a release is never dropped, but ordinary input is
+/// capped by [`command_fits`]: motion is the first to go (a stale position),
+/// then non-release keys/buttons behind a hard limit. Releases, lease messages
+/// and `Finish` always pass, so a close can never lose its ups.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCommand {
     /// One keyboard or pointer event for this presenter's remote window.
@@ -144,6 +153,32 @@ pub enum SessionCommand {
     Finish,
 }
 
+/// How many ordinary input events may wait before new motion is dropped.
+const MAX_QUEUED_MOTION: usize = 64;
+
+/// The hard cap for non-release input. Releases and lease messages ignore it.
+const MAX_QUEUED_INPUT: usize = 512;
+
+/// Whether one more command fits at `queued` entries.
+///
+/// Releases (a key-up or button-up), lease messages and `Finish` always fit:
+/// they are the state the host must not miss. Ordinary input fits below its
+/// cap, and motion — a position that the next motion replaces — below a much
+/// smaller one.
+fn command_fits(queued: usize, command: &SessionCommand) -> bool {
+    let SessionCommand::Input(input) = command else {
+        return true;
+    };
+    match input {
+        InputMessage::Key(key) if key.action == KeyAction::Up => true,
+        InputMessage::Pointer(pointer) if pointer.kind == PointerKind::ButtonUp => true,
+        InputMessage::Pointer(pointer) if pointer.kind == PointerKind::Motion => {
+            queued < MAX_QUEUED_MOTION
+        }
+        InputMessage::Key(_) | InputMessage::Pointer(_) => queued < MAX_QUEUED_INPUT,
+    }
+}
+
 impl V4SessionHandle {
     /// Ask the driver to drain its queue, close the connection and exit.
     ///
@@ -151,7 +186,7 @@ impl V4SessionHandle {
     /// the `ControlReleased` queued just before it, leaving the host's lease
     /// held until its idle timeout.
     pub fn finish(&self) {
-        let _ = self.commands.send(SessionCommand::Finish);
+        let _ = self.send_command(SessionCommand::Finish);
     }
 
     /// End the session gracefully.
@@ -162,10 +197,22 @@ impl V4SessionHandle {
         self.finish();
     }
 
-    /// Queue one command for the driver. `false` only when the driver is gone;
-    /// the queue itself never fills.
+    /// Queue one command for the driver. `false` only when the driver is gone
+    /// or [`command_fits`] sheds an ordinary input event under pressure; a
+    /// release, lease message or `Finish` is always accepted.
     pub fn send_command(&self, command: SessionCommand) -> bool {
-        self.commands.send(command).is_ok()
+        let queued = self.queued.load(Ordering::Relaxed);
+        if !command_fits(queued, &command) {
+            return false;
+        }
+        // Count before enqueueing, so the driver can never take the command
+        // and decrement before the send is counted.
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        if self.commands.send(command).is_err() {
+            note_taken(&self.queued);
+            return false;
+        }
+        true
     }
 }
 
@@ -1046,10 +1093,12 @@ impl V4SessionHandle {
     pub(crate) fn from_task(
         task: tokio::task::JoinHandle<()>,
         commands: mpsc::UnboundedSender<SessionCommand>,
+        queued: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             _task: task,
             commands,
+            queued,
         }
     }
 }
@@ -1147,6 +1196,7 @@ pub fn start_presenter_session(
     } = spawn_presenter_decoder(window.clone(), decode_device)?;
 
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+    let queued = Arc::new(AtomicUsize::new(0));
     let (control_event_tx, control_events) = mpsc::channel(CONTROL_EVENT_QUEUE);
 
     let task = runtime.spawn(drive_session(
@@ -1155,6 +1205,7 @@ pub fn start_presenter_session(
         encoded,
         idr,
         Some(commands_rx),
+        queued.clone(),
         control_event_tx,
         stop,
         window,
@@ -1164,7 +1215,7 @@ pub fn start_presenter_session(
 
     Ok(PresenterSession {
         decode,
-        session: V4SessionHandle::from_task(task, commands_tx.clone()),
+        session: V4SessionHandle::from_task(task, commands_tx.clone(), queued),
         commands: commands_tx,
         control_events,
     })
@@ -1366,11 +1417,24 @@ pub(crate) enum SessionEnd {
 /// then never fire rather than wake on a closed channel.
 async fn recv_command(
     receiver: &mut Option<mpsc::UnboundedReceiver<SessionCommand>>,
+    queued: &AtomicUsize,
 ) -> Option<SessionCommand> {
-    match receiver {
+    let command = match receiver {
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
+    };
+    if command.is_some() {
+        note_taken(queued);
     }
+    command
+}
+
+/// Record that the driver took one queued command. Saturating: a sender that
+/// bypassed [`V4SessionHandle::send_command`] cannot underflow the count.
+fn note_taken(queued: &AtomicUsize) {
+    let _ = queued.try_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+        Some(queued.saturating_sub(1))
+    });
 }
 
 /// Apply one app lease message through the session, returning what to write.
@@ -1394,6 +1458,57 @@ fn control_outputs(session: &mut ClientSession, message: ControlMessage) -> Vec<
     }
 }
 
+/// Apply every queued command, in order, before the driver exits.
+///
+/// The presenter drops its decoder before the driver reads `Finish`, so the
+/// decoder-gone arm can win the select. This drain is what still applies the
+/// key-ups, `ControlReleased` and `Finish` in that case; the returned outputs
+/// must be written before the connection closes. `Finish` sets `finished` so
+/// the close path runs even though the loop exited for another reason.
+fn drain_pending_commands(
+    session: &mut ClientSession,
+    commands: &mut Option<mpsc::UnboundedReceiver<SessionCommand>>,
+    queued: &AtomicUsize,
+    finished: &mut bool,
+) -> Vec<ClientOutput> {
+    let Some(receiver) = commands.as_mut() else {
+        return Vec::new();
+    };
+    let mut outputs = Vec::new();
+    loop {
+        match receiver.try_recv() {
+            Ok(command) => {
+                note_taken(queued);
+                match command {
+                    SessionCommand::Input(input) => outputs.extend(session.send_input(input)),
+                    SessionCommand::Control(message) => {
+                        outputs.extend(control_outputs(session, message))
+                    }
+                    SessionCommand::Finish => {
+                        *finished = true;
+                        break;
+                    }
+                }
+            }
+            Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
+                break;
+            }
+        }
+    }
+    outputs
+}
+
+/// Close the transport gracefully when a `Finish` was drained.
+///
+/// Every exit that may have seen `Finish` goes through this, so the writer has
+/// a chance to flush the queued releases before the connection drops.
+async fn close_if_finished(client: V4Client, finished: bool) {
+    if finished {
+        // Bounded so a silent peer cannot hold the window open.
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.close()).await;
+    }
+}
+
 /// Drive one v4 connection until it closes or the app stops.
 ///
 /// Control flows one way and media the other: the transport owns the wire, the
@@ -1411,6 +1526,7 @@ pub(crate) async fn run_session(
     encoded_tx: mpsc::Sender<(Vec<u8>, VideoCodec)>,
     idr_rx: &mut mpsc::Receiver<()>,
     commands: &mut Option<mpsc::UnboundedReceiver<SessionCommand>>,
+    queued: &AtomicUsize,
     control_events: mpsc::Sender<ControlMessage>,
     stop: Arc<AtomicBool>,
     _window: Arc<Window>,
@@ -1429,6 +1545,9 @@ pub(crate) async fn run_session(
             };
         }
     };
+    // `Finish` may be queued before this attempt exits for any reason; the
+    // post-loop drain and the pre-loop terminal paths both set it.
+    let mut finished = false;
 
     let explicit = config.window_explicit;
     // The discovery snapshot chose the window; the streaming connection's own
@@ -1444,7 +1563,14 @@ pub(crate) async fn run_session(
             }
             // One presenter among siblings: this window cannot be presented,
             // but the process and the other windows must live. The supervisor
-            // turns this terminal end into this presenter's own stop.
+            // turns this terminal end into this presenter's own stop. Flush a
+            // close that raced the dial before leaving.
+            let drained =
+                drain_pending_commands(&mut client.session, commands, queued, &mut finished);
+            if !drained.is_empty() {
+                let _ = client.send(drained).await;
+            }
+            close_if_finished(client, finished).await;
             return SessionEnd::Terminal {
                 reason: format!("v4 window selection failed: {error:#}"),
             };
@@ -1483,6 +1609,12 @@ pub(crate) async fn run_session(
             if client.session.subscription(selected_window).is_some() {
                 tracing::info!(window = selected_window, "v4 window selected");
             } else {
+                let drained =
+                    drain_pending_commands(&mut client.session, commands, queued, &mut finished);
+                if !drained.is_empty() {
+                    let _ = client.send(drained).await;
+                }
+                close_if_finished(client, finished).await;
                 return SessionEnd::Terminal {
                     reason: format!(
                         "the streaming catalog has window {selected_window} but no Subscribe was emitted"
@@ -1495,6 +1627,11 @@ pub(crate) async fn run_session(
         ),
     }
     if let Some(message) = notice_refusal(&mut client.session, selected) {
+        let drained = drain_pending_commands(&mut client.session, commands, queued, &mut finished);
+        if !drained.is_empty() {
+            let _ = client.send(drained).await;
+        }
+        close_if_finished(client, finished).await;
         return SessionEnd::Terminal {
             reason: format!("the v4 host refused the subscription: {message}"),
         };
@@ -1527,7 +1664,6 @@ pub(crate) async fn run_session(
     let mut fec_shaped_streams: HashSet<StreamId> = HashSet::new();
     let mut skipped_streams: HashSet<StreamId> = HashSet::new();
 
-    let mut finished = false;
     let end = 'session: loop {
         // A stop with commands still queued is a close, not an abort: drain
         // the releases and `Finish` before ending.
@@ -1589,7 +1725,7 @@ pub(crate) async fn run_session(
             // `ControlReleased` is never dropped by a full bounded channel.
             // The app has already made the lease decision; the session only
             // checks that the window is selected.
-            command = recv_command(commands) => {
+            command = recv_command(commands, queued) => {
                 match command {
                     Some(SessionCommand::Input(input)) => {
                         let outputs = client.session.send_input(input);
@@ -1956,13 +2092,17 @@ pub(crate) async fn run_session(
         }
     };
 
-    if finished {
-        // `Finish` means every queued frame has been handed to the writer;
-        // closing the transport drains it instead of tearing the socket down
-        // under the release that was just queued. Bounded so a silent peer
-        // cannot hold the window open.
-        let _ = tokio::time::timeout(Duration::from_secs(2), client.close()).await;
+    // The decoder may have been joined before `Finish` was read, so the
+    // decoder-gone arm can win the select. Apply whatever is queued before
+    // leaving: the releases are the point of the close.
+    let drained = drain_pending_commands(&mut client.session, commands, queued, &mut finished);
+    if !drained.is_empty()
+        && let Err(error) = client.send(drained).await
+    {
+        tracing::warn!(%error, "v4 close: queued releases could not be written");
     }
+
+    close_if_finished(client, finished).await;
     end
 }
 
@@ -1980,6 +2120,7 @@ async fn drive_session(
     encoded: mpsc::Sender<(Vec<u8>, VideoCodec)>,
     mut idr: mpsc::Receiver<()>,
     mut commands: Option<mpsc::UnboundedReceiver<SessionCommand>>,
+    queued: Arc<AtomicUsize>,
     control_events: mpsc::Sender<ControlMessage>,
     stop: Arc<AtomicBool>,
     window: Arc<Window>,
@@ -1994,6 +2135,7 @@ async fn drive_session(
             encoded.clone(),
             &mut idr,
             &mut commands,
+            &queued,
             control_events.clone(),
             stop.clone(),
             window.clone(),
@@ -2875,11 +3017,127 @@ mod tests {
     #[tokio::test]
     async fn a_closed_command_queue_never_wakes_the_driver() {
         let mut commands: Option<mpsc::UnboundedReceiver<SessionCommand>> = None;
+        let queued = AtomicUsize::new(0);
         assert!(
-            tokio::time::timeout(Duration::from_millis(20), recv_command(&mut commands))
-                .await
-                .is_err(),
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                recv_command(&mut commands, &queued)
+            )
+            .await
+            .is_err(),
             "a closed queue waits forever instead of spinning"
+        );
+    }
+
+    /// This is the driver's actual exit drain, not just the queue contents:
+    /// when the decoder has already been joined, the queued key-up and
+    /// `ControlReleased` are still applied and turned into control outputs
+    /// before `Finish` ends the driver.
+    #[test]
+    fn a_close_delivers_releases_before_the_driver_ends() {
+        use nesprotocol::v4::input::{
+            CONTROL_RELEASE_RELEASED, InputMode, KeyInput as ProtocolKey, PointerInput, PointerKind,
+        };
+
+        let mut session = ClientSession::new(test_profile());
+        session_control(
+            &mut session,
+            ControlMessage::WindowOpened(catalog_window(7, true)),
+        );
+        assert_eq!(session.select(7).len(), 1, "the window is selected");
+        let _ = control_outputs(
+            &mut session,
+            ControlMessage::ControlGranted {
+                window: 7,
+                controller_label: None,
+                lease: 3,
+            },
+        );
+
+        let up = ProtocolKey {
+            window: 7,
+            mode: InputMode::Logical,
+            action: KeyAction::Up,
+            symbol: 'a' as u32,
+            usage: 0,
+            modifiers: 0,
+            text: None,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(SessionCommand::Input(InputMessage::Key(up.clone())))
+            .expect("the close queue is open");
+        tx.send(SessionCommand::Control(ControlMessage::ControlReleased {
+            window: 7,
+            reason: CONTROL_RELEASE_RELEASED,
+        }))
+        .expect("the close queue is open");
+        tx.send(SessionCommand::Finish)
+            .expect("the close queue is open");
+        let mut commands = Some(rx);
+        let mut finished = false;
+        let queued = AtomicUsize::new(0);
+
+        let outputs = drain_pending_commands(&mut session, &mut commands, &queued, &mut finished);
+
+        assert!(finished, "drain sees Finish even after a decoder-gone exit");
+        assert_eq!(
+            outputs,
+            vec![
+                ClientOutput::Control(ControlMessage::KeyInput(up.clone())),
+                ClientOutput::Control(ControlMessage::ControlReleased {
+                    window: 7,
+                    reason: CONTROL_RELEASE_RELEASED,
+                }),
+            ],
+            "the key-up is written before the lease release"
+        );
+        assert_eq!(
+            session.input_lease(7),
+            None,
+            "the release clears the session's lease"
+        );
+        assert!(
+            commands
+                .as_mut()
+                .expect("the queue is still present")
+                .try_recv()
+                .is_err(),
+            "the drain leaves nothing queued"
+        );
+
+        // The cap never sheds a release; it sheds motion first.
+        let motion = SessionCommand::Input(InputMessage::Pointer(PointerInput {
+            window: 7,
+            x: 1,
+            y: 2,
+            kind: PointerKind::Motion,
+            button: 0,
+            amount: 0,
+        }));
+        let key_down = SessionCommand::Input(InputMessage::Key(ProtocolKey {
+            action: KeyAction::Down,
+            ..up.clone()
+        }));
+        assert!(!command_fits(MAX_QUEUED_MOTION, &motion));
+        assert!(command_fits(MAX_QUEUED_MOTION - 1, &motion));
+        assert!(!command_fits(MAX_QUEUED_INPUT, &key_down));
+        assert!(
+            command_fits(
+                usize::MAX / 2,
+                &SessionCommand::Input(InputMessage::Key(up))
+            ),
+            "a key-up is never dropped"
+        );
+        assert!(
+            command_fits(
+                usize::MAX / 2,
+                &SessionCommand::Control(ControlMessage::ControlRequest { window: 7 })
+            ),
+            "a lease message is never dropped"
+        );
+        assert!(
+            command_fits(usize::MAX / 2, &SessionCommand::Finish),
+            "Finish is never dropped"
         );
     }
 }

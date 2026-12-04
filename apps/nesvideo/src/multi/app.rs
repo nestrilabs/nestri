@@ -553,11 +553,15 @@ impl MultiWindowApp {
 
     /// Apply a grant only when it answers this presenter's own request.
     ///
-    /// A grant that arrives with no request in flight is unicast to this
-    /// client all the same. Ignoring it would leave the host believing this
-    /// presenter controls the window while it captures nothing, until the
-    /// 900 s idle timeout, so the lease is recorded and handed straight back.
-    /// Returns `true` exactly when the presenter moved to controller.
+    /// The host unicasts `ControlGranted` to the requester's connection; it
+    /// does not broadcast a grant to the window's other viewers, so a bystander
+    /// never runs this path and never releases another client's lease. A grant
+    /// that arrives with no request in flight is therefore this client's own
+    /// abandoned request, not a neighbour's: ignoring it would leave the host
+    /// believing this presenter controls the window while it captures nothing,
+    /// until the 900 s idle timeout, so the lease is recorded and handed
+    /// straight back. Returns `true` exactly when the presenter moved to
+    /// controller.
     pub fn apply_input_grant(&mut self, window: RemoteWindowId, lease: u64) -> bool {
         let Some(presenter) = self.presenters.presenter_for_spec_mut(window) else {
             return false;
@@ -667,6 +671,14 @@ impl MultiWindowApp {
             self.overlay.control = Some(text);
             self.control_menu_window = Some(window);
         } else if self.control_menu_window == Some(window) {
+            self.overlay.control = None;
+            self.control_menu_window = None;
+        }
+    }
+
+    /// Forget the control menu text if `window` owned it.
+    fn clear_control_overlay_for(&mut self, window: RemoteWindowId) {
+        if self.control_menu_window == Some(window) {
             self.overlay.control = None;
             self.control_menu_window = None;
         }
@@ -830,6 +842,10 @@ impl MultiWindowApp {
     /// drains it before it exits, so the host never keeps a key or a lease
     /// whose window is gone from this client.
     fn release_presenter_control(presenter: &mut Presenter) {
+        // A closed presenter must not re-dial while it drains. The supervisor
+        // checks this before every retry, so setting it here ends the window
+        // instead of waiting out another backoff.
+        presenter.stop.store(true, Ordering::SeqCst);
         for command in shutdown_commands(&mut presenter.control) {
             presenter.session.session.send_command(command);
         }
@@ -861,6 +877,7 @@ impl MultiWindowApp {
             // The native window outlives the presenter: the renderer destroys
             // its surface on that window during the presenter's drop.
             let window_keepalive = presenter.window.clone();
+            self.clear_control_overlay_for(presenter.control.window());
             Self::release_presenter_control(&mut presenter);
             drop(presenter);
             drop(window_keepalive);
@@ -1260,6 +1277,8 @@ impl MultiWindowApp {
         self.last_redraw.clear();
         self.focus = FocusOwner::default();
         self.pending_opens.clear();
+        self.overlay.control = None;
+        self.control_menu_window = None;
     }
 
     /// Close one presenter, keeping every sibling.
@@ -1277,6 +1296,7 @@ impl MultiWindowApp {
             self.user_closed.insert(spec.id);
         }
         let window_keepalive = presenter.window.clone();
+        self.clear_control_overlay_for(spec.id);
         Self::release_presenter_control(&mut presenter);
         drop(presenter);
         drop(window_keepalive);
@@ -1360,7 +1380,10 @@ pub(crate) fn control_request_for(
 /// A grant that answers this presenter's request is recorded locally and
 /// nothing is written. A grant that does not is acknowledged (so the release
 /// names a lease the session holds) and handed straight back with exactly one
-/// `ControlReleased`; ignoring it would strand the host's lease.
+/// `ControlReleased`. This is safe because the host unicasts a grant only to
+/// the requester: another viewer of the window never receives it, so this can
+/// only acknowledge this client's own abandoned request, not release somebody
+/// else's lease.
 pub(crate) fn grant_intent(control: &mut ControlUi, lease: u64) -> (bool, Vec<SessionCommand>) {
     let window = control.window();
     if control.granted(lease) {
@@ -2177,6 +2200,36 @@ mod tests {
             commands[0],
             SessionCommand::Control(ControlMessage::ControlGranted { lease: 12, .. })
         ));
+    }
+
+    /// A grant is applied to one presenter's control state only. The host
+    /// unicasts it to the requester, so another viewer of the same window never
+    /// sees it and never releases that lease; this pins the per-presenter
+    /// isolation the app relies on.
+    #[test]
+    fn a_grant_is_scoped_to_the_presenter_that_receives_it() {
+        let mut granted_presenter = ControlUi::new(7);
+        let mut other_viewer = ControlUi::new(7);
+        other_viewer.request_control().expect("a viewer may ask");
+
+        let (accepted, commands) = grant_intent(&mut granted_presenter, 21);
+
+        assert!(!accepted, "the presenting viewer did not ask");
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| matches!(
+                    command,
+                    SessionCommand::Control(ControlMessage::ControlReleased { .. })
+                ))
+                .count(),
+            1,
+            "only the receiving presenter hands the lease back"
+        );
+        assert!(
+            matches!(other_viewer.state(), ControlState::Requesting { .. }),
+            "a different presenter's request is untouched"
+        );
     }
 
     /// Pointer coordinates travel as normalized millionths, clamped to the
