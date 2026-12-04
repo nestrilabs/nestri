@@ -2,6 +2,9 @@
 //!
 //! winit's `logical_key` is already translated through the client's own layout,
 //! so this module only has to give it the numeric XKB keysym the wire carries.
+//! `xkeysym` is pure Rust: the client links no system libxkbcommon, so it
+//! builds on macOS and Windows as well as Linux.
+//!
 //! A character gets the keysym for its code point: Latin-1 and the characters
 //! with legacy keysyms map to those (`é` is `0xe9`), and everything else uses
 //! the Unicode keysym `0x01000000 | code point` (`日` is `0x010065e5`), so the
@@ -12,7 +15,7 @@
 //! event's `text` field instead.
 
 use winit::keyboard::{Key, NamedKey};
-use xkbcommon::xkb;
+use xkeysym::{Keysym, key};
 
 /// The XKB keysym a logical key names, or `None` when it names no key.
 pub fn keysym(key: &Key) -> Option<u32> {
@@ -31,14 +34,23 @@ pub fn keysym(key: &Key) -> Option<u32> {
     }
 }
 
-/// The Unicode keysym for one character.
+/// The text a logical key types by itself.
 ///
-/// `utf32_to_keysym` returns `NoSymbol` for a code point XKB cannot encode
-/// (noncharacters and the planes outside Unicode), which is refused rather
-/// than sent as zero.
+/// `Some` only for `Key::Character`: that string is what the key means, so an
+/// event whose `text` equals it is an ordinary press, not a commit. Named keys
+/// have no such string; their `text` (Enter's `"\r"`, Space's `" "`) is the
+/// key's own representation and must not become a commit either.
+pub fn own_text(key: &Key) -> Option<&str> {
+    match key {
+        Key::Character(text) => Some(text),
+        _ => None,
+    }
+}
+
+/// The keysym for one character, or `None` for a code point XKB cannot name.
 fn unicode_keysym(character: char) -> Option<u32> {
-    let raw = xkb::utf32_to_keysym(character as u32).raw();
-    (raw != 0).then_some(raw)
+    let keysym = Keysym::from_char(character);
+    (keysym != Keysym::NoSymbol).then(|| keysym.raw())
 }
 
 /// The XKB keysym for a named key.
@@ -49,94 +61,60 @@ fn unicode_keysym(character: char) -> Option<u32> {
 /// (`Fn`, media keys, the IME-only names) fall back to their text or are
 /// dropped.
 fn named_keysym(key: NamedKey) -> Option<u32> {
-    // XKB keysym constants, with the names they carry in keysymdef.h.
-    const BACKSPACE: u32 = 0xff08;
-    const TAB: u32 = 0xff09;
-    const CLEAR: u32 = 0xff0b;
-    const RETURN: u32 = 0xff0d;
-    const PAUSE: u32 = 0xff13;
-    const SCROLL_LOCK: u32 = 0xff14;
-    const ESCAPE: u32 = 0xff1b;
-    const HOME: u32 = 0xff50;
-    const LEFT: u32 = 0xff51;
-    const UP: u32 = 0xff52;
-    const RIGHT: u32 = 0xff53;
-    const DOWN: u32 = 0xff54;
-    const PAGE_UP: u32 = 0xff55;
-    const PAGE_DOWN: u32 = 0xff56;
-    const END: u32 = 0xff57;
-    const PRINT: u32 = 0xff61;
-    const INSERT: u32 = 0xff63;
-    const MENU: u32 = 0xff67;
-    const NUM_LOCK: u32 = 0xff7f;
-    const F1: u32 = 0xffbe;
-    const F12: u32 = 0xffc9;
-    const F13: u32 = 0xffca;
-    const F24: u32 = 0xffd5;
-    const SHIFT_L: u32 = 0xffe1;
-    const CONTROL_L: u32 = 0xffe3;
-    const CAPS_LOCK: u32 = 0xffe5;
-    const META_L: u32 = 0xffe7;
-    const ALT_L: u32 = 0xffe9;
-    const SUPER_L: u32 = 0xffeb;
-    const HYPER_L: u32 = 0xffed;
-    const DELETE: u32 = 0xffff;
-    const ISO_LEVEL3_SHIFT: u32 = 0xfe03;
-
     Some(match key {
-        NamedKey::Enter => RETURN,
-        NamedKey::Tab => TAB,
-        NamedKey::Space => 0x20,
-        NamedKey::Backspace => BACKSPACE,
-        NamedKey::Escape => ESCAPE,
-        NamedKey::Delete => DELETE,
-        NamedKey::Insert => INSERT,
-        NamedKey::Home => HOME,
-        NamedKey::End => END,
-        NamedKey::PageUp => PAGE_UP,
-        NamedKey::PageDown => PAGE_DOWN,
-        NamedKey::ArrowLeft => LEFT,
-        NamedKey::ArrowUp => UP,
-        NamedKey::ArrowRight => RIGHT,
-        NamedKey::ArrowDown => DOWN,
-        NamedKey::Shift => SHIFT_L,
-        NamedKey::Control => CONTROL_L,
-        NamedKey::Alt => ALT_L,
-        NamedKey::AltGraph => ISO_LEVEL3_SHIFT,
-        NamedKey::Super => SUPER_L,
-        NamedKey::Meta => META_L,
-        NamedKey::Hyper => HYPER_L,
-        NamedKey::CapsLock => CAPS_LOCK,
-        NamedKey::NumLock => NUM_LOCK,
-        NamedKey::ScrollLock => SCROLL_LOCK,
-        NamedKey::PrintScreen => PRINT,
-        NamedKey::Pause => PAUSE,
-        NamedKey::Clear => CLEAR,
-        NamedKey::ContextMenu => MENU,
-        NamedKey::F1 => F1,
-        NamedKey::F2 => F1 + 1,
-        NamedKey::F3 => F1 + 2,
-        NamedKey::F4 => F1 + 3,
-        NamedKey::F5 => F1 + 4,
-        NamedKey::F6 => F1 + 5,
-        NamedKey::F7 => F1 + 6,
-        NamedKey::F8 => F1 + 7,
-        NamedKey::F9 => F1 + 8,
-        NamedKey::F10 => F1 + 9,
-        NamedKey::F11 => F1 + 10,
-        NamedKey::F12 => F12,
-        NamedKey::F13 => F13,
-        NamedKey::F14 => F13 + 1,
-        NamedKey::F15 => F13 + 2,
-        NamedKey::F16 => F13 + 3,
-        NamedKey::F17 => F13 + 4,
-        NamedKey::F18 => F13 + 5,
-        NamedKey::F19 => F13 + 6,
-        NamedKey::F20 => F13 + 7,
-        NamedKey::F21 => F13 + 8,
-        NamedKey::F22 => F13 + 9,
-        NamedKey::F23 => F13 + 10,
-        NamedKey::F24 => F24,
+        NamedKey::Enter => key::Return,
+        NamedKey::Tab => key::Tab,
+        NamedKey::Space => key::space,
+        NamedKey::Backspace => key::BackSpace,
+        NamedKey::Escape => key::Escape,
+        NamedKey::Delete => key::Delete,
+        NamedKey::Insert => key::Insert,
+        NamedKey::Home => key::Home,
+        NamedKey::End => key::End,
+        NamedKey::PageUp => key::Prior,
+        NamedKey::PageDown => key::Next,
+        NamedKey::ArrowLeft => key::Left,
+        NamedKey::ArrowUp => key::Up,
+        NamedKey::ArrowRight => key::Right,
+        NamedKey::ArrowDown => key::Down,
+        NamedKey::Shift => key::Shift_L,
+        NamedKey::Control => key::Control_L,
+        NamedKey::Alt => key::Alt_L,
+        NamedKey::AltGraph => key::ISO_Level3_Shift,
+        NamedKey::Super => key::Super_L,
+        NamedKey::Meta => key::Meta_L,
+        NamedKey::Hyper => key::Hyper_L,
+        NamedKey::CapsLock => key::Caps_Lock,
+        NamedKey::NumLock => key::Num_Lock,
+        NamedKey::ScrollLock => key::Scroll_Lock,
+        NamedKey::PrintScreen => key::Print,
+        NamedKey::Pause => key::Pause,
+        NamedKey::Clear => key::Clear,
+        NamedKey::ContextMenu => key::Menu,
+        NamedKey::F1 => key::F1,
+        NamedKey::F2 => key::F1 + 1,
+        NamedKey::F3 => key::F1 + 2,
+        NamedKey::F4 => key::F1 + 3,
+        NamedKey::F5 => key::F1 + 4,
+        NamedKey::F6 => key::F1 + 5,
+        NamedKey::F7 => key::F1 + 6,
+        NamedKey::F8 => key::F1 + 7,
+        NamedKey::F9 => key::F1 + 8,
+        NamedKey::F10 => key::F1 + 9,
+        NamedKey::F11 => key::F1 + 10,
+        NamedKey::F12 => key::F12,
+        NamedKey::F13 => key::F13,
+        NamedKey::F14 => key::F13 + 1,
+        NamedKey::F15 => key::F13 + 2,
+        NamedKey::F16 => key::F13 + 3,
+        NamedKey::F17 => key::F13 + 4,
+        NamedKey::F18 => key::F13 + 5,
+        NamedKey::F19 => key::F13 + 6,
+        NamedKey::F20 => key::F13 + 7,
+        NamedKey::F21 => key::F13 + 8,
+        NamedKey::F22 => key::F13 + 9,
+        NamedKey::F23 => key::F13 + 10,
+        NamedKey::F24 => key::F24,
         _ => return None,
     })
 }

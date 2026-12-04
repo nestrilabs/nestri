@@ -65,6 +65,7 @@ pub fn usage(physical: PhysicalKey) -> Option<u16> {
         KeyCode::BracketLeft => 0x2f,
         KeyCode::BracketRight => 0x30,
         KeyCode::Backslash => 0x31,
+        KeyCode::IntlBackslash => 0x64,
         KeyCode::Semicolon => 0x33,
         KeyCode::Quote => 0x34,
         KeyCode::Backquote => 0x35,
@@ -129,6 +130,7 @@ pub fn usage(physical: PhysicalKey) -> Option<u16> {
         KeyCode::Numpad9 => 0x61,
         KeyCode::Numpad0 => 0x62,
         KeyCode::NumpadDecimal => 0x63,
+        KeyCode::NumpadEqual => 0x67,
 
         KeyCode::ContextMenu => 0x65,
 

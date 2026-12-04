@@ -57,10 +57,9 @@ ash = { git = "https://github.com/ash-rs/ash", rev = "f4c2ca3e4f6b998d5254ad101a
 pf-ash = { package = "pixelforge-ash", version = "0.38.1", features = ["loaded"] }
 raw-window-handle = { version = "0.6", features = ["std"] }
 winit = "0.30"
-# Keysym resolution for the client's logical input mode. Already in the tree
-# through winit, so this pins the version that is resolved rather than
-# introducing a second copy.
-xkbcommon = "0.8"
+# Keysym resolution for the client's logical input mode. Pure Rust, so the
+# client links no system libxkbcommon and builds on macOS and Windows too.
+xkeysym = "0.2"
 gilrs = "0.11"
 bytemuck = "1.25"
 png = "0.18"

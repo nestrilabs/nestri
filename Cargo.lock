@@ -3170,7 +3170,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "winit",
- "xkbcommon",
+ "xkeysym",
 ]
 
 [[package]]

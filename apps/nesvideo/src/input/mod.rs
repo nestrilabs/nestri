@@ -21,7 +21,7 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 
 use nesprotocol::v4::input::{
     INPUT_MODIFIER_ALT, INPUT_MODIFIER_CAPS, INPUT_MODIFIER_CTRL, INPUT_MODIFIER_LOGO,
-    INPUT_MODIFIER_NUM, INPUT_MODIFIER_SHIFT, InputMode,
+    INPUT_MODIFIER_NUM, INPUT_MODIFIER_SHIFT, InputMode, KeyAction,
 };
 
 /// Which field of a key event the host should act on.
@@ -59,15 +59,21 @@ pub struct MappedKey {
     pub usage: u16,
     /// Shift/ctrl/alt/logo/caps/num, as the wire mask.
     pub modifiers: u16,
-    /// Committed text, when this event produced any.
+    /// Committed text, when this event produced any and it is a commit rather
+    /// than the key's own label or an ordinary physical position.
     ///
-    /// A commit is the event in either mode: the host injects the text rather
-    /// than a key position, so an IME or dead-key result reaches the game even
-    /// when there is no keysym for it.
+    /// A commit is the event: the host injects the text instead of a key
+    /// position, so an IME or dead-key result reaches the game even when there
+    /// is no keysym for it. Physical mode carries text only when the event has
+    /// no HID usage (a commit with no position); an ordinary physical letter
+    /// never carries text, or it would become a tap instead of a held key. In
+    /// logical mode text is carried only when it differs from the key's own
+    /// character or the key has no resolvable keysym, so `A` and Enter stay
+    /// keys rather than becoming text commits.
     pub text: Option<String>,
-    /// Whether the client's repeat timer produced this event. The host runs no
-    /// second repeat clock, so this must survive mapping.
-    pub repeat: bool,
+    /// What the key did, so a release and a repeat survive mapping. The host
+    /// runs no second repeat clock, and a dropped release leaves a key down.
+    pub action: KeyAction,
 }
 
 /// The modifier and lock state carried with every key.
@@ -158,32 +164,44 @@ impl ModifierState {
 /// Resolve one key event for the wire, with no winit event required.
 ///
 /// `mode` decides which field is authoritative, and the other is left zero.
-/// `text` is the event's committed text, carried through as-is: it is what
-/// makes an IME composition or a dead-key result reach the host even when the
-/// key itself has no keysym. A key with neither a resolvable field nor text is
+/// `text` is the event's text, and is kept only when it is a real commit:
+///
+/// - Logical mode keeps it when it differs from the key's own character (a
+///   dead key's composition, or an IME result) or when the key has no
+///   resolvable keysym. An ordinary `A` or Enter is therefore a key, not a
+///   commit.
+/// - Physical mode keeps it only when the key has no HID usage: a commit with
+///   no position. An ordinary physical `W` carries no text, so it stays a held
+///   key and does not depend on the client's layout.
+///
+/// `action` is carried into [`MappedKey::action`] so down, up and repeat all
+/// survive mapping. A key with neither a resolvable field nor a commit is
 /// [`None`] — in physical mode that is an unmapped position, which is dropped
 /// rather than guessed.
-///
-/// `repeat` says the client's repeat timer fired; it is carried into
-/// [`MappedKey::repeat`] so the host can distinguish a held key from a fresh
-/// press.
 pub fn map_parts(
     mode: KeyMode,
     logical: Option<&Key>,
     physical: Option<PhysicalKey>,
     text: Option<&str>,
-    repeat: bool,
+    action: KeyAction,
     state: &mut ModifierState,
 ) -> Option<MappedKey> {
-    let text = text.filter(|text| !text.is_empty()).map(str::to_owned);
+    let text = text.filter(|text| !text.is_empty());
 
     let (symbol, usage) = match mode {
         KeyMode::Logical => (logical.and_then(logical::keysym).unwrap_or(0), 0),
         KeyMode::Physical => (0, physical.and_then(physical::usage).unwrap_or(0)),
     };
 
-    // A text commit stands on its own: the host injects the text, not the key
-    // position, so a composed character survives a key that has no keysym.
+    let text = match mode {
+        KeyMode::Logical => logical_commit(logical, symbol, text),
+        KeyMode::Physical if usage == 0 => text,
+        KeyMode::Physical => None,
+    }
+    .map(str::to_owned);
+
+    // A text commit stands on its own only when there is no position to send:
+    // the host injects the text, not a key.
     if symbol == 0 && usage == 0 && text.is_none() {
         return None;
     }
@@ -194,8 +212,29 @@ pub fn map_parts(
         usage,
         modifiers: state.modifiers(),
         text,
-        repeat,
+        action,
     })
+}
+
+/// Whether a logical event's text is a commit rather than the key's own label.
+///
+/// A key with no keysym (dead, unidentified) can only be expressed by its text,
+/// so that text is the commit. A character key whose text is its own character
+/// is an ordinary press. Named keys with a keysym (`Enter`, `Tab`, arrows) have
+/// no own character and never commit their textual equivalent.
+fn logical_commit<'a>(
+    logical: Option<&Key>,
+    symbol: u32,
+    text: Option<&'a str>,
+) -> Option<&'a str> {
+    let text = text?;
+    if symbol == 0 {
+        return Some(text);
+    }
+    match logical.and_then(logical::own_text) {
+        Some(own) if own != text => Some(text),
+        _ => None,
+    }
 }
 
 /// Adapt a real key event and resolve it for the wire.
@@ -203,17 +242,23 @@ pub fn map_parts(
 /// The lock keys are noted first so the event that toggles Caps or Num already
 /// carries the new lock bit. Everything else is [`map_parts`].
 pub fn map_key(event: &KeyEvent, mode: KeyMode, state: &mut ModifierState) -> Option<MappedKey> {
-    state.note_key(
-        Some(event.physical_key),
-        event.state == ElementState::Pressed,
-        event.repeat,
-    );
+    let pressed = event.state == ElementState::Pressed;
+    state.note_key(Some(event.physical_key), pressed, event.repeat);
+
+    let action = if !pressed {
+        KeyAction::Up
+    } else if event.repeat {
+        KeyAction::Repeat
+    } else {
+        KeyAction::Down
+    };
+
     map_parts(
         mode,
         Some(&event.logical_key),
         Some(event.physical_key),
         event.text.as_deref(),
-        event.repeat,
+        action,
         state,
     )
 }
@@ -234,7 +279,7 @@ pub fn map_ime(event: &Ime) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use winit::keyboard::NamedKey;
+    use winit::keyboard::{NamedKey, NativeKey, NativeKeyCode};
 
     fn character(text: &str) -> Key {
         Key::Character(text.into())
@@ -250,7 +295,7 @@ mod tests {
             Some(&key),
             Some(PhysicalKey::Code(KeyCode::KeyA)),
             Some("a"),
-            false,
+            KeyAction::Down,
             &mut state,
         )
         .expect("a character key is mapped");
@@ -258,7 +303,8 @@ mod tests {
         assert_eq!(mapped.mode, KeyMode::Logical);
         assert_eq!(mapped.symbol, 'a' as u32);
         assert_eq!(mapped.usage, 0, "logical mode carries no HID usage");
-        assert_eq!(mapped.text.as_deref(), Some("a"));
+        assert_eq!(mapped.text, None, "the key's own character is not a commit");
+        assert_eq!(mapped.action, KeyAction::Down);
     }
 
     #[test]
@@ -271,7 +317,7 @@ mod tests {
             Some(&key),
             Some(PhysicalKey::Code(KeyCode::KeyE)),
             Some("日"),
-            false,
+            KeyAction::Down,
             &mut state,
         )
         .expect("a character with no legacy keysym is mapped");
@@ -292,7 +338,7 @@ mod tests {
             Some(&up),
             Some(PhysicalKey::Code(KeyCode::ArrowUp)),
             None,
-            false,
+            KeyAction::Down,
             &mut state,
         )
         .expect("an arrow key is mapped");
@@ -310,7 +356,7 @@ mod tests {
             Some(&key),
             Some(PhysicalKey::Code(KeyCode::KeyA)),
             None,
-            false,
+            KeyAction::Down,
             &mut state,
         )
         .expect("a physical key is mapped");
@@ -325,11 +371,22 @@ mod tests {
             Some(&up),
             Some(PhysicalKey::Code(KeyCode::ArrowUp)),
             None,
-            false,
+            KeyAction::Down,
             &mut state,
         )
         .expect("a physical arrow key is mapped");
         assert_eq!(mapped.usage, 0x52, "USB HID usage Keyboard Up Arrow");
+
+        // The two extra positions nescope maps; without them a European
+        // keyboard's key or the keypad's equals is silently dropped.
+        assert_eq!(
+            physical::usage(PhysicalKey::Code(KeyCode::IntlBackslash)),
+            Some(0x64)
+        );
+        assert_eq!(
+            physical::usage(PhysicalKey::Code(KeyCode::NumpadEqual)),
+            Some(0x67)
+        );
     }
 
     #[test]
@@ -366,7 +423,7 @@ mod tests {
             Some(&key),
             Some(PhysicalKey::Code(KeyCode::KeyA)),
             Some("A"),
-            false,
+            KeyAction::Down,
             &mut state,
         )
         .expect("a shifted key is mapped");
@@ -399,7 +456,7 @@ mod tests {
             Some(&dead),
             Some(PhysicalKey::Code(KeyCode::Quote)),
             None,
-            false,
+            KeyAction::Down,
             &mut state,
         );
         assert!(unmapped.is_none(), "a dead key alone commits nothing");
@@ -410,7 +467,7 @@ mod tests {
             Some(&dead),
             Some(PhysicalKey::Code(KeyCode::Quote)),
             None,
-            false,
+            KeyAction::Down,
             &mut state,
         );
         assert!(unmapped.is_none());
@@ -427,11 +484,154 @@ mod tests {
                 Some(&key),
                 Some(PhysicalKey::Code(KeyCode::F25)),
                 None,
-                false,
+                KeyAction::Down,
                 &mut state,
             )
             .is_none(),
             "a key with no HID usage is dropped, not guessed"
         );
+    }
+
+    #[test]
+    fn a_logical_letter_is_not_a_text_commit() {
+        let mut state = ModifierState::default();
+        let a = character("A");
+
+        let mapped = map_parts(
+            KeyMode::Logical,
+            Some(&a),
+            Some(PhysicalKey::Code(KeyCode::KeyA)),
+            Some("A"),
+            KeyAction::Down,
+            &mut state,
+        )
+        .expect("a shifted letter is mapped");
+
+        assert_eq!(mapped.symbol, 'A' as u32);
+        assert_eq!(mapped.text, None, "an ordinary letter stays a key");
+
+        let enter = Key::Named(NamedKey::Enter);
+        let mapped = map_parts(
+            KeyMode::Logical,
+            Some(&enter),
+            Some(PhysicalKey::Code(KeyCode::Enter)),
+            Some("\r"),
+            KeyAction::Down,
+            &mut state,
+        )
+        .expect("Enter is mapped");
+
+        assert_eq!(mapped.symbol, 0xff0d);
+        assert_eq!(
+            mapped.text, None,
+            "Enter's textual equivalent is the key, not a commit"
+        );
+    }
+
+    #[test]
+    fn a_logical_composition_is_a_text_commit() {
+        let mut state = ModifierState::default();
+        let key = character("e");
+
+        let mapped = map_parts(
+            KeyMode::Logical,
+            Some(&key),
+            Some(PhysicalKey::Code(KeyCode::KeyE)),
+            Some("é"),
+            KeyAction::Down,
+            &mut state,
+        )
+        .expect("a composed character is mapped");
+
+        assert_eq!(mapped.symbol, 'e' as u32);
+        assert_eq!(
+            mapped.text.as_deref(),
+            Some("é"),
+            "text that differs from the key's own character is a commit"
+        );
+    }
+
+    #[test]
+    fn a_physical_letter_is_not_a_text_commit() {
+        let mut state = ModifierState::default();
+        let w = character("w");
+
+        let mapped = map_parts(
+            KeyMode::Physical,
+            Some(&w),
+            Some(PhysicalKey::Code(KeyCode::KeyW)),
+            Some("w"),
+            KeyAction::Down,
+            &mut state,
+        )
+        .expect("a physical letter is mapped");
+
+        assert_eq!(mapped.usage, 0x1a, "USB HID usage Keyboard W");
+        assert_eq!(
+            mapped.text, None,
+            "a physical letter must stay a held key, not become a tap"
+        );
+
+        // A commit with no position still survives: there is nothing to hold.
+        let unidentified = Key::Unidentified(NativeKey::Unidentified);
+        let mapped = map_parts(
+            KeyMode::Physical,
+            Some(&unidentified),
+            Some(PhysicalKey::Unidentified(NativeKeyCode::Unidentified)),
+            Some("日"),
+            KeyAction::Down,
+            &mut state,
+        )
+        .expect("a commit with no position is text");
+
+        assert_eq!(mapped.usage, 0);
+        assert_eq!(mapped.text.as_deref(), Some("日"));
+    }
+
+    #[test]
+    fn a_logical_unidentified_key_does_not_fall_back_to_its_position() {
+        let mut state = ModifierState::default();
+        let key = Key::Unidentified(NativeKey::Unidentified);
+
+        assert!(
+            map_parts(
+                KeyMode::Logical,
+                Some(&key),
+                Some(PhysicalKey::Code(KeyCode::KeyA)),
+                None,
+                KeyAction::Down,
+                &mut state,
+            )
+            .is_none(),
+            "logical mode must not guess from the HID position"
+        );
+    }
+
+    #[test]
+    fn an_action_survives_mapping() {
+        let mut state = ModifierState::default();
+        let key = character("a");
+
+        let mapped = map_parts(
+            KeyMode::Logical,
+            Some(&key),
+            Some(PhysicalKey::Code(KeyCode::KeyA)),
+            None,
+            KeyAction::Up,
+            &mut state,
+        )
+        .expect("a release is mapped");
+        assert_eq!(mapped.action, KeyAction::Up);
+
+        let mapped = map_parts(
+            KeyMode::Logical,
+            Some(&key),
+            Some(PhysicalKey::Code(KeyCode::KeyA)),
+            None,
+            KeyAction::Repeat,
+            &mut state,
+        )
+        .expect("a repeat is mapped");
+        assert_eq!(mapped.action, KeyAction::Repeat);
     }
 }
