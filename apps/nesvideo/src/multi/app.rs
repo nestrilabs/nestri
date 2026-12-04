@@ -19,8 +19,9 @@
 //! rectangle, and focus is a marker on one window. [`MultiWindowApp`] binds the
 //! real [`Presenter`] into it.
 //!
-//! `main` does not choose this app yet; Plan 3A Task 10 does. Until then the
-//! single-window [`crate::NestriApp`] path is untouched.
+//! `main` chooses between this app and the single-window [`crate::NestriApp`]
+//! from the CLI selection: `--all` and `--windows` present a plan, while
+//! `--window` and no flag keep the single-window path.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -139,6 +140,23 @@ impl CatalogMode {
             Self::Only(selected) => selected.contains(&window),
         }
     }
+}
+
+/// One event from the follow-up catalog connection to the running app.
+///
+/// The catalog connection is spawned on the app's runtime and reaches the
+/// event loop through its proxy. `Update` is a catalog change to apply.
+/// `Lost` and `Closed` are the end of that read: they are recorded, never
+/// applied as a teardown, because a catalog read failing says nothing about
+/// the streaming connection each presenter owns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogEvent {
+    /// A window opened, changed or closed, or the primary hint moved.
+    Update(CatalogUpdate),
+    /// The catalog read failed. The message is why.
+    Lost(String),
+    /// The host closed the catalog connection cleanly.
+    Closed,
 }
 
 /// The planned slots and the presenters bound to them.
@@ -375,6 +393,9 @@ pub struct MultiWindowApp {
     /// `resumed` can be called again after a suspend; windows and presenters
     /// are made once.
     started: bool,
+    /// Why the follow-up catalog connection stopped, if it has. Recorded, not
+    /// acted on: a lost catalog leaves every presenter running.
+    catalog_lost: Option<String>,
 }
 
 impl MultiWindowApp {
@@ -409,6 +430,7 @@ impl MultiWindowApp {
             runtime: tokio::runtime::Handle::current(),
             last_redraw: HashMap::new(),
             started: false,
+            catalog_lost: None,
         }
     }
 
@@ -647,6 +669,40 @@ impl MultiWindowApp {
             self.stop.store(true, Ordering::SeqCst);
             event_loop.exit();
         }
+    }
+
+    /// Apply one event from the follow-up catalog connection.
+    ///
+    /// `Update` is the only event that changes the presenter set: the registry
+    /// is updated without an event loop, then the returned actions are
+    /// realized with one. `Lost` and `Closed` record why the catalog read
+    /// ended and do nothing else -- no presenter is stopped, no slot is
+    /// removed and the app-level stop is untouched, because each presenter's
+    /// stream is its own connection and does not depend on this one.
+    pub fn user_event(&mut self, event_loop: &ActiveEventLoop, event: CatalogEvent) {
+        match event {
+            CatalogEvent::Update(update) => {
+                let actions = self.apply_catalog(update);
+                self.apply_actions(event_loop, actions);
+            }
+            CatalogEvent::Lost(reason) => {
+                tracing::warn!(
+                    reason = %reason,
+                    "the v4 catalog connection was lost; presenters keep running"
+                );
+                self.catalog_lost = Some(reason);
+            }
+            CatalogEvent::Closed => {
+                let reason = "the v4 host closed the catalog connection".to_owned();
+                tracing::info!("{reason}; presenters keep running");
+                self.catalog_lost = Some(reason);
+            }
+        }
+    }
+
+    /// Why the catalog connection stopped, if it has. `None` while it is live.
+    pub fn catalog_lost(&self) -> Option<&str> {
+        self.catalog_lost.as_deref()
     }
 
     /// Whether presentation still has work: a bound presenter, or a planned or
@@ -927,7 +983,11 @@ fn ensure_unique_specs(specs: &[WindowSpec]) -> Result<()> {
     Ok(())
 }
 
-impl ApplicationHandler for MultiWindowApp {
+impl ApplicationHandler<CatalogEvent> for MultiWindowApp {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: CatalogEvent) {
+        MultiWindowApp::user_event(self, event_loop, event);
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.started {
             return;

@@ -1,9 +1,17 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
 use clap::Parser;
+use nesclient::NestriTicket;
+use nesprotocol::v4::control::WindowInfo;
+use nesprotocol::v4::ids::WindowId;
+
+use nesvideo::multi::{
+    CatalogConnection, CatalogEvent, CatalogMode, MultiConfig, MultiWindowApp, WindowPlan,
+    catalog_profile, plan_windows,
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "nesvideo")]
@@ -175,6 +183,179 @@ struct Args {
     depth: Option<String>,
 }
 
+/// The app this run presents.
+///
+/// `Single` is the existing one-window [`nesvideo::NestriApp`], including its
+/// "host has no primary hint" case; `Multi` is a settled plan for
+/// [`MultiWindowApp`]. The choice is made before any presenter exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum V4Presentation {
+    Single(Option<WindowId>),
+    Multi(WindowPlan),
+}
+
+/// The catalog ids a refusal can offer, for its message.
+fn available_windows(catalog: &[WindowInfo]) -> String {
+    if catalog.is_empty() {
+        "none".to_owned()
+    } else {
+        catalog
+            .iter()
+            .map(|info| info.id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Choose the presentation from the CLI selection and the settled catalog.
+///
+/// Pure: it reads `args` and `catalog` and returns either the choice or the
+/// typed refusal. `--all` and `--windows` build their plan here from the same
+/// settled snapshot `main` already fetched; the presenters do not rediscover
+/// the catalog. `--list-windows` is a read, so it keeps the single-window path
+/// and `main` prints and returns before creating either app.
+fn presentation(args: &Args, catalog: &[WindowInfo]) -> Result<V4Presentation> {
+    if args.list_windows {
+        return Ok(V4Presentation::Single(None));
+    }
+
+    if args.all || args.windows.is_some() {
+        let requested = args.windows.as_deref().unwrap_or(&[]);
+        let plan = plan_windows(catalog, requested, args.all).map_err(|error| {
+            anyhow::anyhow!(
+                "{error}; {} window(s) available: {}",
+                catalog.len(),
+                available_windows(catalog)
+            )
+        })?;
+        // A settled catalog with no entries is not a presentation of nothing:
+        // it is a startup error, the same as before multi-window existed.
+        if plan.windows.is_empty() {
+            bail!("the v4 host's window catalog is empty; there is nothing to present");
+        }
+        return Ok(V4Presentation::Multi(plan));
+    }
+
+    let chosen = nesvideo::v4::choose_window(catalog, args.window);
+    if let Some(requested) = args.window
+        && chosen.is_none()
+    {
+        bail!(
+            "window {requested} is not in the host's catalog; {} window(s) available: {}",
+            catalog.len(),
+            available_windows(catalog)
+        );
+    }
+    Ok(V4Presentation::Single(chosen))
+}
+
+/// Which windows the follow-up catalog may add to this run.
+///
+/// `--all` follows every later open. `--windows` admits only the planned ids,
+/// which are exactly the ids the user named; a later open is not presented.
+/// The mode never changes what an already planned window does.
+fn catalog_mode(args: &Args, plan: &WindowPlan) -> CatalogMode {
+    if args.all {
+        CatalogMode::All
+    } else {
+        CatalogMode::Only(plan.windows.iter().map(|spec| spec.id).collect())
+    }
+}
+
+/// Follow the host's catalog for as long as the multi-window app runs.
+///
+/// One catalog connection, opened with the catalog profile: it selects no
+/// window and reads no media. Every update is forwarded to the event loop. A
+/// failed read sends `Lost`; a clean end sends `Closed`. Neither touches a
+/// presenter or the stop flag: the app records the end and keeps presenting,
+/// because each presenter's stream is a separate connection.
+async fn follow_catalog(
+    ticket: NestriTicket,
+    proxy: winit::event_loop::EventLoopProxy<CatalogEvent>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut connection = tokio::select! {
+        result = CatalogConnection::open(&ticket, catalog_profile()) => match result {
+            Ok(connection) => connection,
+            Err(error) => {
+                let _ = proxy.send_event(CatalogEvent::Lost(format!("{error:#}")));
+                return;
+            }
+        },
+        () = stop_requested(&stop) => return,
+    };
+
+    loop {
+        let next = tokio::select! {
+            result = connection.next() => result,
+            () = stop_requested(&stop) => return,
+        };
+        match next {
+            Ok(Some(update)) => {
+                if proxy.send_event(CatalogEvent::Update(update)).is_err() {
+                    // The event loop is gone; nothing left to update.
+                    return;
+                }
+            }
+            Ok(None) => {
+                let _ = proxy.send_event(CatalogEvent::Closed);
+                return;
+            }
+            Err(error) => {
+                let _ = proxy.send_event(CatalogEvent::Lost(format!("{error:#}")));
+                return;
+            }
+        }
+    }
+}
+
+/// Resolve when the app-level stop flag is set.
+///
+/// The flag is a plain atomic, so this polls it. The interval bounds how long
+/// a blocked catalog read can keep the task alive after the app stops; the
+/// runtime's own drop is the hard stop.
+async fn stop_requested(stop: &Arc<AtomicBool>) {
+    while !stop.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Run the multi-window app with one follow-up catalog connection.
+///
+/// The runtime is built here: the multi-window app is the whole presentation
+/// and returns when its event loop exits. The catalog task is spawned on that
+/// runtime and reaches the event loop through its proxy; `stop` is the same
+/// app-level flag the presenters observe.
+fn run_multi(
+    plan: WindowPlan,
+    mode: CatalogMode,
+    config: MultiConfig,
+    stop: Arc<AtomicBool>,
+    ticket: NestriTicket,
+    codec: nesrecon::VideoCodec,
+    bitrate_kbps: u32,
+) -> Result<()> {
+    tracing::info!(
+        windows = plan.windows.len(),
+        ?codec,
+        bitrate_kbps,
+        "starting multi-window v4 presentation"
+    );
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let _guard = runtime.enter();
+
+    let event_loop = winit::event_loop::EventLoop::<CatalogEvent>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    let mut app = MultiWindowApp::new(plan, config, mode, stop.clone());
+    runtime.spawn(follow_catalog(ticket, proxy, stop));
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
 
@@ -221,6 +402,10 @@ fn main() -> Result<()> {
             bail!("--dump-frames is a v2 file-source measurement and is not supported with --v4");
         }
     }
+
+    // The app-level stop flag. The multi-window branch shares this same flag
+    // with its app and catalog task; the single-window path keeps it as before.
+    let stop_signal = Arc::new(AtomicBool::new(false));
 
     let source = if args.v4 {
         let Some(ticket) = args.ticket.as_deref() else {
@@ -274,101 +459,79 @@ fn main() -> Result<()> {
             return Ok(());
         }
 
-        // `--windows` and `--all` name a set of catalog entries. Planning the
-        // set is this slice's whole job: the presenters that open those
-        // windows arrive separately. Until they do, refuse rather than fall
-        // through to `--window`'s single choice, which would silently present
-        // one window out of the set that was asked for.
-        if args.all || args.windows.is_some() {
-            let requested = args.windows.as_deref().unwrap_or(&[]);
-            let plan = nesvideo::multi::plan::plan_windows(catalog, requested, args.all).map_err(
-                |error| {
-                    let ids = if catalog.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        catalog
-                            .iter()
-                            .map(|info| info.id.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    };
-                    anyhow::anyhow!("{error}; {} window(s) available: {ids}", catalog.len())
-                },
-            )?;
-            if plan.windows.is_empty() {
-                bail!("the v4 host's window catalog is empty; there is nothing to present");
-            }
-            let planned = plan
-                .windows
-                .iter()
-                .map(|spec| format!("{} ({}x{})", spec.id, spec.width, spec.height))
-                .collect::<Vec<_>>()
-                .join(", ");
-            bail!(
-                "planned {} v4 window(s): {planned}; multi-window presentation is not \
-                 available in this build — use --window <ID> for one window",
-                plan.windows.len()
-            );
-        }
-
-        let chosen = nesvideo::v4::choose_window(catalog, args.window);
-        if let Some(requested) = args.window
-            && chosen.is_none()
-        {
-            let ids = if catalog.is_empty() {
-                "none".to_owned()
-            } else {
-                catalog
+        let selection = presentation(&args, catalog)?;
+        match selection {
+            V4Presentation::Multi(plan) => {
+                let mode = catalog_mode(&args, &plan);
+                let planned = plan
+                    .windows
                     .iter()
-                    .map(|info| info.id.to_string())
+                    .map(|spec| format!("{} ({}x{})", spec.id, spec.width, spec.height))
                     .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            bail!(
-                "window {requested} is not in the host's catalog; {} window(s) available: {ids}",
-                catalog.len()
-            );
-        }
-        match chosen {
-            Some(window) => {
-                let info = catalog
-                    .iter()
-                    .find(|info| info.id == window)
-                    .expect("choose_window returned a catalogued id");
+                    .join(", ");
                 tracing::info!(
-                    window,
-                    width = info.width,
-                    height = info.height,
-                    title = %info.title,
-                    "v4 window selected from the host catalog"
+                    windows = plan.windows.len(),
+                    planned = %planned,
+                    "multi-window v4 presentation selected"
+                );
+                let config = MultiConfig {
+                    ticket: ticket.clone(),
+                    codec,
+                    bitrate_kbps,
+                };
+                return run_multi(
+                    plan,
+                    mode,
+                    config,
+                    stop_signal.clone(),
+                    ticket,
+                    codec,
+                    bitrate_kbps,
                 );
             }
-            None if catalog.is_empty() => {
-                tracing::warn!(
-                    "the v4 host's window catalog is empty; the window will stay open without a subscription"
-                );
-            }
-            None => {
-                tracing::warn!(
-                    "the v4 host's catalog has no primary window; pass --window to select one; the window will stay open without a subscription"
-                );
+            V4Presentation::Single(chosen) => {
+                match chosen {
+                    Some(window) => {
+                        let info = catalog
+                            .iter()
+                            .find(|info| info.id == window)
+                            .expect("choose_window returned a catalogued id");
+                        tracing::info!(
+                            window,
+                            width = info.width,
+                            height = info.height,
+                            title = %info.title,
+                            "v4 window selected from the host catalog"
+                        );
+                    }
+                    None if catalog.is_empty() => {
+                        tracing::warn!(
+                            "the v4 host's window catalog is empty; the window will stay open without a subscription"
+                        );
+                    }
+                    None => {
+                        tracing::warn!(
+                            "the v4 host's catalog has no primary window; pass --window to select one; the window will stay open without a subscription"
+                        );
+                    }
+                }
+                let window_size = chosen.and_then(|window| {
+                    catalog
+                        .iter()
+                        .find(|info| info.id == window)
+                        .map(|info| (info.width, info.height))
+                });
+
+                nesvideo::Source::V4(nesvideo::v4::V4SessionConfig {
+                    ticket,
+                    codec,
+                    bitrate_kbps,
+                    window: chosen,
+                    window_explicit: args.window.is_some(),
+                    window_size,
+                })
             }
         }
-        let window_size = chosen.and_then(|window| {
-            catalog
-                .iter()
-                .find(|info| info.id == window)
-                .map(|info| (info.width, info.height))
-        });
-
-        nesvideo::Source::V4(nesvideo::v4::V4SessionConfig {
-            ticket,
-            codec,
-            bitrate_kbps,
-            window: chosen,
-            window_explicit: args.window.is_some(),
-            window_size,
-        })
     } else {
         match (args.ticket, args.from_file) {
             (Some(t), None) => match nesclient::NestriTicket::decode(&t) {
@@ -422,8 +585,6 @@ fn main() -> Result<()> {
             Some((w.trim().parse::<u32>()?, h.trim().parse::<u32>()?))
         }
     };
-
-    let stop_signal = Arc::new(AtomicBool::new(false));
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -489,8 +650,131 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Args;
+    use super::{Args, V4Presentation, catalog_mode, presentation};
     use clap::Parser;
+    use nesprotocol::v4::control::{CaptureSources, WindowInfo, WindowRole};
+    use nesprotocol::v4::ids::WindowId;
+    use nesvideo::multi::{CatalogMode, WindowSpec};
+
+    fn parsed(argv: &[&str]) -> Args {
+        Args::try_parse_from(argv).expect("the arguments parse")
+    }
+
+    fn entry(id: WindowId, width: u32, height: u32, primary: bool) -> WindowInfo {
+        WindowInfo {
+            id,
+            title: format!("window {id}"),
+            app_id: None,
+            role: WindowRole::Regular,
+            width,
+            height,
+            focused: false,
+            fullscreen: false,
+            primary,
+            sources: CaptureSources::COMPOSITOR,
+            has_overlays: false,
+        }
+    }
+
+    fn catalog() -> Vec<WindowInfo> {
+        vec![
+            entry(1, 1280, 720, false),
+            entry(2, 1920, 1080, true),
+            entry(3, 800, 600, false),
+        ]
+    }
+
+    fn spec(id: WindowId, width: u32, height: u32) -> WindowSpec {
+        WindowSpec { id, width, height }
+    }
+
+    /// No selection flag keeps the single-window app: the host's primary hint
+    /// is chosen exactly as it was before multi-window presentation existed.
+    #[test]
+    fn no_multi_flags_keeps_the_single_window_app() {
+        let args = parsed(&["nesvideo", "--v4"]);
+        assert_eq!(
+            presentation(&args, &catalog()).expect("the catalog is presentable"),
+            V4Presentation::Single(Some(2)),
+            "no flag presents the host's primary window in the single-window app"
+        );
+
+        let explicit = parsed(&["nesvideo", "--v4", "--window", "3"]);
+        assert_eq!(
+            presentation(&explicit, &catalog()).expect("window 3 is catalogued"),
+            V4Presentation::Single(Some(3)),
+            "--window also keeps the single-window app"
+        );
+    }
+
+    /// `--all` is the multi-window app with every catalog window, in catalog
+    /// order, and it admits later catalog opens.
+    #[test]
+    fn all_selects_the_multi_window_app() {
+        let args = parsed(&["nesvideo", "--v4", "--all"]);
+        let plan = match presentation(&args, &catalog()).expect("the catalog is presentable") {
+            V4Presentation::Multi(plan) => plan,
+            other => panic!("--all must select the multi-window app, got {other:?}"),
+        };
+
+        assert_eq!(
+            plan.windows,
+            vec![spec(1, 1280, 720), spec(2, 1920, 1080), spec(3, 800, 600),],
+            "--all presents the whole catalog in the host's order"
+        );
+        assert_eq!(
+            catalog_mode(&args, &plan),
+            CatalogMode::All,
+            "--all follows windows the host opens later"
+        );
+    }
+
+    /// `--windows` is the multi-window app with exactly the named windows, in
+    /// the user's order, and it admits no later catalog opens.
+    #[test]
+    fn an_explicit_window_list_selects_the_multi_window_app() {
+        let args = parsed(&["nesvideo", "--v4", "--windows", "3,1"]);
+        let plan = match presentation(&args, &catalog()).expect("both windows are catalogued") {
+            V4Presentation::Multi(plan) => plan,
+            other => panic!("--windows must select the multi-window app, got {other:?}"),
+        };
+
+        assert_eq!(
+            plan.windows,
+            vec![spec(3, 800, 600), spec(1, 1280, 720)],
+            "the user's order is kept"
+        );
+        assert_eq!(
+            catalog_mode(&args, &plan),
+            CatalogMode::Only([3, 1].into_iter().collect()),
+            "--windows admits only the ids it named"
+        );
+    }
+
+    /// `--list-windows` is a read, not a presentation: it stays on the
+    /// single-window path, and `main` prints and returns before any main
+    /// window or presenter is created.
+    #[test]
+    fn list_windows_does_not_start_a_presenter() {
+        let args = parsed(&["nesvideo", "--v4", "--list-windows"]);
+        assert_eq!(
+            presentation(&args, &catalog()).expect("the catalog is presentable"),
+            V4Presentation::Single(None),
+            "--list-windows never plans a window set"
+        );
+    }
+
+    /// A multi-window request with no settled catalog is a startup error, not
+    /// an empty presentation: `--all` has nothing to plan and must refuse.
+    #[test]
+    fn a_multi_window_request_with_no_catalog_is_a_startup_error() {
+        let args = parsed(&["nesvideo", "--v4", "--all"]);
+        let error = presentation(&args, &[]).expect_err("an empty catalog presents nothing");
+        assert!(
+            error.to_string().contains("catalog is empty"),
+            "the refusal names the empty catalog: {error}"
+        );
+    }
 
     /// `--windows`, `--all`, `--window` and `--list-windows` name one
     /// selection each; clap refuses a combination before any connection is
