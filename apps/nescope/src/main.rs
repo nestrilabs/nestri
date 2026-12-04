@@ -81,7 +81,6 @@ mod window_export;
 mod window_ipc;
 mod xwm;
 
-use crate::input::{decode_wire_event, process_input};
 use crate::window_ipc::{CatalogPublisher, WindowIpcClient, service_window_ipc};
 use state::{CalloopData, ClientState, NescopeState};
 
@@ -550,9 +549,7 @@ fn main() {
             }
             loop_handle
                 .insert_source(source, move |payload, _, data| {
-                    if let Some(event) = decode_wire_event(&payload) {
-                        process_input(event, &mut data.state);
-                    }
+                    input_ipc::dispatch_frame(&payload, &mut data.state);
                 })
                 .expect("Failed to register input IPC source");
         }

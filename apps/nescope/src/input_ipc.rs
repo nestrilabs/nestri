@@ -4,6 +4,25 @@ use std::os::unix::net::UnixStream;
 
 use calloop::{EventSource, Interest, Mode, Poll, PostAction, Readiness, Token, TokenFactory};
 
+use crate::input::{IpcFrame, decode_ipc_frame, process_input, process_targeted_input};
+use crate::state::NescopeState;
+
+/// Decode and apply one length-delimited payload from the input IPC.
+///
+/// A v4 targeted frame focuses and injects into its window; an older frame
+/// keeps its seat-wide meaning. A frame this build cannot decode is dropped
+/// with a trace, never applied half-way.
+pub fn dispatch_frame(payload: &[u8], state: &mut NescopeState) {
+    match decode_ipc_frame(payload) {
+        Some(IpcFrame::Targeted(targeted)) => process_targeted_input(targeted, state),
+        Some(IpcFrame::Legacy(event)) => process_input(event, state),
+        None => tracing::trace!(
+            len = payload.len(),
+            "dropping an input IPC frame this build cannot decode"
+        ),
+    }
+}
+
 pub struct InputIpcSource {
     stream: UnixStream,
     buf: Vec<u8>,
