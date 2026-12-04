@@ -725,11 +725,19 @@ pub fn focus_window(state: &mut NescopeState, window: WindowId) -> bool {
 /// land on whatever happens to hold focus. A release is different. The seat may
 /// already hold the press, and the window can vanish between the press and its
 /// release; refusing the release would leave a key or button down on the host
-/// until a later timeout. So a key-up or button-up is injected with no focus
-/// target at all, and the window is only needed for the events that acquire or
-/// move state.
+/// until a later timeout.
+///
+/// A key release for a target that still exists focuses it first, so the up
+/// lands on the surface that received the press rather than on whichever window
+/// happens to be focused. A vanished target has no surface left; its release is
+/// necessarily seat-wide, which is the only way to lift the key at all.
 pub fn process_targeted_input(targeted: TargetedInput, state: &mut NescopeState) {
     if is_release(&targeted.event) {
+        if is_key_release(&targeted.event) {
+            // `false` means the window vanished after the press; the release
+            // falls back to the seat's current focus below.
+            focus_window(state, targeted.window);
+        }
         inject_targeted_release(targeted.event, state);
         return;
     }
@@ -775,6 +783,14 @@ fn is_release(event: &InputEvent) -> bool {
                 kind: PointerKind::ButtonUp,
                 ..
             }
+    )
+}
+
+/// Whether a release is a keyboard event that can focus a target.
+fn is_key_release(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::KeySym { pressed: false, .. } | InputEvent::KeyCode { pressed: false, .. }
     )
 }
 
@@ -2080,6 +2096,53 @@ mod tests {
                 .current_focus()
                 .is_none(),
             "injecting the release did not focus anything"
+        );
+    }
+
+    #[test]
+    fn a_release_for_a_live_target_focuses_it_first() {
+        let (mut display, mut state) = headless();
+        let _harness = mapped_window(&mut display, &mut state);
+        let window = state
+            .space
+            .elements()
+            .next()
+            .cloned()
+            .expect("the client's window is mapped");
+
+        probe::take();
+        process_targeted_input(
+            TargetedInput {
+                window: 1,
+                event: InputEvent::KeySym {
+                    keysym: 0x61,
+                    pressed: false,
+                    modifiers: 0,
+                },
+            },
+            &mut state,
+        );
+
+        let observed = probe::take();
+        let focus_at = observed
+            .iter()
+            .position(|event| matches!(event, probe::Event::Focused(focused) if *focused == window))
+            .expect("a live release target is focused");
+        let key_at = observed
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    probe::Event::Key {
+                        keycode: 30,
+                        pressed: false
+                    }
+                )
+            })
+            .expect("the release was injected");
+        assert!(
+            focus_at < key_at,
+            "the up lands on the target that received the press, not another window"
         );
     }
 
