@@ -641,6 +641,28 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
     // subscription, and it is what routes a layer frame to the right window.
     let sources = Arc::new(SourceMap::new());
     let factory = HybridFactory::new(compositor, layer, Arc::clone(&sources));
+    // The input IPC is the v4 path's only keyboard and pointer route: a leased
+    // event is published as one targeted frame and nescope dials this socket
+    // to receive it. The same listener also reads cursor and stats replies from
+    // nescope; nothing on the v4 compositor path consumes those yet, so their
+    // receivers are dropped and the listener's ignored sends stay silent.
+    let (input_sink, _) = tokio::sync::broadcast::channel::<Vec<u8>>(256);
+    let input_listener_sink = input_sink.clone();
+    let input_ipc = args.input_ipc.clone();
+    // The receivers are dropped: with no consumer, the listener's sends fail
+    // and are ignored, instead of an unbounded queue growing for the life of
+    // the host.
+    let (cursor_tx, _) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (input_stats_tx, _) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        ipc_listener::run_input_ipc_listener(
+            input_ipc,
+            input_listener_sink,
+            cursor_tx,
+            input_stats_tx,
+        )
+        .await
+    });
     // A catalog host's window and picture come from the compositor's records.
     // `config.codec_id` is only this constructor's non-zero guard: which codec a
     // window carries is decided per window by the source map and the layer
@@ -657,7 +679,8 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
             fps: 0,
             codec_id,
         },
-    );
+    )
+    .with_input_sink(Some(input_sink));
 
     let (events, events_rx) = tokio::sync::mpsc::channel::<V4Event>(64);
     // The compositor's catalog socket. A missing compositor is not a failure:

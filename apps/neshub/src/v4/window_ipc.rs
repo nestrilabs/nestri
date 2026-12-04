@@ -758,7 +758,10 @@ mod tests {
             .iter()
             .filter_map(|output| match output {
                 V4Output::Control { bytes, .. } => Some(decode(bytes)),
-                V4Output::Video { .. } | V4Output::Close { .. } | V4Output::WindowIpc(_) => None,
+                V4Output::Video { .. }
+                | V4Output::Close { .. }
+                | V4Output::WindowIpc(_)
+                | V4Output::Input(_) => None,
             })
             .collect()
     }

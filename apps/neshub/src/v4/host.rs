@@ -48,7 +48,7 @@ use nesprotocol::v4::wire::{
     encode_control_frame, encode_envelope,
 };
 use nessession::{CapturedFrame, EncodedFrame, HostError, HostInput, HostOutput, HostSession};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use super::capture::UNMAPPED_WINDOW;
 use super::capture_loop::LayerCapture;
@@ -56,6 +56,7 @@ use super::compositor_import::{ImportError, ImportedWindow};
 use super::encoded::{CaptureFormat, EncodedSlot, PreEncodedFactory};
 use super::frame_store::{CompositorFrameStore, StoredFrame};
 use super::hybrid_factory::{SourceEntry, SourceMap};
+use super::input_lease::{InputLeases, InputMessage, LeaseEvent, LeaseOutcome};
 use super::multi_client::{
     CLIENT_CONTROL_QUEUE, CLIENT_MEDIA_FRAMES, ClientHandle, ClientTable, serve_client,
 };
@@ -304,6 +305,97 @@ pub enum V4Output {
     /// subscription for a window ends, and `BufferAck` after the sessions have
     /// finished with an exported frame.
     WindowIpc(WindowIpc),
+    /// One input frame for nescope's input IPC, already targeted at its window.
+    ///
+    /// Only a connection holding the window's lease produces one. The host
+    /// publishes [`TargetedInput::encode`]'s bytes to its input sink before
+    /// returning this record, so the frame reaches nescope even though no
+    /// client connection carries it. The owner does not route it again.
+    Input(TargetedInput),
+}
+
+/// The input IPC's version byte, distinct from v2's unversioned event.
+///
+/// Task 5's nescope decoder reads a frame beginning with this byte as targeted
+/// input; the old `[type][payload]` frame keeps its v2 meaning.
+pub const INPUT_IPC_VERSION: u8 = 1;
+
+/// The targeted-input payload is one keyboard event.
+pub const INPUT_IPC_KIND_KEY: u8 = 0;
+
+/// The targeted-input payload is one pointer event.
+pub const INPUT_IPC_KIND_POINTER: u8 = 1;
+
+/// One input event addressed to the host window it belongs to.
+///
+/// The input IPC is shared by every window, so the frame carries the window
+/// explicitly. Its layout is:
+///
+/// ```text
+/// [version u8 = 1][window u32 LE][kind u8][payload]
+/// ```
+///
+/// `kind` is [`INPUT_IPC_KIND_KEY`] or [`INPUT_IPC_KIND_POINTER`]. A key's
+/// payload is `[mode u8][action u8][symbol u32][usage u16][modifiers u16]`
+/// followed by `[text_present u8]` and, when present, `[len u16][utf8 bytes]`.
+/// A pointer's payload is `[x u32][y u32][kind u8][button u8][amount i32]`.
+///
+/// The window is 32 bits on this IPC, the width nescope's catalog uses; a v4
+/// window id above that cannot be addressed by it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetedInput {
+    /// The host window the event belongs to.
+    pub window: WindowId,
+    /// The event itself.
+    pub event: InputMessage,
+}
+
+impl TargetedInput {
+    /// Encode one frame for nescope's input IPC.
+    pub fn encode(&self) -> Vec<u8> {
+        debug_assert!(
+            self.window <= u64::from(u32::MAX),
+            "the input IPC addresses windows with 32 bits"
+        );
+        let mut bytes = Vec::with_capacity(64);
+        bytes.push(INPUT_IPC_VERSION);
+        bytes.extend_from_slice(&(self.window as u32).to_le_bytes());
+        match &self.event {
+            InputMessage::Key(key) => {
+                bytes.push(INPUT_IPC_KIND_KEY);
+                bytes.push(key.mode.to_byte());
+                bytes.push(key.action.to_byte());
+                bytes.extend_from_slice(&key.symbol.to_le_bytes());
+                bytes.extend_from_slice(&key.usage.to_le_bytes());
+                bytes.extend_from_slice(&key.modifiers.to_le_bytes());
+                match &key.text {
+                    Some(text) => {
+                        bytes.push(1);
+                        // A v4 key commit came off a u16-length TLV, so it
+                        // already fits. Clamp against a hand-built message
+                        // rather than write a length that would desynchronise
+                        // the frame.
+                        let mut len = text.len().min(u16::MAX as usize);
+                        while !text.is_char_boundary(len) {
+                            len -= 1;
+                        }
+                        bytes.extend_from_slice(&(len as u16).to_le_bytes());
+                        bytes.extend_from_slice(&text.as_bytes()[..len]);
+                    }
+                    None => bytes.push(0),
+                }
+            }
+            InputMessage::Pointer(pointer) => {
+                bytes.push(INPUT_IPC_KIND_POINTER);
+                bytes.extend_from_slice(&pointer.x.to_le_bytes());
+                bytes.extend_from_slice(&pointer.y.to_le_bytes());
+                bytes.push(pointer.kind.to_byte());
+                bytes.push(pointer.button);
+                bytes.extend_from_slice(&pointer.amount.to_le_bytes());
+            }
+        }
+        bytes
+    }
 }
 
 /// One host output as the connection it addresses sees it.
@@ -336,9 +428,10 @@ pub enum ClientOutput {
 /// Split one host output into the client it addresses and what that client's
 /// connection should handle.
 ///
-/// `None` only for [`V4Output::WindowIpc`], which belongs to the compositor.
-/// Every client-addressed output is returned, so a router that uses this
-/// cannot silently drop a client's control, media or close. A lone
+/// `None` only for [`V4Output::WindowIpc`], which belongs to the compositor,
+/// and [`V4Output::Input`], which the host already published to nescope's
+/// input IPC. Every client-addressed output is returned, so a router that uses
+/// this cannot silently drop a client's control, media or close. A lone
 /// [`V4Output::Video`] is a one-packet frame; the owner coalesces a frame's
 /// packets into one [`ClientOutput::VideoFrame`] before routing.
 pub fn client_output(output: V4Output) -> Option<(ClientId, ClientOutput)> {
@@ -352,7 +445,7 @@ pub fn client_output(output: V4Output) -> Option<(ClientId, ClientOutput)> {
             code,
             reason,
         } => Some((client, ClientOutput::Close { code, reason })),
-        V4Output::WindowIpc(_) => None,
+        V4Output::WindowIpc(_) | V4Output::Input(_) => None,
     }
 }
 
@@ -521,6 +614,25 @@ pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     /// session has no publisher. Counted so the backstop firing is visible
     /// rather than indistinguishable from a quiet retraction.
     retired_layer_windows: u64,
+    /// The one controller per window, and the keys each connection holds.
+    ///
+    /// The host applies control messages and connection lifecycle to this
+    /// table; the table owns every decision about who may input. The server
+    /// ticks it once a second so its grace, pending and idle timers run even
+    /// when no message arrives.
+    input_leases: InputLeases,
+    /// Where a targeted input frame goes, when an input IPC is listening.
+    ///
+    /// `None` in a host built without one (every test host that does not need
+    /// input, and any future embedding that drives input another way). The
+    /// host still returns [`V4Output::Input`] either way, so the decision is
+    /// observable without a socket.
+    input_sink: Option<broadcast::Sender<Vec<u8>>>,
+    /// The next request id the host will hand a viewer's `ControlRequest`.
+    ///
+    /// One counter for every window, as the protocol requires: a decision
+    /// names only the id, so two pending requests may never share one.
+    next_request_id: u64,
 }
 
 impl V4Host<ImportedWindow> {
@@ -609,6 +721,9 @@ impl V4Host<ImportedWindow> {
             dropped_layer_picture: 0,
             healed_layer_bindings: 0,
             retired_layer_windows: 0,
+            input_leases: InputLeases::new(),
+            input_sink: None,
+            next_request_id: 0,
         }
     }
 }
@@ -682,6 +797,263 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             dropped_layer_picture: 0,
             healed_layer_bindings: 0,
             retired_layer_windows: 0,
+            input_leases: InputLeases::new(),
+            input_sink: None,
+            next_request_id: 0,
+        }
+    }
+
+    /// Give this host the input IPC it publishes targeted frames to.
+    ///
+    /// The sender is the one the input listener subscribed a receiver from. A
+    /// host without one still routes input and returns [`V4Output::Input`];
+    /// only the socket write is skipped.
+    pub fn with_input_sink(mut self, sink: Option<broadcast::Sender<Vec<u8>>>) -> Self {
+        self.input_sink = sink;
+        self
+    }
+
+    /// The lease table this host applies control messages to.
+    ///
+    /// The server only reads it; tests use it to observe the controller and
+    /// pending request a message produced.
+    #[allow(dead_code)] // Read by the input-routing tests; the server ticks through `tick`.
+    pub fn input_leases(&self) -> &InputLeases {
+        &self.input_leases
+    }
+
+    /// The lease table, for a test that seeds a controller directly.
+    #[allow(dead_code)] // Used by the input-routing tests and a future policy hook.
+    pub fn input_leases_mut(&mut self) -> &mut InputLeases {
+        &mut self.input_leases
+    }
+
+    /// Advance the lease table's clock and return what it decided.
+    ///
+    /// The server calls this **once per second**, not per frame: grace,
+    /// pending expiry and the idle timeout are all measured in whole seconds,
+    /// and a per-frame tick would both cost work at capture rate and make the
+    /// timers depend on the frame rate. The caller dispatches the outputs like
+    /// any other event's.
+    pub fn tick(&mut self, now_seconds: u64) -> Vec<V4Output> {
+        let outcomes = self.input_leases.tick(now_seconds);
+        self.apply_lease_outcomes(None, None, 0, outcomes)
+    }
+
+    /// The next host-wide request id. Never zero.
+    fn next_request_id(&mut self) -> u64 {
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        self.next_request_id
+    }
+
+    /// Publish one targeted frame to nescope, when an input IPC is listening.
+    ///
+    /// `broadcast::Sender::send` fails only when no receiver exists, which is
+    /// normal before nescope connects. Input is not buffered for a newcomer:
+    /// a press with no listener is stale by the time one arrives, and the
+    /// synthetic releases on disconnect are what keep a held key from
+    /// surviving.
+    fn publish_input(&self, targeted: &TargetedInput) {
+        if let Some(sink) = &self.input_sink
+            && sink.send(targeted.encode()).is_err()
+        {
+            tracing::trace!(
+                window = targeted.window,
+                "no input IPC listener is subscribed; dropping a targeted frame"
+            );
+        }
+    }
+
+    /// Route one input message from `client`, or refuse it.
+    ///
+    /// The lease table is the only authority: a connection may watch every
+    /// window but may input only the one it controls. A refusal is a control
+    /// answer (`InputRejected`), never a silent drop, so the client can tell
+    /// its key did not land.
+    fn route_input(&mut self, client: ClientId, input: InputMessage) -> Vec<V4Output> {
+        let window = input.window();
+        if !self.input_leases.may_input(client, window) {
+            let reason = if self.input_leases.controller(window).is_some() {
+                nesprotocol::v4::input::INPUT_REJECT_NOT_CONTROLLER
+            } else {
+                nesprotocol::v4::input::INPUT_REJECT_NO_LEASE
+            };
+            return encode_output(HostOutput::Control {
+                client,
+                message: ControlMessage::InputRejected { window, reason },
+            })
+            .into_iter()
+            .collect();
+        }
+
+        // Held state is recorded before the frame is emitted so a disconnect
+        // that races this call still has a key to release.
+        self.input_leases
+            .remember_input(client, window, input.clone());
+        let targeted = TargetedInput {
+            window,
+            event: input,
+        };
+        self.publish_input(&targeted);
+        vec![V4Output::Input(targeted)]
+    }
+
+    /// Translate one lease outcome into control replies and input frames.
+    ///
+    /// `fallback` is the client whose message caused an outcome with no
+    /// addressee of its own: [`LeaseOutcome::Rejected`] is host-internal and
+    /// names neither a window nor a request, so a client-triggered refusal is
+    /// answered with the event's own window and request id when both are
+    /// known. A tick has no client to answer and only logs the refusal.
+    fn apply_lease_outcomes(
+        &mut self,
+        fallback: Option<ClientId>,
+        window_hint: Option<WindowId>,
+        request_id_hint: u64,
+        outcomes: Vec<LeaseOutcome>,
+    ) -> Vec<V4Output> {
+        let mut outputs = Vec::new();
+        for outcome in outcomes {
+            match outcome {
+                LeaseOutcome::Granted {
+                    window,
+                    connection,
+                    lease,
+                } => outputs.extend(encode_output(HostOutput::Control {
+                    client: connection,
+                    message: ControlMessage::ControlGranted {
+                        window,
+                        controller_label: None,
+                        lease,
+                    },
+                })),
+                LeaseOutcome::Relayed { to, event } => match event {
+                    LeaseEvent::Request {
+                        window, request_id, ..
+                    } => outputs.extend(encode_output(HostOutput::Control {
+                        client: to,
+                        message: ControlMessage::ControlRequested {
+                            window,
+                            request_id,
+                            requester_label: None,
+                        },
+                    })),
+                    other => tracing::debug!(
+                        ?other,
+                        "a relayed lease event is not a request; nothing to send"
+                    ),
+                },
+                LeaseOutcome::Rejected(reason) => {
+                    if let (Some(client), Some(window)) =
+                        (fallback, window_hint.filter(|window| *window != 0))
+                    {
+                        outputs.extend(encode_output(HostOutput::Control {
+                            client,
+                            message: ControlMessage::ControlRejected {
+                                window,
+                                request_id: request_id_hint,
+                                reason: reason.to_wire(),
+                            },
+                        }));
+                    } else {
+                        // No requester to answer: a tick's internal refusal, or
+                        // a decision for an id no window knows.
+                        tracing::debug!(
+                            reason = ?reason,
+                            "a host-internal lease refusal changed nothing to send"
+                        );
+                    }
+                }
+                LeaseOutcome::RequestRejected {
+                    to,
+                    window,
+                    request_id,
+                    reason,
+                } => outputs.extend(encode_output(HostOutput::Control {
+                    client: to,
+                    message: ControlMessage::ControlRejected {
+                        window,
+                        request_id,
+                        reason: reason.to_wire(),
+                    },
+                })),
+                LeaseOutcome::Released {
+                    window,
+                    connection,
+                    reason,
+                } => outputs.extend(encode_output(HostOutput::Control {
+                    client: connection,
+                    message: ControlMessage::ControlReleased {
+                        window,
+                        reason: reason.to_wire(),
+                    },
+                })),
+                LeaseOutcome::Input { connection, input } => {
+                    // The table already cleared the held state; this frame is
+                    // the only thing that keeps a key or button from staying
+                    // down on the host. It bypasses the lease check on
+                    // purpose: the connection may already have lost the lease.
+                    tracing::trace!(%connection, window = input.window(), "releasing held input");
+                    let targeted = TargetedInput {
+                        window: input.window(),
+                        event: input,
+                    };
+                    self.publish_input(&targeted);
+                    outputs.push(V4Output::Input(targeted));
+                }
+                LeaseOutcome::None => {}
+            }
+        }
+        outputs
+    }
+
+    /// Apply one control/input message to the lease table, if it is one.
+    ///
+    /// `None` means the message belongs to the session layer (handshake,
+    /// subscribe, media reports). The lease messages never reach
+    /// [`HostSession`]: it does not know who controls a window, and forwarding
+    /// a `Subscribe`-shaped control message there would be a different
+    /// question.
+    fn on_input_control(
+        &mut self,
+        client: ClientId,
+        message: &ControlMessage,
+    ) -> Option<Vec<V4Output>> {
+        match message {
+            ControlMessage::ControlRequest { window } => {
+                let request_id = self.next_request_id();
+                let outcomes = self.input_leases.apply(LeaseEvent::Request {
+                    window: *window,
+                    connection: client,
+                    request_id,
+                });
+                Some(self.apply_lease_outcomes(Some(client), Some(*window), request_id, outcomes))
+            }
+            ControlMessage::ControlDecision { request_id, accept } => {
+                let outcomes = self.input_leases.apply(LeaseEvent::Decision {
+                    connection: client,
+                    request_id: *request_id,
+                    accept: *accept,
+                });
+                Some(self.apply_lease_outcomes(Some(client), None, *request_id, outcomes))
+            }
+            ControlMessage::ControlReleased { window, .. } => {
+                // A client's reason byte describes what it believes happened;
+                // the table knows what it did, so the host sends its own
+                // reason in the `ControlReleased` outcome.
+                let outcomes = self.input_leases.apply(LeaseEvent::Release {
+                    window: *window,
+                    connection: client,
+                });
+                Some(self.apply_lease_outcomes(Some(client), Some(*window), 0, outcomes))
+            }
+            ControlMessage::KeyInput(key) => {
+                Some(self.route_input(client, InputMessage::Key(key.clone())))
+            }
+            ControlMessage::PointerInput(pointer) => {
+                Some(self.route_input(client, InputMessage::Pointer(*pointer)))
+            }
+            _ => None,
         }
     }
 
@@ -966,6 +1338,15 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 {
                     slot.clear();
                 }
+                // The connection may have been the controller of a window. Its
+                // lease ends here, and the releases for keys it held are
+                // published to the input IPC even though the connection itself
+                // is gone: the seat must not keep a key down for a peer that
+                // can no longer send its up.
+                let disconnect = self
+                    .input_leases
+                    .apply(LeaseEvent::Disconnect { connection: client });
+                outputs.extend(self.apply_lease_outcomes(None, None, 0, disconnect));
                 outputs.extend(self.reconcile_requests());
                 outputs
             }
@@ -2220,6 +2601,11 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             );
             return Vec::new();
         };
+        // The lease conversation and input are the host's, not the session
+        // layer's: only the host knows which connection controls a window.
+        if let Some(outputs) = self.on_input_control(client, &message) {
+            return outputs;
+        }
         // A subscription to a window no source can supply is refused here,
         // before `HostSession` creates a session: a session with no producer
         // would be assigned a stream and then never carry a frame.
@@ -2547,6 +2933,11 @@ async fn dispatch_outputs<F: StoredFrame + 'static>(
                     host.window_message_undelivered(&message);
                 }
             }
+            // The host published this frame to the input IPC when it routed
+            // the event; there is no client connection to write it to.
+            V4Output::Input(_) => {
+                queue_frame(clients, frame.take());
+            }
             output => {
                 queue_frame(clients, frame.take());
                 if let Some((client, output)) = client_output(output) {
@@ -2702,6 +3093,13 @@ impl<F: StoredFrame + 'static> V4Server<F> {
 
         let mut retry = tokio::time::interval(WINDOW_IPC_RETRY_INTERVAL);
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The lease table's timers are whole seconds. Tick it once a second
+        // from this loop, not per frame: a request's grace, a pending request's
+        // expiry and the idle timeout must not depend on the capture rate, and
+        // a 60 Hz loop would do sixty times the work for the same clock.
+        let mut leases = tokio::time::interval(Duration::from_secs(1));
+        leases.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let started = std::time::Instant::now();
 
         loop {
             // Reap finished connection tasks so the list stays bounded. Their
@@ -2769,6 +3167,16 @@ impl<F: StoredFrame + 'static> V4Server<F> {
                     }
                     dispatch_outputs(&mut host, &mut clients, window.as_deref(), outputs).await;
                 }
+                _ = leases.tick() => {
+                    // Once a second: grant a request whose grace elapsed,
+                    // expire one the controller never answered, and release an
+                    // idle controller. Nothing here is per frame.
+                    let outputs = host.tick(started.elapsed().as_secs());
+                    if outputs.is_empty() {
+                        continue;
+                    }
+                    dispatch_outputs(&mut host, &mut clients, window.as_deref(), outputs).await;
+                }
             }
         }
 
@@ -2791,11 +3199,18 @@ mod tests {
     use nesprotocol::v4::codec::{CODEC_ID_H264, CODEC_ID_H265};
     use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile, ControlMessage};
     use nesprotocol::v4::ids::WIRE_VERSION;
+    use nesprotocol::v4::input::{
+        CONTROL_RELEASE_DISCONNECT, CONTROL_RELEASE_RELEASED, INPUT_MODIFIER_CTRL,
+        INPUT_REJECT_NO_LEASE, INPUT_REJECT_NOT_CONTROLLER, InputMode, KeyAction, KeyInput,
+        PointerInput, PointerKind,
+    };
     use nesprotocol::v4::media::{
         MediaKind, StreamDescriptor, VideoStreamDescriptor, decode_media_datagram,
     };
     use nesprotocol::v4::wire::Envelope;
     use nessession::EncodeError;
+
+    use crate::v4::input_lease::InputMessage;
 
     /// A window id that exists only in these tests.
     const WINDOW: WindowId = 1;
@@ -3079,6 +3494,72 @@ mod tests {
         (V4Host::new(factory, config()), seen)
     }
 
+    /// The receiver nescope's input listener would hold for the host's sink.
+    type InputSink = tokio::sync::broadcast::Receiver<Vec<u8>>;
+
+    /// A host whose input IPC sink is observable, plus the receiver nescope's
+    /// listener would hold.
+    fn host_with_input_sink() -> (V4Host, InputSink, Arc<Mutex<Vec<Command>>>) {
+        let (commands, seen) = RecordingCommands::new();
+        let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, capture_format(), commands);
+        let (sink, received) = tokio::sync::broadcast::channel(16);
+        (
+            V4Host::new(factory, config()).with_input_sink(Some(sink)),
+            received,
+            seen,
+        )
+    }
+
+    /// The control messages one event addressed to `client`, in order.
+    fn controls_for(outputs: &[V4Output], client: ClientId) -> Vec<ControlMessage> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                V4Output::Control {
+                    client: addressed,
+                    bytes,
+                } if *addressed == client => Some(decode(bytes)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The clients one event's outputs are addressed to, in output order.
+    fn addressed_clients(outputs: &[V4Output]) -> Vec<ClientId> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                V4Output::Control { client, .. }
+                | V4Output::Video { client, .. }
+                | V4Output::Close { client, .. } => Some(*client),
+                V4Output::WindowIpc(_) | V4Output::Input(_) => None,
+            })
+            .collect()
+    }
+
+    fn key_at(window: WindowId, action: KeyAction) -> KeyInput {
+        KeyInput {
+            window,
+            mode: InputMode::Logical,
+            action,
+            symbol: 0x61,
+            usage: 0,
+            modifiers: INPUT_MODIFIER_CTRL,
+            text: Some("a".to_string()),
+        }
+    }
+
+    fn pointer_at_window(window: WindowId, kind: PointerKind) -> PointerInput {
+        PointerInput {
+            window,
+            x: 250_000,
+            y: 500_000,
+            kind,
+            button: 0,
+            amount: 0,
+        }
+    }
+
     fn profile() -> ClientProfile {
         ClientProfile {
             codec_id: CODEC_ID_H264,
@@ -3175,7 +3656,7 @@ mod tests {
                 V4Output::Control { client, .. }
                 | V4Output::Video { client, .. }
                 | V4Output::Close { client, .. } => *client,
-                V4Output::WindowIpc(_) => continue,
+                V4Output::WindowIpc(_) | V4Output::Input(_) => continue,
             };
             assert_eq!(
                 addressed, client,
@@ -3279,7 +3760,7 @@ mod tests {
                     _ => None,
                 },
                 V4Output::Video { .. } => None,
-                V4Output::WindowIpc(_) => None,
+                V4Output::WindowIpc(_) | V4Output::Input(_) => None,
                 V4Output::Close { code, .. } => {
                     panic!("a handshake must not close the connection (code {code:#04x})")
                 }
@@ -3616,7 +4097,7 @@ mod tests {
                     _ => None,
                 },
                 V4Output::Video { .. } => None,
-                V4Output::WindowIpc(_) => None,
+                V4Output::WindowIpc(_) | V4Output::Input(_) => None,
                 V4Output::Close { code, .. } => {
                     panic!("a subscription must not close the connection (code {code:#04x})")
                 }
@@ -7415,6 +7896,295 @@ mod tests {
             neighbour.newest(),
             Some((5, encoded(true))),
             "a window the client never held keeps its cell"
+        );
+    }
+
+    // ── Input routing (Plan 3B Task 4) ────────────────────────────
+
+    /// One window these tests grant a lease on, and another to target by
+    /// mistake. Neither has to be in the catalog: input is routed by the lease
+    /// table, not by the compositor.
+    const INPUT_WINDOW: WindowId = 11;
+    const OTHER_WINDOW: WindowId = 12;
+    const VIEWER: ClientId = 2;
+    const THIRD: ClientId = 3;
+
+    #[test]
+    fn a_viewers_key_is_rejected_with_not_controller() {
+        let (mut host, mut input, _seen) = host_with_input_sink();
+        host.input_leases_mut().grant_next(INPUT_WINDOW, CLIENT);
+
+        let outputs = host.handle(control_as(
+            VIEWER,
+            &ControlMessage::KeyInput(key_at(INPUT_WINDOW, KeyAction::Down)),
+        ));
+
+        assert_eq!(
+            controls_for(&outputs, VIEWER),
+            vec![ControlMessage::InputRejected {
+                window: INPUT_WINDOW,
+                reason: INPUT_REJECT_NOT_CONTROLLER,
+            }],
+            "a viewer learns why its key was not applied"
+        );
+        assert!(
+            !outputs
+                .iter()
+                .any(|output| matches!(output, V4Output::Input(_))),
+            "a rejected key never becomes an input frame"
+        );
+        assert!(
+            input.try_recv().is_err(),
+            "a rejected key never reaches the input IPC"
+        );
+    }
+
+    #[test]
+    fn a_controllers_key_is_forwarded_with_its_window_id() {
+        let (mut host, mut input, _seen) = host_with_input_sink();
+        host.input_leases_mut().grant_next(INPUT_WINDOW, CLIENT);
+        let key = key_at(INPUT_WINDOW, KeyAction::Down);
+
+        let outputs = host.handle(control_as(CLIENT, &ControlMessage::KeyInput(key.clone())));
+
+        let V4Output::Input(targeted) = outputs
+            .iter()
+            .find(|output| matches!(output, V4Output::Input(_)))
+            .expect("the controller's key is an input frame")
+        else {
+            unreachable!()
+        };
+        assert_eq!(targeted.window, INPUT_WINDOW);
+        assert_eq!(targeted.event, InputMessage::Key(key.clone()));
+
+        let encoded = targeted.encode();
+        assert_eq!(encoded[0], INPUT_IPC_VERSION);
+        assert_eq!(
+            &encoded[1..5],
+            &(INPUT_WINDOW as u32).to_le_bytes(),
+            "the target window is in the frame"
+        );
+        assert_eq!(encoded[5], INPUT_IPC_KIND_KEY);
+        assert_eq!(
+            input.try_recv().expect("the key was published"),
+            encoded,
+            "nescope receives the same frame the host reported"
+        );
+
+        // The key is held so a disconnect can release it.
+        assert_eq!(
+            host.input_leases().held(CLIENT).collect::<Vec<_>>(),
+            vec![InputMessage::Key(KeyInput {
+                action: KeyAction::Up,
+                text: None,
+                ..key
+            })]
+        );
+    }
+
+    #[test]
+    fn a_pointer_motion_for_another_window_is_rejected() {
+        let (mut host, mut input, _seen) = host_with_input_sink();
+        host.input_leases_mut().grant_next(INPUT_WINDOW, CLIENT);
+
+        let outputs = host.handle(control_as(
+            CLIENT,
+            &ControlMessage::PointerInput(pointer_at_window(OTHER_WINDOW, PointerKind::Motion)),
+        ));
+
+        assert_eq!(
+            controls_for(&outputs, CLIENT),
+            vec![ControlMessage::InputRejected {
+                window: OTHER_WINDOW,
+                reason: INPUT_REJECT_NO_LEASE,
+            }],
+            "a controller's pointer does not follow it to another window"
+        );
+        assert!(
+            !outputs
+                .iter()
+                .any(|output| matches!(output, V4Output::Input(_)))
+        );
+        assert!(input.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_disconnect_emits_releases_for_that_connections_keys() {
+        let (mut host, mut input, _seen) = host_with_input_sink();
+        host.input_leases_mut().grant_next(INPUT_WINDOW, CLIENT);
+        host.handle(control_as(
+            CLIENT,
+            &ControlMessage::KeyInput(key_at(INPUT_WINDOW, KeyAction::Down)),
+        ));
+        // The press itself is not part of this assertion.
+        while input.try_recv().is_ok() {}
+
+        let outputs = host.handle(V4Event::ClientGone(CLIENT));
+
+        assert_eq!(
+            controls_for(&outputs, CLIENT),
+            vec![ControlMessage::ControlReleased {
+                window: INPUT_WINDOW,
+                reason: CONTROL_RELEASE_DISCONNECT,
+            }],
+            "the departing controller is told its lease ended"
+        );
+        let released: Vec<&TargetedInput> = outputs
+            .iter()
+            .filter_map(|output| match output {
+                V4Output::Input(targeted) => Some(targeted),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(released.len(), 1, "one held key, one synthetic up");
+        assert_eq!(released[0].window, INPUT_WINDOW);
+        assert_eq!(
+            released[0].event,
+            InputMessage::Key(KeyInput {
+                action: KeyAction::Up,
+                text: None,
+                ..key_at(INPUT_WINDOW, KeyAction::Down)
+            })
+        );
+        assert_eq!(
+            input.try_recv().expect("the release reached the input IPC"),
+            released[0].encode()
+        );
+        assert_eq!(host.input_leases().controller(INPUT_WINDOW), None);
+    }
+
+    #[test]
+    fn a_grant_is_sent_only_to_the_requester_and_controller() {
+        let (mut host, _input, _seen) = host_with_input_sink();
+        host.input_leases_mut().grant_next(INPUT_WINDOW, CLIENT);
+
+        // A viewer asks; only the controller is asked to decide.
+        let outputs = host.handle(control_as(
+            VIEWER,
+            &ControlMessage::ControlRequest {
+                window: INPUT_WINDOW,
+            },
+        ));
+        assert_eq!(
+            addressed_clients(&outputs),
+            vec![CLIENT],
+            "the relay goes to the controller, not to every viewer"
+        );
+        let ControlMessage::ControlRequested { request_id, .. } =
+            controls_for(&outputs, CLIENT)[0].clone()
+        else {
+            panic!("the controller was asked to decide");
+        };
+        assert!(
+            controls_for(&outputs, THIRD).is_empty(),
+            "a third viewer sees neither the request nor a grant"
+        );
+
+        // The controller hands it over; only the two parties hear about it.
+        let outputs = host.handle(control_as(
+            CLIENT,
+            &ControlMessage::ControlDecision {
+                request_id,
+                accept: true,
+            },
+        ));
+        assert_eq!(
+            controls_for(&outputs, CLIENT),
+            vec![ControlMessage::ControlReleased {
+                window: INPUT_WINDOW,
+                reason: CONTROL_RELEASE_RELEASED,
+            }]
+        );
+        assert_eq!(
+            controls_for(&outputs, VIEWER),
+            vec![ControlMessage::ControlGranted {
+                window: INPUT_WINDOW,
+                controller_label: None,
+                lease: 2,
+            }]
+        );
+        assert!(
+            controls_for(&outputs, THIRD).is_empty(),
+            "a grant is not broadcast to watchers"
+        );
+        assert_eq!(
+            addressed_clients(&outputs),
+            vec![CLIENT, VIEWER],
+            "exactly the old controller and the requester"
+        );
+    }
+
+    #[test]
+    fn a_tick_grants_a_request_after_its_grace() {
+        let (mut host, _input, _seen) = host_with_input_sink();
+
+        let outputs = host.handle(control_as(
+            VIEWER,
+            &ControlMessage::ControlRequest {
+                window: INPUT_WINDOW,
+            },
+        ));
+        assert!(
+            controls_for(&outputs, VIEWER).is_empty(),
+            "an uncontested request waits out the grace period"
+        );
+
+        assert!(
+            host.tick(2).is_empty(),
+            "one second short of the grace grants nothing"
+        );
+        assert_eq!(
+            controls_for(&host.tick(3), VIEWER),
+            vec![ControlMessage::ControlGranted {
+                window: INPUT_WINDOW,
+                controller_label: None,
+                lease: 1,
+            }],
+            "the host's one-second tick is what grants the lease"
+        );
+        assert!(host.input_leases().may_input(VIEWER, INPUT_WINDOW));
+    }
+
+    #[test]
+    fn one_host_counter_allocates_request_ids() {
+        let (mut host, _input, _seen) = host_with_input_sink();
+
+        host.handle(control_as(
+            VIEWER,
+            &ControlMessage::ControlRequest {
+                window: INPUT_WINDOW,
+            },
+        ));
+        host.handle(control_as(
+            THIRD,
+            &ControlMessage::ControlRequest {
+                window: OTHER_WINDOW,
+            },
+        ));
+
+        let first = host
+            .input_leases()
+            .pending(INPUT_WINDOW)
+            .expect("the first request is pending")
+            .request_id;
+        let second = host
+            .input_leases()
+            .pending(OTHER_WINDOW)
+            .expect("the second request is pending")
+            .request_id;
+        assert_eq!((first, second), (1, 2), "one host-wide counter");
+
+        host.handle(control_as(
+            CLIENT,
+            &ControlMessage::ControlRequest { window: 13 },
+        ));
+        assert_eq!(
+            host.input_leases()
+                .pending(13)
+                .expect("the third request is pending")
+                .request_id,
+            3,
+            "a different window still takes the host's next id"
         );
     }
 
