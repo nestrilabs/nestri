@@ -377,6 +377,7 @@ fn control_message(output: &ClientOutput) -> Option<ControlMessage> {
         },
         ClientOutput::Feedback(report) => ControlMessage::ReceiverReport(report.clone()),
         ClientOutput::ClockProbe(probe) => ControlMessage::ClockProbe(*probe),
+        ClientOutput::Control(message) => message.clone(),
         ClientOutput::Frame { .. } | ClientOutput::Audio { .. } => return None,
     })
 }
@@ -1071,6 +1072,7 @@ mod tests {
         };
         let feedback = ClientOutput::Feedback(report());
         let clock = ClientOutput::ClockProbe(probe());
+        let control = ClientOutput::Control(ControlMessage::ControlRequest { window: 7 });
 
         let cases: Vec<(ClientOutput, ControlMessage)> = vec![
             (
@@ -1105,6 +1107,7 @@ mod tests {
             ),
             (feedback, ControlMessage::ReceiverReport(report())),
             (clock, ControlMessage::ClockProbe(probe())),
+            (control, ControlMessage::ControlRequest { window: 7 }),
         ];
 
         for (output, expected) in cases {

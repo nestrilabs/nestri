@@ -16,6 +16,7 @@ use nesprotocol::v4::errors::{
     INVALID_PROFILE, PROFILE_LOCKED, UNKNOWN_WINDOW, UNSUPPORTED_WIRE_VERSION,
 };
 use nesprotocol::v4::ids::{StreamId, WIRE_VERSION, WindowId};
+use nesprotocol::v4::input::{CONTROL_RELEASE_RELEASED, KeyInput, PointerInput};
 use nesprotocol::v4::media::{
     FEC_EXT_TAG, MediaHeader, MediaKind, StreamDescriptor, decode_fec_extension,
     decode_media_datagram,
@@ -68,6 +69,28 @@ pub enum ClientInput {
     ControlBytes(Vec<u8>),
     /// One complete media datagram, header included.
     MediaDatagram(Vec<u8>),
+}
+
+/// One input event for a selected window.
+///
+/// The variant carries the window, so the session can refuse input for a
+/// window this client never selected before it becomes a control message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputMessage {
+    /// One keyboard event.
+    Key(KeyInput),
+    /// One pointer event.
+    Pointer(PointerInput),
+}
+
+impl InputMessage {
+    /// The window this event targets.
+    pub const fn window(&self) -> WindowId {
+        match self {
+            Self::Key(key) => key.window,
+            Self::Pointer(pointer) => pointer.window,
+        }
+    }
 }
 
 /// One thing the session wants sent or shown.
@@ -163,6 +186,13 @@ pub enum ClientOutput {
     ///
     /// The core has no clock: the caller supplies the timestamp.
     ClockProbe(ClockProbe),
+    /// A control message passed through unchanged.
+    ///
+    /// Input events and lease decisions are messages the session itself
+    /// decides; the transport writes this as one control envelope on the same
+    /// reliable control stream as every other control variant. It is never a
+    /// media carrier.
+    Control(ControlMessage),
 }
 
 /// A window this client has selected.
@@ -342,9 +372,12 @@ pub struct ClientSession {
     /// Active subscriptions; an entry exists only while its window is open.
     subscriptions: HashMap<WindowId, Subscription>,
     streams: HashMap<StreamId, StreamState>,
+    /// The lease number the host granted this client, per selected window.
+    input_leases: HashMap<WindowId, u64>,
     feedback: Feedback,
     ignored_media_datagrams: u64,
     ignored_stream_assignments: u64,
+    ignored_input_events: u64,
     retired_stream_routes: u64,
 }
 
@@ -361,9 +394,11 @@ impl ClientSession {
             selected: HashSet::new(),
             subscriptions: HashMap::new(),
             streams: HashMap::new(),
+            input_leases: HashMap::new(),
             feedback: Feedback::default(),
             ignored_media_datagrams: 0,
             ignored_stream_assignments: 0,
+            ignored_input_events: 0,
             retired_stream_routes: 0,
         }
     }
@@ -610,15 +645,19 @@ impl ClientSession {
             | ControlMessage::BitrateUpdate { .. }
             | ControlMessage::RequestKeyframe { .. } => {}
             // Input and control-lease messages belong to the client's input
-            // layer (Plan 3B Task 2). They decode here so the wire is complete,
-            // but this core has no route for them yet: a lease grant changes no
-            // subscription, and a key is not a catalog event.
+            // layer (Plan 3B Task 2). A grant or a release moves only the
+            // local lease record; a key is not a catalog event and a relayed
+            // request is answered by the caller through `decide_control`.
+            ControlMessage::ControlGranted { window, lease, .. } => {
+                self.apply_input_grant(window, lease);
+            }
+            ControlMessage::ControlReleased { window, .. } => {
+                self.input_leases.remove(&window);
+            }
             ControlMessage::InputHello { .. }
             | ControlMessage::ControlRequest { .. }
             | ControlMessage::ControlRequested { .. }
             | ControlMessage::ControlDecision { .. }
-            | ControlMessage::ControlGranted { .. }
-            | ControlMessage::ControlReleased { .. }
             | ControlMessage::KeyInput(_)
             | ControlMessage::PointerInput(_)
             | ControlMessage::InputRejected { .. } => {}
@@ -842,6 +881,86 @@ impl ClientSession {
         vec![ClientOutput::RequestKeyframe { window, stream }]
     }
 
+    /// Route one input event for a selected window.
+    ///
+    /// Selection is the only local check: the host owns the lease and answers a
+    /// refused event with `InputRejected`. An event for a window this client
+    /// never selected has no route and is counted in
+    /// [`Self::ignored_input_events`] instead of being sent, so a stray event
+    /// cannot turn into a control message for an arbitrary window.
+    pub fn send_input(&mut self, input: InputMessage) -> Vec<ClientOutput> {
+        if !self.selected.contains(&input.window()) {
+            self.ignored_input_events += 1;
+            return Vec::new();
+        }
+        let message = match input {
+            InputMessage::Key(key) => ControlMessage::KeyInput(key),
+            InputMessage::Pointer(pointer) => ControlMessage::PointerInput(pointer),
+        };
+        vec![ClientOutput::Control(message)]
+    }
+
+    /// Ask the host for a selected window's input lease.
+    ///
+    /// The request names only the window. The host mints the `request_id` it
+    /// relays in `ControlRequested`, so this API takes none and cannot invent
+    /// one that disagrees with the host. A window that is not selected emits
+    /// nothing.
+    pub fn request_control(&mut self, window: WindowId) -> Vec<ClientOutput> {
+        if !self.selected.contains(&window) {
+            return Vec::new();
+        }
+        vec![ClientOutput::Control(ControlMessage::ControlRequest {
+            window,
+        })]
+    }
+
+    /// Accept or decline a relayed control request.
+    ///
+    /// `request_id` is the one the host assigned in `ControlRequested`; the
+    /// decision echoes it unchanged. The session keeps no pending-request
+    /// state, so this is a pure message builder.
+    pub fn decide_control(&mut self, request_id: u64, accept: bool) -> Vec<ClientOutput> {
+        vec![ClientOutput::Control(ControlMessage::ControlDecision {
+            request_id,
+            accept,
+        })]
+    }
+
+    /// Give up a window's locally recorded lease.
+    ///
+    /// Emits one `ControlReleased` when this client holds a lease on the
+    /// window, then forgets it. A window with no recorded lease emits nothing,
+    /// so a second release cannot tell the host to release twice.
+    pub fn release_control(&mut self, window: WindowId) -> Vec<ClientOutput> {
+        if self.input_leases.remove(&window).is_none() {
+            return Vec::new();
+        }
+        vec![ClientOutput::Control(ControlMessage::ControlReleased {
+            window,
+            reason: CONTROL_RELEASE_RELEASED,
+        })]
+    }
+
+    /// Record a lease the host granted for a selected window.
+    ///
+    /// The lease is local bookkeeping only: no subscription, stream or catalog
+    /// state changes. A grant for a window this client has not selected is
+    /// ignored and returns `false`, so a misdirected grant cannot make an
+    /// unselected window look controllable.
+    pub fn apply_input_grant(&mut self, window: WindowId, lease: u64) -> bool {
+        if !self.selected.contains(&window) {
+            return false;
+        }
+        self.input_leases.insert(window, lease);
+        true
+    }
+
+    /// The lease this client currently holds on a window, if any.
+    pub fn input_lease(&self, window: WindowId) -> Option<u64> {
+        self.input_leases.get(&window).copied()
+    }
+
     /// Build a receiver report from this session's counters.
     ///
     /// The caller chooses `sample_seq`; this core has no timer and never
@@ -939,6 +1058,11 @@ impl ClientSession {
         self.ignored_stream_assignments
     }
 
+    /// How many input events named a window this client has not selected.
+    pub fn ignored_input_events(&self) -> u64 {
+        self.ignored_input_events
+    }
+
     /// How many old stream routes a reassignment retired.
     pub fn retired_stream_routes(&self) -> u64 {
         self.retired_stream_routes
@@ -993,6 +1117,10 @@ mod tests {
         WindowInfo, WindowRole,
     };
     use nesprotocol::v4::fec::{FEC_SCHEME_RS, FecParams};
+    use nesprotocol::v4::input::{
+        CONTROL_RELEASE_RELEASED, CONTROL_RELEASE_TIMEOUT, InputMode, KeyAction, KeyInput,
+        PointerInput, PointerKind,
+    };
     use nesprotocol::v4::media::{
         FEC_EXT_TAG, FLAG_FEC_REPAIR, FLAG_KEYFRAME, MEDIA_VERSION, VideoStreamDescriptor,
         decode_fec_extension, encode_fec_extension, encode_media_header,
@@ -1160,6 +1288,29 @@ mod tests {
             .handle(ClientInput::MediaDatagram(bytes))
             .expect("a media datagram never ends the session")
             .outputs
+    }
+
+    fn key(window: WindowId) -> KeyInput {
+        KeyInput {
+            window,
+            mode: InputMode::Logical,
+            action: KeyAction::Down,
+            symbol: 0x61,
+            usage: 0,
+            modifiers: 0,
+            text: Some("a".to_string()),
+        }
+    }
+
+    fn pointer(window: WindowId) -> PointerInput {
+        PointerInput {
+            window,
+            x: 500_000,
+            y: 500_000,
+            kind: PointerKind::Motion,
+            button: 0,
+            amount: 0,
+        }
     }
 
     fn open(session: &mut ClientSession, window_id: WindowId) {
@@ -2059,6 +2210,179 @@ mod tests {
         assert!(
             session.complete_clock_probe(500).is_empty(),
             "a probe is answered once"
+        );
+    }
+
+    #[test]
+    fn a_client_can_only_send_input_for_a_window_it_selected() {
+        let mut session = ClientSession::new(profile());
+
+        assert!(
+            session.send_input(InputMessage::Key(key(7))).is_empty(),
+            "an unselected window has no input route"
+        );
+        assert!(
+            session
+                .send_input(InputMessage::Pointer(pointer(7)))
+                .is_empty(),
+            "an unselected window has no pointer route"
+        );
+        assert_eq!(
+            session.ignored_input_events(),
+            2,
+            "refused input is counted instead of sent"
+        );
+
+        select(&mut session, 7);
+        assert_eq!(
+            session.send_input(InputMessage::Key(key(7))),
+            vec![ClientOutput::Control(ControlMessage::KeyInput(key(7)))]
+        );
+        assert_eq!(
+            session.send_input(InputMessage::Pointer(pointer(7))),
+            vec![ClientOutput::Control(ControlMessage::PointerInput(
+                pointer(7)
+            ))]
+        );
+        assert_eq!(
+            session.ignored_input_events(),
+            2,
+            "input for a selected window is not counted as refused"
+        );
+
+        select(&mut session, 8);
+        assert!(
+            session.send_input(InputMessage::Key(key(8))).len() == 1,
+            "each selected window has its own input route"
+        );
+        assert!(
+            session
+                .send_input(InputMessage::Pointer(pointer(9)))
+                .is_empty(),
+            "a window that was never selected stays unroutable"
+        );
+        assert_eq!(session.ignored_input_events(), 3);
+    }
+
+    #[test]
+    fn a_control_request_is_emitted_for_a_selected_window() {
+        let mut session = ClientSession::new(profile());
+
+        assert!(
+            session.request_control(7).is_empty(),
+            "a viewer cannot request a window it did not select"
+        );
+        assert!(
+            !session.request_control(7).iter().any(|output| matches!(
+                output,
+                ClientOutput::Control(ControlMessage::ControlRequest { .. })
+            )),
+            "the refusal is silence, not a request"
+        );
+
+        select(&mut session, 7);
+        assert_eq!(
+            session.request_control(7),
+            vec![ClientOutput::Control(ControlMessage::ControlRequest {
+                window: 7,
+            })],
+            "requesting control names the selected window and no request id"
+        );
+    }
+
+    #[test]
+    fn a_grant_records_the_lease_and_a_release_clears_it() {
+        let mut session = ClientSession::new(profile());
+
+        assert!(
+            !session.apply_input_grant(7, 11),
+            "a grant for an unselected window is ignored"
+        );
+        assert_eq!(session.input_lease(7), None);
+
+        select(&mut session, 7);
+        assert!(
+            session.apply_input_grant(7, 11),
+            "a selected window records its lease"
+        );
+        assert_eq!(session.input_lease(7), Some(11));
+
+        assert!(
+            !session.apply_input_grant(8, 12),
+            "a grant for another, unselected window is ignored"
+        );
+        assert_eq!(session.input_lease(8), None);
+        assert_eq!(
+            session.input_lease(7),
+            Some(11),
+            "the other window's grant did not move this lease"
+        );
+
+        assert_eq!(
+            session.release_control(7),
+            vec![ClientOutput::Control(ControlMessage::ControlReleased {
+                window: 7,
+                reason: CONTROL_RELEASE_RELEASED,
+            })],
+            "releasing control sends the release reason"
+        );
+        assert_eq!(
+            session.input_lease(7),
+            None,
+            "a release clears the local lease"
+        );
+        assert!(
+            session.release_control(7).is_empty(),
+            "a second release has no lease to give up"
+        );
+
+        assert!(session.apply_input_grant(7, 13));
+        control(
+            &mut session,
+            ControlMessage::ControlGranted {
+                window: 7,
+                controller_label: None,
+                lease: 21,
+            },
+        );
+        assert_eq!(
+            session.input_lease(7),
+            Some(21),
+            "a host grant updates the recorded lease"
+        );
+        control(
+            &mut session,
+            ControlMessage::ControlReleased {
+                window: 7,
+                reason: CONTROL_RELEASE_TIMEOUT,
+            },
+        );
+        assert_eq!(
+            session.input_lease(7),
+            None,
+            "a host release clears the recorded lease"
+        );
+    }
+
+    #[test]
+    fn a_control_decision_names_the_request_and_accepts_or_declines() {
+        let mut session = ClientSession::new(profile());
+
+        assert_eq!(
+            session.decide_control(42, true),
+            vec![ClientOutput::Control(ControlMessage::ControlDecision {
+                request_id: 42,
+                accept: true,
+            })],
+            "the decision echoes the host's request id and accepts"
+        );
+        assert_eq!(
+            session.decide_control(42, false),
+            vec![ClientOutput::Control(ControlMessage::ControlDecision {
+                request_id: 42,
+                accept: false,
+            })],
+            "the same request can be declined without inventing an id"
         );
     }
 }

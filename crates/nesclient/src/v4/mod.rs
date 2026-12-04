@@ -57,7 +57,7 @@ pub mod transport;
 
 pub use catalog::WindowCatalog;
 pub use session::{
-    ClientError, ClientInput, ClientOutput, ClientSession, HostRefusal, Refusal, SessionOutcome,
-    StreamState, Subscription,
+    ClientError, ClientInput, ClientOutput, ClientSession, HostRefusal, InputMessage, Refusal,
+    SessionOutcome, StreamState, Subscription,
 };
 pub use transport::{V4Client, V4Event};
