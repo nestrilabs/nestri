@@ -310,10 +310,10 @@ pub fn catalog_entries(snapshot: &CatalogSnapshot) -> anyhow::Result<&[WindowInf
 
 /// Whether a dial should be retried instead of treated as a real refusal.
 ///
-/// The host refuses a second client with `CLOSE_BUSY`, which reaches this client
-/// as an early close before any catalog event and no typed status. A streaming
-/// connection can also be closed by the same one-client-at-a-time rule. Those
-/// are transient; a typed Error or a settled catalog is not.
+/// A connection that closes before any catalog event and with no typed status
+/// reaches this client as an early close: the host may still be starting, or it
+/// may have dropped this connection. Both are transient; a typed Error or a
+/// settled catalog is not.
 fn should_retry_dial(snapshot: &CatalogSnapshot, attempt: usize) -> bool {
     attempt < DIAL_ATTEMPTS
         && snapshot.settle == CatalogSettle::ClosedEarly
@@ -369,9 +369,9 @@ fn followed_selection(catalog: &[WindowInfo], explicit: bool) -> Option<WindowId
 /// and the streaming connection must greet the host with the chosen window's
 /// committed buffer size.
 ///
-/// A `CLOSE_BUSY` host or a connection that closes before any catalog event is
-/// retried with a short backoff; the returned snapshot still says how the final
-/// attempt ended, so the caller never mistakes it for an empty catalog.
+/// A connection that closes before any catalog event is retried with a short
+/// backoff; the returned snapshot still says how the final attempt ended, so the
+/// caller never mistakes it for an empty catalog.
 pub async fn fetch_catalog(
     ticket: &NestriTicket,
     codec: VideoCodec,
@@ -434,9 +434,9 @@ async fn fetch_catalog_once(
 
 /// Dial the streaming connection and read its catalog replay.
 ///
-/// A busy host closes the connection before replaying anything; that is retried
-/// the same way discovery is. The returned snapshot is the streaming catalog,
-/// which is the authority for whether an explicit window still exists.
+/// A connection that closes before replaying anything is retried the same way
+/// discovery is. The returned snapshot is the streaming catalog, which is the
+/// authority for whether an explicit window still exists.
 async fn dial_streaming(
     ticket: &NestriTicket,
     profile: ClientProfile,
@@ -1861,19 +1861,19 @@ mod tests {
         );
     }
 
-    /// A busy host closes before replaying anything; discovery and streaming
-    /// dials both retry that, but not a settled or typed outcome.
+    /// A connection that closes before replaying anything is retried by both
+    /// discovery and streaming dials; a settled or typed outcome is not.
     #[test]
-    fn a_busy_host_is_retried_before_the_streaming_dial() {
-        let busy = CatalogSnapshot {
+    fn an_early_close_is_retried_before_the_streaming_dial() {
+        let early = CatalogSnapshot {
             settle: CatalogSettle::ClosedEarly,
             entries: Vec::new(),
             last_status: None,
         };
-        assert!(should_retry_dial(&busy, 1));
-        assert!(should_retry_dial(&busy, DIAL_ATTEMPTS - 1));
+        assert!(should_retry_dial(&early, 1));
+        assert!(should_retry_dial(&early, DIAL_ATTEMPTS - 1));
         assert!(
-            !should_retry_dial(&busy, DIAL_ATTEMPTS),
+            !should_retry_dial(&early, DIAL_ATTEMPTS),
             "the last attempt reports rather than loops"
         );
 

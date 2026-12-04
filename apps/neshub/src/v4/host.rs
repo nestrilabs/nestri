@@ -56,7 +56,9 @@ use super::compositor_import::{ImportError, ImportedWindow};
 use super::encoded::{CaptureFormat, EncodedSlot, PreEncodedFactory};
 use super::frame_store::{CompositorFrameStore, StoredFrame};
 use super::hybrid_factory::{SourceEntry, SourceMap};
-use super::multi_client::{CLIENT_OUTPUT_QUEUE, ClientTable, serve_client};
+use super::multi_client::{
+    CLIENT_CONTROL_QUEUE, CLIENT_MEDIA_FRAMES, ClientHandle, ClientTable, serve_client,
+};
 use super::window_ipc::WindowIpcServer;
 
 /// The one ALPN a Plan 2A connection speaks.
@@ -315,8 +317,13 @@ pub enum V4Output {
 pub enum ClientOutput {
     /// One complete control envelope, without the stream's length prefix.
     Control(Vec<u8>),
-    /// One complete media datagram, header included.
-    Video(Vec<u8>),
+    /// One whole frame's datagrams, in packet order.
+    ///
+    /// A frame is queued as a unit — one media slot whatever its packet count —
+    /// because a decoder needs every packet of a frame to use any of it. A
+    /// per-packet queue would overflow inside one keyframe for a healthy client
+    /// and make large frames undeliverable.
+    VideoFrame(Vec<Vec<u8>>),
     /// Close this client's connection with a non-zero application code.
     Close {
         /// The application close code; never zero.
@@ -331,11 +338,15 @@ pub enum ClientOutput {
 ///
 /// `None` only for [`V4Output::WindowIpc`], which belongs to the compositor.
 /// Every client-addressed output is returned, so a router that uses this
-/// cannot silently drop a client's control, media or close.
+/// cannot silently drop a client's control, media or close. A lone
+/// [`V4Output::Video`] is a one-packet frame; the owner coalesces a frame's
+/// packets into one [`ClientOutput::VideoFrame`] before routing.
 pub fn client_output(output: V4Output) -> Option<(ClientId, ClientOutput)> {
     match output {
         V4Output::Control { client, bytes } => Some((client, ClientOutput::Control(bytes))),
-        V4Output::Video { client, datagram } => Some((client, ClientOutput::Video(datagram))),
+        V4Output::Video { client, datagram } => {
+            Some((client, ClientOutput::VideoFrame(vec![datagram])))
+        }
         V4Output::Close {
             client,
             code,
@@ -918,13 +929,6 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 codec_id,
             } => self.on_frame(captured, encoded, codec_id),
             V4Event::ClientGone(client) => {
-                if let Some(slot) = &self.slot {
-                    // No encoder will read the slot until the next
-                    // subscription. A frame left there belongs to a session
-                    // that is over, and a duplicate of the last picture
-                    // presented as new is worse than a blank first frame.
-                    slot.clear();
-                }
                 // A catalog host has no single slot: each layer window's cell
                 // belongs to the factory. The windows this client held are
                 // read before its sessions go, so a window it leaves with
@@ -950,6 +954,17 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                     .collect();
                 for window in stale {
                     self.host.clear_layer_frame(window);
+                }
+                // Plan 2A has one slot shared by every client that subscribes
+                // to it. Clear it only once retirement left nobody watching:
+                // another client's picture must not be blanked because this one
+                // left. A frame left there belongs to a session that is over,
+                // and a duplicate of the last picture presented as new is worse
+                // than a blank first frame.
+                if self.clients_watching(self.config.window).is_empty()
+                    && let Some(slot) = &self.slot
+                {
+                    slot.clear();
                 }
                 outputs.extend(self.reconcile_requests());
                 outputs
@@ -2495,55 +2510,88 @@ fn window_messages_first(outputs: Vec<V4Output>) -> Vec<V4Output> {
 /// that client's own task, and an output that will not queue is decided here,
 /// per client.
 ///
+/// Media is coalesced before it is queued. One frame arrives as one
+/// `V4Output::Video` per packet, and the queue's item must be the whole frame:
+/// a 200-packet keyframe is one `route_media` call and one media slot, never
+/// 200 slots it cannot all fit into.
+///
 /// The ack/cancel hoist is preserved from the single-client loop: a stalled
 /// client must not swallow the message that releases a compositor buffer.
 ///
 /// This is the owner's only fan-out point, which also makes it the seam that is
 /// testable without an iroh endpoint: give it a table with two clients and one
-/// event's outputs, and read the two queues.
+/// event's outputs, and read the queues.
 async fn dispatch_outputs<F: StoredFrame + 'static>(
     host: &mut V4Host<F>,
     clients: &mut ClientTable,
     window: Option<&WindowIpcServer>,
     outputs: Vec<V4Output>,
 ) {
+    // The frame being gathered and whose it is. One event is one captured frame
+    // and each client's packets arrive together and in order, so a run is a
+    // frame.
+    let mut frame: Option<(ClientId, Vec<Vec<u8>>)> = None;
+
     for output in window_messages_first(outputs) {
         match output {
+            V4Output::Video { client, datagram } => match &mut frame {
+                Some((owner, packets)) if *owner == client => packets.push(datagram),
+                slot => {
+                    queue_frame(clients, slot.take());
+                    frame = Some((client, vec![datagram]));
+                }
+            },
             V4Output::WindowIpc(message) => {
+                queue_frame(clients, frame.take());
                 if !send_to_compositor(window, &message).await {
                     host.window_message_undelivered(&message);
                 }
             }
             output => {
-                let Some((client, output)) = client_output(output) else {
-                    continue;
-                };
-                let media = matches!(output, ClientOutput::Video(_));
-                if clients.route(client, output) {
-                    continue;
+                queue_frame(clients, frame.take());
+                if let Some((client, output)) = client_output(output) {
+                    queue_control(clients, client, output);
                 }
-                if !clients.contains(client) {
-                    // The connection task has already gone; its `ClientGone` is
-                    // queued or was handled. There is nobody to write to.
-                    tracing::debug!(%client, "dropping an output for a departed v4 client");
-                } else if media {
-                    // One slow client loses its own datagrams and nothing else:
-                    // isolation beats delivery, and the owner never blocks.
-                    tracing::debug!(
-                        %client,
-                        "dropping a v4 media datagram: the client's output queue is full"
-                    );
-                } else {
-                    // Control and close cannot be dropped without leaving the
-                    // client waiting for a message that will never come. Closing
-                    // it instead is the same rule the full-queue case names:
-                    // dropping the sender ends that client's connection task.
-                    tracing::warn!(
-                        %client,
-                        "closing a v4 client whose output queue will not take its control traffic"
-                    );
-                    clients.remove(client);
-                }
+            }
+        }
+    }
+    queue_frame(clients, frame.take());
+}
+
+/// Queue one gathered frame, logging a drop for that client only.
+fn queue_frame(clients: &mut ClientTable, frame: Option<(ClientId, Vec<Vec<u8>>)>) {
+    let Some((client, packets)) = frame else {
+        return;
+    };
+    if clients.route_media(client, packets) {
+        return;
+    }
+    if clients.contains(client) {
+        tracing::debug!(
+            %client,
+            "dropping a v4 media frame: the client's media queue is full"
+        );
+    } else {
+        tracing::debug!(%client, "dropping a v4 media frame for a departed v4 client");
+    }
+}
+
+/// Queue one non-media output on `client`'s control queue.
+///
+/// [`ClientTable::route`] closes a client whose control queue overflows and
+/// records [`CLOSE_OVERLOADED`](super::multi_client::CLOSE_OVERLOADED) for it, so
+/// a `false` here is already the decision, not a message to retry.
+fn queue_control(clients: &mut ClientTable, client: ClientId, output: ClientOutput) {
+    match output {
+        // A lone packet the coalescer never saw (a caller splitting by hand):
+        // still media, so it goes to the media queue as a one-packet frame.
+        ClientOutput::VideoFrame(packets) => queue_frame(clients, Some((client, packets))),
+        output => {
+            if !clients.route(client, output) {
+                tracing::debug!(
+                    %client,
+                    "dropping a v4 control output: the client is gone or was closed"
+                );
             }
         }
     }
@@ -2668,8 +2716,11 @@ impl<F: StoredFrame + 'static> V4Server<F> {
                         break;
                     };
                     let remote = connection.remote_id();
-                    let (outputs, queue) = mpsc::channel(CLIENT_OUTPUT_QUEUE);
-                    let client = clients.insert(outputs);
+                    let (control_tx, control_rx) = mpsc::channel(CLIENT_CONTROL_QUEUE);
+                    let (media_tx, media_rx) = mpsc::channel(CLIENT_MEDIA_FRAMES);
+                    let handle = ClientHandle::new(control_tx, media_tx);
+                    let close_code = Arc::clone(&handle.close_code);
+                    let client = clients.insert(handle);
                     tracing::info!(
                         %client,
                         remote = %remote.fmt_short(),
@@ -2679,8 +2730,9 @@ impl<F: StoredFrame + 'static> V4Server<F> {
                         connection,
                         client,
                         event_tx.clone(),
-                        queue,
-                        window.clone(),
+                        control_rx,
+                        media_rx,
+                        close_code,
                     )));
                 }
                 event = events.recv() => {
@@ -2781,12 +2833,32 @@ mod tests {
                 client: 4,
                 datagram: vec![2]
             }),
-            Some((4, ClientOutput::Video(vec![2])))
+            Some((4, ClientOutput::VideoFrame(vec![vec![2]]))),
+            "a lone datagram is a one-packet frame"
         );
         assert_eq!(
             client_output(V4Output::WindowIpc(WindowIpc::BufferCancel(9))),
             None
         );
+    }
+
+    /// Add a client to `clients` and hand back its two receivers.
+    fn attach(
+        clients: &mut ClientTable,
+        control: usize,
+        media: usize,
+    ) -> (
+        ClientId,
+        mpsc::Receiver<ClientOutput>,
+        mpsc::Receiver<Vec<Vec<u8>>>,
+    ) {
+        let (control_tx, control_rx) = mpsc::channel(control);
+        let (media_tx, media_rx) = mpsc::channel(media);
+        (
+            clients.insert(ClientHandle::new(control_tx, media_tx)),
+            control_rx,
+            media_rx,
+        )
     }
 
     /// The owner's fan-out: an output goes to the queue of the client it names
@@ -2796,10 +2868,10 @@ mod tests {
     async fn an_event_output_reaches_only_the_client_it_names() {
         let (mut host, _seen) = host();
         let mut clients = ClientTable::new();
-        let (one, mut one_rx) = mpsc::channel(CLIENT_OUTPUT_QUEUE);
-        let (two, mut two_rx) = mpsc::channel(CLIENT_OUTPUT_QUEUE);
-        let one_id = clients.insert(one);
-        let two_id = clients.insert(two);
+        let (one_id, mut one_control, mut one_media) =
+            attach(&mut clients, CLIENT_CONTROL_QUEUE, CLIENT_MEDIA_FRAMES);
+        let (two_id, mut two_control, _two_media) =
+            attach(&mut clients, CLIENT_CONTROL_QUEUE, CLIENT_MEDIA_FRAMES);
         assert_eq!(one_id, CLIENT, "a single client is still client 1");
 
         let outputs = host.handle(V4Event::Control {
@@ -2809,68 +2881,94 @@ mod tests {
         dispatch_outputs(&mut host, &mut clients, None, outputs).await;
 
         assert!(
-            one_rx.try_recv().is_err(),
+            one_control.try_recv().is_err(),
             "client 1's queue never sees client 2's catalog replay"
         );
-        let ClientOutput::Control(bytes) = two_rx.try_recv().expect("client 2 is answered") else {
+        assert!(one_media.try_recv().is_err());
+        let ClientOutput::Control(bytes) = two_control.try_recv().expect("client 2 is answered")
+        else {
             panic!("the catalog replay is control traffic");
         };
         assert!(matches!(decode(&bytes), ControlMessage::WindowOpened(_)));
     }
 
-    /// A full media queue costs one datagram and nothing else: the client stays
-    /// registered so the next frame can arrive.
+    /// A 200-packet frame is one media slot, not 200. The packet-slot queue this
+    /// replaced overflowed inside a single keyframe for a healthy client, and a
+    /// decoder cannot use a frame with packets missing.
     #[tokio::test]
-    async fn a_full_media_queue_drops_one_datagram_and_keeps_the_client() {
+    async fn a_frame_of_two_hundred_packets_takes_one_media_slot() {
         let (mut host, _seen) = host();
         let mut clients = ClientTable::new();
-        let (queue, mut queue_rx) = mpsc::channel(1);
-        let client = clients.insert(queue);
+        let (client, mut control, mut media) =
+            attach(&mut clients, CLIENT_CONTROL_QUEUE, CLIENT_MEDIA_FRAMES);
 
-        dispatch_outputs(
-            &mut host,
-            &mut clients,
-            None,
-            vec![
-                V4Output::Video {
-                    client,
-                    datagram: vec![1],
-                },
-                V4Output::Video {
-                    client,
-                    datagram: vec![2],
-                },
-            ],
-        )
-        .await;
+        let frame: Vec<V4Output> = (0..200)
+            .map(|n| V4Output::Video {
+                client,
+                datagram: vec![n as u8; 8],
+            })
+            .collect();
+        dispatch_outputs(&mut host, &mut clients, None, frame).await;
+
+        let packets = media.try_recv().expect("the whole frame is one slot");
+        assert_eq!(packets.len(), 200, "no packet was dropped");
+        for (n, packet) in packets.iter().enumerate() {
+            assert_eq!(*packet, vec![n as u8; 8], "packet {n} kept its place");
+        }
+        assert!(
+            media.try_recv().is_err(),
+            "the frame took exactly one media slot"
+        );
+        assert!(control.try_recv().is_err());
+        assert!(clients.contains(client));
+    }
+
+    /// A full media queue costs one frame and nothing else: the client stays
+    /// registered so its next frame can still arrive.
+    #[tokio::test]
+    async fn a_full_media_queue_drops_one_frame_and_keeps_the_client() {
+        let (mut host, _seen) = host();
+        let mut clients = ClientTable::new();
+        let (client, mut control, mut media) = attach(&mut clients, CLIENT_CONTROL_QUEUE, 1);
+
+        for datagram in [vec![1u8], vec![2u8]] {
+            dispatch_outputs(
+                &mut host,
+                &mut clients,
+                None,
+                vec![V4Output::Video { client, datagram }],
+            )
+            .await;
+        }
 
         assert!(
             clients.contains(client),
-            "a dropped datagram is not a dropped client"
+            "a dropped frame is not a dropped client"
         );
-        assert_eq!(
-            queue_rx.try_recv().expect("the first datagram"),
-            ClientOutput::Video(vec![1])
+        assert_eq!(media.try_recv().expect("the first frame"), vec![vec![1u8]]);
+        assert!(
+            media.try_recv().is_err(),
+            "the second frame was dropped, not queued"
         );
         assert!(
-            queue_rx.try_recv().is_err(),
-            "the second datagram was dropped, not queued"
+            control.try_recv().is_err(),
+            "a media overflow does not touch control"
         );
     }
 
-    /// Control cannot be dropped: a client whose queue will not take it is
-    /// closed, and only that client.
+    /// Control cannot be dropped: a client whose control queue will not take it
+    /// is closed (with a reason its connection reports), and only that client.
     #[tokio::test]
     async fn a_full_control_queue_closes_only_that_client() {
         let (mut host, _seen) = host();
         let mut clients = ClientTable::new();
-        let (one, mut one_rx) = mpsc::channel(1);
-        let (two, mut two_rx) = mpsc::channel(CLIENT_OUTPUT_QUEUE);
-        let one_id = clients.insert(one);
-        let two_id = clients.insert(two);
+        let (one_id, mut one_control, mut one_media) = attach(&mut clients, 1, CLIENT_MEDIA_FRAMES);
+        let (two_id, mut two_control, _two_media) =
+            attach(&mut clients, CLIENT_CONTROL_QUEUE, CLIENT_MEDIA_FRAMES);
 
-        // Fill client 1's one slot so its catalog replay cannot be queued.
-        assert!(clients.route(one_id, ClientOutput::Video(vec![0])));
+        // Fill client 1's one control slot so its catalog replay cannot be
+        // queued.
+        assert!(clients.route(one_id, ClientOutput::Control(vec![0])));
 
         let outputs = host.handle(V4Event::Control {
             client: one_id,
@@ -2883,10 +2981,17 @@ mod tests {
             "a client that cannot take control is closed"
         );
         assert!(clients.contains(two_id), "the other client is untouched");
-        assert!(two_rx.try_recv().is_err(), "the other client saw nothing");
+        assert!(
+            two_control.try_recv().is_err(),
+            "the other client saw nothing"
+        );
+        assert!(
+            one_media.try_recv().is_err(),
+            "control overflow is not media"
+        );
         assert_eq!(
-            one_rx.try_recv().expect("the queued datagram"),
-            ClientOutput::Video(vec![0])
+            one_control.try_recv().expect("the queued control"),
+            ClientOutput::Control(vec![0])
         );
     }
 

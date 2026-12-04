@@ -361,8 +361,8 @@ async fn two_capturable_windows(ticket: &NestriTicket) -> Vec<WindowInfo> {
                     return last;
                 }
             }
-            // A busy host closes the dial before its catalog; that is what the
-            // real client retries too.
+            // A host that closes the dial before its catalog is retried, as the
+            // real client does.
             Err(_) => {}
         }
         if Instant::now() >= deadline {
