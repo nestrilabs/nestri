@@ -350,6 +350,12 @@ pub struct MultiWindowApp {
     /// selected; this only governs follow-up `Opened` messages.
     catalog: CatalogMode,
     stop: Arc<AtomicBool>,
+    /// Windows with an `Open` that has not been realized yet: the startup
+    /// plan's slots plus any window the catalog admitted later. Liveness counts
+    /// these beside bound presenters, so a planned or admitted window waiting
+    /// for its native window does not make the app look finished. A slot
+    /// emptied by a user close is not in this set.
+    pending_opens: HashSet<RemoteWindowId>,
     /// Where each remote window was last placed, for the life of the app --
     /// which is one process's presentation run. Keyed by remote id so a
     /// presenter that closes and is presented again returns to its own
@@ -374,17 +380,30 @@ pub struct MultiWindowApp {
 impl MultiWindowApp {
     /// `catalog` decides which windows the host opens later; the plan passed
     /// here is already the selection for the windows present at startup.
+    ///
+    /// The mode must admit every planned id, or a planned window's own
+    /// `Opened` replay would be ignored. Task 10 builds both from the same CLI
+    /// selection; the assert catches a caller that lets them disagree.
     pub fn new(
         plan: WindowPlan,
         config: MultiConfig,
         catalog: CatalogMode,
         stop: Arc<AtomicBool>,
     ) -> Self {
+        for spec in &plan.windows {
+            debug_assert!(
+                catalog.admits(spec.id),
+                "planned window {} is not admitted by CatalogMode",
+                spec.id
+            );
+        }
+        let pending_opens = plan.windows.iter().map(|spec| spec.id).collect();
         Self {
             presenters: PresenterRegistry::new(plan),
             config,
             catalog,
             stop,
+            pending_opens,
             placement: PlacementMemory::new(),
             focus: FocusOwner::default(),
             runtime: tokio::runtime::Handle::current(),
@@ -394,10 +413,6 @@ impl MultiWindowApp {
     }
 
     /// Open one native window and one presenter per planned spec.
-    ///
-    /// `Reconstructor` is built first so the presenter's decoder can share its
-    /// Vulkan device; the profile passed to `start_presenter_session` is the
-    /// spec's own, built here and never re-derived from the session config.
     fn open_presenters(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let specs: Vec<WindowSpec> = self.presenters.specs().cloned().collect();
         if specs.is_empty() {
@@ -407,89 +422,138 @@ impl MultiWindowApp {
         // exists, so there is nothing half-built to tear down.
         ensure_unique_specs(&specs)?;
 
-        // One monitor for the whole plan: a cascade across displays is not
-        // meaningful when the plan has no notion of which display a remote
-        // window belongs to.
+        for spec in specs {
+            self.open_window(event_loop, spec)?;
+        }
+        Ok(())
+    }
+
+    /// Open one native window and one presenter for `spec`.
+    ///
+    /// This is the startup path factored out so a catalog `Open` can be
+    /// realized after the event loop is running. It creates the window,
+    /// renderer, profile and session, binds them to the spec's slot and records
+    /// the new window's idle-redraw floor. A spec that already has a bound
+    /// presenter is a no-op: a replayed `Opened` must not create a second
+    /// window. A slot that exists empty is refreshed to `spec` and bound.
+    pub fn open_window(&mut self, event_loop: &ActiveEventLoop, spec: WindowSpec) -> Result<()> {
+        let id = spec.id;
+        // Resolve this before creating anything: one remote window has one
+        // presenter, and a second winit window for it would be unmatchable.
+        if self.presenters.window_for(id).is_some() {
+            tracing::debug!(window = id, "window is already presented");
+            self.pending_opens.remove(&id);
+            return Ok(());
+        }
+        if spec.width == 0 || spec.height == 0 {
+            self.pending_opens.remove(&id);
+            bail!("window {id} has no picture size");
+        }
+        let result = self.open_window_unbound(event_loop, spec);
+        // Whether the open succeeded or not, it is no longer waiting for this
+        // handler. A failed open leaves no pending window behind.
+        self.pending_opens.remove(&id);
+        result
+    }
+
+    /// Build the presenter for `spec` after the bound-id check, admitting or
+    /// refreshing its slot first.
+    fn open_window_unbound(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        spec: WindowSpec,
+    ) -> Result<()> {
+        let Some(spec) = admit_spec(&mut self.presenters, spec) else {
+            // The id became bound between the check and here, or the slot is
+            // already presented; either way there is nothing to create.
+            return Ok(());
+        };
+        // Placement is a function of the spec's position in the plan. A window
+        // appended by the catalog is placed after the planned ones.
+        let index = self
+            .presenters
+            .specs()
+            .position(|planned| planned.id == spec.id)
+            .unwrap_or_default();
+        // The plan has no notion of which display a remote window belongs to,
+        // so every presenter is placed against the same monitor choice.
         let monitor = presentation_monitor(event_loop);
 
-        for (index, spec) in specs.into_iter().enumerate() {
-            let mut attrs = Window::default_attributes()
-                .with_title(format!("Nestri window {}", spec.id))
-                .with_inner_size(PhysicalSize::new(spec.width, spec.height));
-            // Placement is in physical pixels, the same units as the inner
-            // size and as `Resized`. A platform that reports no monitor
-            // rectangle has nothing to place against; where a platform places
-            // windows itself (Wayland compositors do), the request is simply
-            // not honoured.
-            if let Some(monitor) = monitor {
-                let (x, y) =
-                    self.placement
-                        .place(spec.id, index, (spec.width, spec.height), monitor);
-                attrs = attrs.with_position(PhysicalPosition::new(x, y));
-                tracing::debug!(window = spec.id, x, y, "placing presenter");
-            }
-            let window = Arc::new(
-                event_loop
-                    .create_window(attrs)
-                    .with_context(|| format!("opening the native window for {}", spec.id))?,
-            );
-
-            let surface: Arc<dyn PresentSurface> = Arc::new(WinitSurface(window.clone()));
-            // A cursor of its own until a session hands over the host's.
-            let cursor_state = Arc::new(tokio::sync::Mutex::new(nesrecon::CursorState::default()));
-            let renderer = Reconstructor::new(surface, cursor_state)
-                .with_context(|| format!("building the renderer for window {}", spec.id))?;
-
-            let profile = presenter_profile(
-                v4_id_from_codec(self.config.codec),
-                &spec,
-                self.config.bitrate_kbps,
-            )
-            .with_context(|| format!("negotiating the profile for window {}", spec.id))?;
-
-            // One presenter, one stop. A stream ending or a window vanishing
-            // closes this presenter only; the app-level stop remains the
-            // all-windows exit in `about_to_wait`.
-            let stop = Arc::new(AtomicBool::new(false));
-            let session = start_presenter_session(
-                self.config.presenter_config(&spec),
-                profile,
-                window.clone(),
-                renderer.shared_decode_device(),
-                &self.runtime,
-                stop.clone(),
-                // A multi presenter must never exit the process: a missing
-                // window closes this presenter and leaves its siblings alone.
-                false,
-            )
-            .with_context(|| format!("starting the v4 session for window {}", spec.id))?;
-
-            let window_id = window.id();
-            let presenter = Presenter {
-                window,
-                session,
-                renderer,
-                stop,
-                surface_size: (spec.width, spec.height),
-            };
-            if let Err(mut rejected) = self.presenters.attach(spec.id, window_id, presenter) {
-                // Backstop only: `ensure_unique_specs` and winit's unique
-                // WindowIds should make this unreachable. Keep the window
-                // alive across the drop and tear the presenter down cleanly.
-                let window_keepalive = rejected.window.clone();
-                Self::stop_presenter(&mut rejected);
-                drop(rejected);
-                drop(window_keepalive);
-                bail!("window {} could not be bound to its presenter", spec.id);
-            }
-            self.last_redraw.insert(window_id, Instant::now());
-            tracing::info!(
-                window = spec.id,
-                width = spec.width,
-                height = spec.height,
-                "presenting v4 window"
-            );
+        let mut attrs = Window::default_attributes()
+            .with_title(format!("Nestri window {}", spec.id))
+            .with_inner_size(PhysicalSize::new(spec.width, spec.height));
+        // Placement is in physical pixels, the same units as the inner size
+        // and as `Resized`. A platform that reports no monitor rectangle has
+        // nothing to place against; where a platform places windows itself
+        // (Wayland compositors do), the request is simply not honoured.
+        if let Some(monitor) = monitor {
+            let (x, y) = self
+                .placement
+                .place(spec.id, index, (spec.width, spec.height), monitor);
+            attrs = attrs.with_position(PhysicalPosition::new(x, y));
+            tracing::debug!(window = spec.id, x, y, "placing presenter");
         }
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .with_context(|| format!("opening the native window for {}", spec.id))?,
+        );
+
+        let surface: Arc<dyn PresentSurface> = Arc::new(WinitSurface(window.clone()));
+        // A cursor of its own until a session hands over the host's.
+        let cursor_state = Arc::new(tokio::sync::Mutex::new(nesrecon::CursorState::default()));
+        let renderer = Reconstructor::new(surface, cursor_state)
+            .with_context(|| format!("building the renderer for window {}", spec.id))?;
+
+        let profile = presenter_profile(
+            v4_id_from_codec(self.config.codec),
+            &spec,
+            self.config.bitrate_kbps,
+        )
+        .with_context(|| format!("negotiating the profile for window {}", spec.id))?;
+
+        // One presenter, one stop. A stream ending or a window vanishing
+        // closes this presenter only; the app-level stop remains the
+        // all-windows exit in `about_to_wait`.
+        let stop = Arc::new(AtomicBool::new(false));
+        let session = start_presenter_session(
+            self.config.presenter_config(&spec),
+            profile,
+            window.clone(),
+            renderer.shared_decode_device(),
+            &self.runtime,
+            stop.clone(),
+            // A multi presenter must never exit the process: a missing window
+            // closes this presenter and leaves its siblings alone.
+            false,
+        )
+        .with_context(|| format!("starting the v4 session for window {}", spec.id))?;
+
+        let window_id = window.id();
+        let presenter = Presenter {
+            window,
+            session,
+            renderer,
+            stop,
+            surface_size: (spec.width, spec.height),
+        };
+        if let Err(mut rejected) = self.presenters.attach(spec.id, window_id, presenter) {
+            // Backstop only: duplicate admission and winit's unique WindowIds
+            // should make this unreachable. Keep the window alive across the
+            // drop and tear the presenter down cleanly.
+            let window_keepalive = rejected.window.clone();
+            Self::stop_presenter(&mut rejected);
+            drop(rejected);
+            drop(window_keepalive);
+            bail!("window {} could not be bound to its presenter", spec.id);
+        }
+        self.last_redraw.insert(window_id, Instant::now());
+        tracing::info!(
+            window = spec.id,
+            width = spec.width,
+            height = spec.height,
+            "presenting v4 window"
+        );
         Ok(())
     }
 
@@ -503,11 +567,11 @@ impl MultiWindowApp {
     ///
     /// The registry's specs are updated here and any presenter the catalog
     /// closed is stopped and dropped, but no native window can be created:
-    /// this has no [`ActiveEventLoop`]. The returned actions are the intent a
-    /// later handler applies with the event loop. In particular a `Changed`
-    /// only updates the expected picture; the presenter's existing v4 session
-    /// receives its own host `WindowChanged` and resubscribes itself, so this
-    /// never re-dials or restarts a presenter.
+    /// this has no [`ActiveEventLoop`]. The returned actions are the intent
+    /// [`Self::apply_actions`] realizes with the event loop. In particular a
+    /// `Changed` only updates the expected picture; the presenter's existing v4
+    /// session receives its own host `WindowChanged` and resubscribes itself,
+    /// so this never re-dials or restarts a presenter.
     pub fn apply_catalog(&mut self, update: CatalogUpdate) -> Vec<AppAction> {
         let (actions, removed) = route_catalog(&mut self.presenters, &self.catalog, update);
         for (window, mut presenter) in removed {
@@ -520,7 +584,81 @@ impl MultiWindowApp {
             self.last_redraw.remove(&window);
             self.focus.release(window);
         }
+        // An `Open` is admitted but not presented until `apply_actions` has the
+        // event loop. Remember it as live work so an intervening
+        // `about_to_wait` cannot mistake the app for finished.
+        for action in &actions {
+            match action {
+                AppAction::Open(spec) => {
+                    self.pending_opens.insert(spec.id);
+                }
+                AppAction::CloseRemote(id) => {
+                    self.pending_opens.remove(id);
+                }
+                _ => {}
+            }
+        }
         actions
+    }
+
+    /// Realize catalog actions with the event loop.
+    ///
+    /// `Open` creates exactly one native window and presenter through
+    /// [`Self::open_window`]. `CloseRemote` is normally already applied by
+    /// [`Self::apply_catalog`]; if a presenter is still bound it is closed
+    /// here, and a repeated action finds nothing. `Changed` is deliberately
+    /// inert: the spec was updated in place and the presenter's existing v4
+    /// session resubscribes itself after the host's own `WindowChanged`.
+    pub fn apply_actions(&mut self, event_loop: &ActiveEventLoop, actions: Vec<AppAction>) {
+        for action in actions {
+            match action {
+                AppAction::Open(spec) => {
+                    if let Err(error) = self.open_window(event_loop, spec) {
+                        tracing::error!("catalog window open failed: {error:#}");
+                    }
+                }
+                AppAction::CloseRemote(id) => {
+                    // Idempotent whether `apply_catalog` already removed the
+                    // presenter or this action is being replayed: only a still
+                    // bound window is closed.
+                    if let Some(window) = self.presenters.window_for(id) {
+                        self.close_presenter(window);
+                    }
+                    self.pending_opens.remove(&id);
+                }
+                AppAction::Changed(id, spec) => {
+                    tracing::debug!(
+                        window = id,
+                        width = spec.width,
+                        height = spec.height,
+                        "catalog picture change already applied"
+                    );
+                }
+                AppAction::Close(_)
+                | AppAction::Redraw(_)
+                | AppAction::Focus(_)
+                | AppAction::Resize(..)
+                | AppAction::Ignore => {
+                    // Window-event actions are not catalog work.
+                }
+            }
+        }
+        if !self.is_live() {
+            self.stop.store(true, Ordering::SeqCst);
+            event_loop.exit();
+        }
+    }
+
+    /// Whether presentation still has work: a bound presenter, or a planned or
+    /// catalog-admitted window whose `Open` is waiting for the event-loop
+    /// handler.
+    ///
+    /// A planned slot emptied by a user close is not work; otherwise closing
+    /// the last window would never end the run. An admitted-but-unbound slot
+    /// (a dead presenter re-announced, or an `Open` just returned) is work and
+    /// keeps the loop alive until the handler realizes it.
+    fn is_live(&self) -> bool {
+        !self.presenters.is_empty() || !self.pending_opens.is_empty()
     }
 
     /// Tear down every presenter. Idempotent: a second call finds nothing.
@@ -537,6 +675,7 @@ impl MultiWindowApp {
         }
         self.last_redraw.clear();
         self.focus = FocusOwner::default();
+        self.pending_opens.clear();
     }
 
     /// Close one presenter, keeping every sibling.
@@ -567,7 +706,7 @@ impl MultiWindowApp {
 ///
 /// The catalog variants are intent, not actions that `window_event` applies:
 /// [`MultiWindowApp::apply_catalog`] returns them without a native window, and
-/// the later event-loop handler creates or closes the winit window they name.
+/// [`MultiWindowApp::apply_actions`] realizes them with the event loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppAction {
     Close(WindowId),
@@ -578,8 +717,10 @@ pub enum AppAction {
     Resize(WindowId, u32, u32),
     /// Open a native window and one presenter for a newly catalogued window.
     Open(WindowSpec),
-    /// The catalog closed this remote window: remove its native window and
-    /// presenter, leaving every sibling alone.
+    /// The catalog closed this remote window. A report of a teardown that
+    /// `apply_catalog` already performed: the slot and any presenter were
+    /// removed before this action was returned, so applying it again is a
+    /// no-op unless a presenter is still bound.
     CloseRemote(RemoteWindowId),
     /// The catalog changed this remote window's picture. The spec is updated;
     /// the existing presenter's session handles the resubscribe itself.
@@ -632,6 +773,30 @@ fn spec_from_info(info: &WindowInfo) -> Option<WindowSpec> {
     })
 }
 
+/// Admit one window spec for presentation.
+///
+/// A bound id is refused so a replayed `Opened` cannot create a second
+/// presenter. A slot that exists without a presenter (a dead presenter, or an
+/// `Open` awaiting the event loop) is refreshed in place; a new id is appended.
+/// Returns the spec to present, or `None` when the id is already bound.
+pub(crate) fn admit_spec<P>(
+    registry: &mut PresenterRegistry<P>,
+    spec: WindowSpec,
+) -> Option<WindowSpec> {
+    if registry.window_for(spec.id).is_some() {
+        return None;
+    }
+    match registry.spec_mut(spec.id) {
+        Some(current) => *current = spec.clone(),
+        None => {
+            if !registry.add_spec(spec.clone()) {
+                return None;
+            }
+        }
+    }
+    Some(spec)
+}
+
 /// Apply one catalog update to the planned slots, returning intent.
 ///
 /// Pure: it touches only the registry's specs and takes no display, Vulkan
@@ -662,10 +827,10 @@ pub(crate) fn route_catalog<P>(
                 );
                 return (Vec::new(), Vec::new());
             };
-            if !registry.add_spec(spec.clone()) {
-                tracing::debug!(window = info.id, "catalog window is already planned");
+            let Some(spec) = admit_spec(registry, spec) else {
+                tracing::debug!(window = info.id, "catalog window is already presented");
                 return (Vec::new(), Vec::new());
-            }
+            };
             (vec![AppAction::Open(spec)], Vec::new())
         }
         CatalogUpdate::Changed(info) => {
@@ -680,6 +845,13 @@ pub(crate) fn route_catalog<P>(
                 tracing::debug!(window = info.id, "catalog change for an unpresented window");
                 return (Vec::new(), Vec::new());
             };
+            // Title, focus and the other metadata a `WindowChanged` can carry
+            // are not a picture change: only a different committed size asks
+            // the spec (and the session's resubscribe) to move.
+            if spec.width == picture.width && spec.height == picture.height {
+                tracing::trace!(window = info.id, "catalog change without a new picture");
+                return (Vec::new(), Vec::new());
+            }
             // The slot keeps its position; only the committed picture moves.
             // The presenter already bound to this slot is untouched: its own
             // session receives the host's `WindowChanged` and resubscribes.
@@ -785,7 +957,7 @@ impl ApplicationHandler for MultiWindowApp {
         match decide(id, &event) {
             AppAction::Close(window) => {
                 self.close_presenter(window);
-                if self.presenters.is_empty() {
+                if !self.is_live() {
                     self.stop.store(true, Ordering::SeqCst);
                     event_loop.exit();
                 }
@@ -859,7 +1031,7 @@ impl ApplicationHandler for MultiWindowApp {
         for window in ended {
             self.close_presenter(window);
         }
-        if self.presenters.is_empty() {
+        if !self.is_live() {
             self.stop.store(true, Ordering::SeqCst);
             event_loop.exit();
             return;
@@ -1198,7 +1370,7 @@ mod tests {
     /// and an `Open` intent. The app records that intent; it cannot create a
     /// window here, so no presenter is bound until the event-loop handler runs.
     #[test]
-    fn a_new_window_opens_one_presenter_when_all_is_selected() {
+    fn an_opened_window_adds_one_spec_and_returns_open_when_all_is_selected() {
         let mut registry =
             PresenterRegistry::<CountingPresenter>::new(plan(vec![spec(2, 1280, 720)]));
 
@@ -1257,6 +1429,9 @@ mod tests {
             registry.specs().map(|spec| spec.id).collect::<Vec<_>>(),
             vec![2, 7]
         );
+        registry
+            .attach(7, winit_id(101), CountingPresenter::default())
+            .expect("window 7 is admitted and has a slot");
 
         let (duplicate, _) = route_catalog(
             &mut registry,
@@ -1265,9 +1440,14 @@ mod tests {
         );
         assert!(
             duplicate.is_empty(),
-            "a window already planned is not appended twice"
+            "a bound window is not appended or re-opened"
         );
         assert_eq!(registry.specs().filter(|spec| spec.id == 7).count(), 1);
+        assert_eq!(
+            registry.spec_mut(7),
+            Some(&mut spec(7, 1024, 768)),
+            "a bound duplicate does not rewrite the spec"
+        );
     }
 
     /// Closing one catalog window removes exactly its slot and presenter.
@@ -1305,6 +1485,13 @@ mod tests {
         let (window, presenter) = removed.into_iter().next().unwrap();
         assert_eq!(window, winit_id(100), "the closed window is the right one");
         assert_eq!(presenter.redraws, 4);
+
+        // The action is a report of a teardown that already happened: replaying
+        // the same close changes nothing.
+        let (again, removed_again) =
+            route_catalog(&mut registry, &CatalogMode::All, CatalogUpdate::Closed(2));
+        assert!(again.is_empty(), "CloseRemote is applied once");
+        assert!(removed_again.is_empty(), "no presenter is taken twice");
 
         assert!(
             registry.specs().all(|spec| spec.id != 2),
@@ -1412,6 +1599,129 @@ mod tests {
         assert_eq!(registry.spec_mut(2), Some(&mut spec(2, 1280, 720)));
     }
 
+    /// A `WindowChanged` that carries only title or focus metadata is not a
+    /// picture change: no action, no spec write, no presenter work.
+    #[test]
+    fn a_change_without_a_new_picture_is_not_an_action() {
+        let mut registry =
+            PresenterRegistry::new(plan(vec![spec(2, 1280, 720), spec(7, 800, 600)]));
+        registry
+            .attach(7, winit_id(101), CountingPresenter::default())
+            .expect("window 7 has a slot");
+
+        let mut renamed = catalog_info(7, 800, 600);
+        renamed.title = "a different title".to_owned();
+        renamed.focused = true;
+
+        let (actions, removed) = route_catalog(
+            &mut registry,
+            &CatalogMode::All,
+            CatalogUpdate::Changed(renamed),
+        );
+
+        assert!(
+            actions.is_empty(),
+            "metadata alone does not move the picture"
+        );
+        assert!(removed.is_empty(), "no presenter is touched");
+        assert_eq!(
+            registry.spec_mut(7),
+            Some(&mut spec(7, 800, 600)),
+            "the picture is exactly as it was"
+        );
+        assert!(
+            !registry.presenter_mut(winit_id(101)).unwrap().stopped,
+            "the presenter keeps its session"
+        );
+    }
+
+    /// A presenter that died leaves its planned slot empty. The host
+    /// re-announcing that window refreshes the old slot and asks for it to be
+    /// opened again; it does not append a duplicate and does not stay lost.
+    #[test]
+    fn a_reopened_window_re_admits_its_empty_slot() {
+        let mut registry = PresenterRegistry::new(plan(vec![spec(2, 1280, 720)]));
+        registry
+            .attach(2, winit_id(100), CountingPresenter::default())
+            .expect("window 2 has a slot");
+        let (_, _presenter) = registry
+            .remove(winit_id(100))
+            .expect("the presenter is removed by a close");
+        assert_eq!(registry.len(), 0, "the slot is empty, not gone");
+
+        let (actions, removed) = route_catalog(
+            &mut registry,
+            &CatalogMode::Only(HashSet::from([2])),
+            CatalogUpdate::Opened(catalog_info(2, 1024, 768)),
+        );
+
+        assert_eq!(actions, vec![AppAction::Open(spec(2, 1024, 768))]);
+        assert!(removed.is_empty());
+        assert_eq!(
+            registry.specs().map(|spec| spec.id).collect::<Vec<_>>(),
+            vec![2],
+            "the existing slot is reused, not appended"
+        );
+        assert_eq!(
+            registry.spec_mut(2),
+            Some(&mut spec(2, 1024, 768)),
+            "the re-announced picture replaces the stale one"
+        );
+    }
+
+    /// `open_window` needs an event loop, so this exercises its pure path:
+    /// admit the new id into the registry and bind exactly one fake presenter.
+    /// A bound id is refused so a replayed `Opened` cannot build a second
+    /// window.
+    #[test]
+    fn open_window_binds_one_presenter_for_the_new_id_and_leaves_siblings_untouched() {
+        let mut registry = PresenterRegistry::new(plan(vec![spec(2, 1280, 720)]));
+        registry
+            .attach(
+                2,
+                winit_id(100),
+                CountingPresenter {
+                    redraws: 4,
+                    stopped: false,
+                },
+            )
+            .expect("window 2 has a slot");
+
+        let admitted = admit_spec(&mut registry, spec(7, 1024, 768))
+            .expect("a new id is admitted for opening");
+        assert_eq!(admitted, spec(7, 1024, 768));
+        registry
+            .attach(
+                admitted.id,
+                winit_id(101),
+                CountingPresenter {
+                    redraws: 2,
+                    stopped: false,
+                },
+            )
+            .expect("window 7 binds one presenter");
+
+        assert_eq!(registry.len(), 2, "one new presenter, one sibling");
+        assert_eq!(registry.window_for(7), Some(winit_id(101)));
+        assert_eq!(registry.spec_mut(7), Some(&mut spec(7, 1024, 768)));
+        let sibling = registry
+            .presenter_mut(winit_id(100))
+            .expect("the sibling presenter is untouched");
+        assert_eq!(sibling.redraws, 4);
+        assert!(!sibling.stopped);
+
+        assert!(
+            admit_spec(&mut registry, spec(7, 640, 480)).is_none(),
+            "a bound id is not admitted again, so no second window is built"
+        );
+        assert_eq!(
+            registry.spec_mut(7),
+            Some(&mut spec(7, 1024, 768)),
+            "the refused re-open does not rewrite the live spec"
+        );
+        assert_eq!(registry.len(), 2);
+    }
+
     /// The catalog's committed picture is the only size. A zero-size open
     /// adds no slot and a zero-size change leaves the old picture untouched:
     /// neither is replaced by a default.
@@ -1514,7 +1824,7 @@ mod tests {
         let mut app = MultiWindowApp::new(
             plan(vec![spec(2, 1280, 720)]),
             config,
-            CatalogMode::Only(HashSet::from([7])),
+            CatalogMode::Only(HashSet::from([2, 7])),
             Arc::new(AtomicBool::new(false)),
         );
 
@@ -1532,9 +1842,17 @@ mod tests {
             0,
             "the app records a spec; it creates no presenter without an event loop"
         );
+        assert!(
+            app.is_live(),
+            "an admitted window waiting for its presenter keeps the app alive"
+        );
+        assert!(
+            app.pending_opens.contains(&7),
+            "the Open is pending until apply_actions realizes it"
+        );
 
         let ignored = app.apply_catalog(CatalogUpdate::Opened(catalog_info(8, 800, 600)));
-        assert!(ignored.is_empty(), "Only([7]) ignores window 8");
+        assert!(ignored.is_empty(), "Only([2, 7]) ignores window 8");
         assert_eq!(app.presenters.specs().count(), 2);
 
         let changed = app.apply_catalog(CatalogUpdate::Changed(catalog_info(7, 640, 480)));
@@ -1553,6 +1871,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![2],
             "the closed window's slot is gone; the startup window remains"
+        );
+        assert!(
+            app.apply_catalog(CatalogUpdate::Closed(7)).is_empty(),
+            "a replayed catalog close is a no-op"
         );
     }
 
