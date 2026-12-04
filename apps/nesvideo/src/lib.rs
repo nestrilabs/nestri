@@ -26,6 +26,9 @@ use winit::window::{Fullscreen, Window, WindowId};
 use nesrecon::{PresentSurface, Reconstructor};
 use overlay::PaintOverlay;
 
+use multi::input::{ControlState, InputRoute, MenuAction, UiKeyEvent};
+use nesprotocol::v4::control::ControlMessage;
+
 /// The app owns the window; `nesrecon` owns the surface built from it and the
 /// present call made on it (decision 0039). This is the whole of the seam.
 /// Whether one key event should be sent to the game.
@@ -274,6 +277,17 @@ pub struct NestriApp {
     /// The v4 transport task, when `--v4` is in use. Distinct from
     /// `iroh_handle`, which is the v2 receiver; only one is ever set.
     v4_handle: Option<v4::V4SessionHandle>,
+    /// This client's side of the selected window's control handoff, when the
+    /// v4 path has a selected window. It is the same [`multi::input::ControlUi`]
+    /// a multi-window presenter owns: viewer by default, a local menu, and the
+    /// only thing that decides whether a key or pointer event is sent.
+    v4_control: Option<multi::input::ControlUi>,
+    /// Host control frames for the single v4 session, in arrival order.
+    /// Drained in `about_to_wait`; the driver never applies a grant.
+    v4_control_events: Option<mpsc::Receiver<nesprotocol::v4::control::ControlMessage>>,
+    /// The selected window's picture size, for normalizing pointer input. The
+    /// surface can be a different size when it is letterboxed.
+    v4_picture_size: Option<(u32, u32)>,
     audio_decode_handle: Option<nesclient::AudioDecodeHandle>,
     // Declared before `renderer` so it drops (joining the decode thread and
     // freeing GPU resources) before the renderer destroys the shared device.
@@ -399,6 +413,9 @@ impl NestriApp {
 
             iroh_handle: None,
             v4_handle: None,
+            v4_control: None,
+            v4_control_events: None,
+            v4_picture_size: None,
             audio_decode_handle: None,
             video_decode_handle: None,
             input_tx: None,
@@ -717,9 +734,21 @@ impl NestriApp {
             let Source::V4(config) = source else {
                 unreachable!("checked just above")
             };
-            if let Err(error) = v4::spawn_v4_session(config, self) {
-                tracing::error!("v4 session: {error:#}");
-                self.stop_signal.store(true, Ordering::SeqCst);
+            // The selected window is the presenter's remote id; input and the
+            // lease are addressed to it. A session with no window has nothing
+            // to address, so it stays a picture with no input state.
+            let picture = config.window.and_then(|_| config.window_size);
+            let control = v4::single_window_control(&config);
+            match v4::spawn_v4_session(config, self) {
+                Ok(control_events) => {
+                    self.v4_control = control;
+                    self.v4_control_events = Some(control_events);
+                    self.v4_picture_size = picture;
+                }
+                Err(error) => {
+                    tracing::error!("v4 session: {error:#}");
+                    self.stop_signal.store(true, Ordering::SeqCst);
+                }
             }
             return;
         }
@@ -947,6 +976,311 @@ impl NestriApp {
         }
     }
 
+    /// Queue one command on the single v4 session, if it is still open.
+    fn v4_send(&mut self, command: v4::SessionCommand) -> bool {
+        self.v4_handle
+            .as_ref()
+            .is_some_and(|handle| handle.send_command(command))
+    }
+
+    /// Queue a batch in order. A closed queue is the session ending; the rest
+    /// are dropped rather than retried, exactly as the multi path does.
+    fn v4_send_all(&mut self, commands: Vec<v4::SessionCommand>) {
+        for command in commands {
+            self.v4_send(command);
+        }
+    }
+
+    /// Give up the selected window's lease before the session stops.
+    ///
+    /// Held keys and buttons go first, then one `ControlReleased`, all on the
+    /// ordered command queue. `Finish` is left to [`v4::V4SessionHandle::stop`],
+    /// which appends it after these commands.
+    fn v4_release_before_close(&mut self) {
+        let Some(mut control) = self.v4_control.take() else {
+            return;
+        };
+        let commands = crate::multi::app::shutdown_commands(&mut control)
+            .into_iter()
+            .filter(|command| !matches!(command, v4::SessionCommand::Finish))
+            .collect();
+        self.v4_send_all(commands);
+        self.v4_control_events = None;
+        self.v4_picture_size = None;
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.control = None;
+        }
+    }
+
+    /// Ask the host for the selected window's input lease.
+    fn v4_request_control(&mut self) -> Option<u64> {
+        let (window, request_id, message) = {
+            let control = self.v4_control.as_mut()?;
+            let (request_id, message) = crate::multi::app::control_request_for(true, control)?;
+            (control.window(), request_id, message)
+        };
+        self.v4_send(v4::SessionCommand::Control(message));
+        tracing::info!(window, request_id, "requesting control");
+        Some(request_id)
+    }
+
+    /// Give the selected window's lease up, releasing every held input first.
+    fn v4_release_control(&mut self) -> bool {
+        let (window, commands) = {
+            let Some(control) = self.v4_control.as_mut() else {
+                return false;
+            };
+            if control.state() == ControlState::Viewer {
+                return false;
+            }
+            let window = control.window();
+            let mut commands: Vec<v4::SessionCommand> = control
+                .release_control()
+                .into_iter()
+                .map(v4::SessionCommand::Input)
+                .collect();
+            commands.push(v4::SessionCommand::Control(
+                ControlMessage::ControlReleased {
+                    window,
+                    reason: nesprotocol::v4::input::CONTROL_RELEASE_RELEASED,
+                },
+            ));
+            (window, commands)
+        };
+        self.v4_send_all(commands);
+        tracing::info!(window, "released control");
+        self.sync_v4_control_overlay();
+        true
+    }
+
+    /// Answer a relayed request for the selected window.
+    fn v4_decide_control(&mut self, accept: bool) -> bool {
+        let (window, decision) = {
+            let Some(control) = self.v4_control.as_mut() else {
+                return false;
+            };
+            (control.window(), control.resolve_request(accept))
+        };
+        let Some(request_id) = decision.request_id else {
+            return false;
+        };
+        let mut commands: Vec<v4::SessionCommand> = decision
+            .releases
+            .into_iter()
+            .map(v4::SessionCommand::Input)
+            .collect();
+        commands.push(v4::SessionCommand::Control(
+            ControlMessage::ControlDecision { request_id, accept },
+        ));
+        self.v4_send_all(commands);
+        tracing::info!(window, request_id, accept, "answered a control request");
+        self.sync_v4_control_overlay();
+        true
+    }
+
+    /// Run one local control-menu command. It never sends game input: each
+    /// action is the lease message (or local toggle) it names.
+    fn v4_menu_action(&mut self, action: MenuAction) {
+        match action {
+            MenuAction::RequestOrRelease => {
+                if self
+                    .v4_control
+                    .as_ref()
+                    .is_some_and(|control| control.state() == ControlState::Viewer)
+                {
+                    self.v4_request_control();
+                } else {
+                    self.v4_release_control();
+                }
+            }
+            MenuAction::Grant => {
+                self.v4_decide_control(true);
+            }
+            MenuAction::Decline => {
+                self.v4_decide_control(false);
+            }
+            MenuAction::ToggleCursors => {
+                if let Some(control) = self.v4_control.as_mut() {
+                    control.toggle_remote_cursors();
+                }
+            }
+        }
+        self.sync_v4_control_overlay();
+    }
+
+    /// Publish the open control menu's text to the debug overlay, or clear it.
+    ///
+    /// The `ControlUi` owns the state machine; the overlay only draws the text
+    /// it builds. When the debug overlay is off or the stats bar, the redraw
+    /// draws this text through `PaintOverlay` directly.
+    fn sync_v4_control_overlay(&mut self) {
+        let text = self
+            .v4_control
+            .as_ref()
+            .filter(|control| control.overlay_open())
+            .map(|control| control.control_menu_text());
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.control = text;
+        }
+    }
+
+    /// Route one native event to the single v4 session's control state.
+    ///
+    /// Returns `true` when the v4 path owns the event. Only then is the v2
+    /// input path skipped, so a file/live/gamepad session keeps its existing
+    /// behaviour untouched.
+    fn route_v4_window_event(&mut self, event: &WindowEvent) -> bool {
+        if self.v4_control.is_none() {
+            return false;
+        }
+        let mut commands: Vec<v4::SessionCommand> = Vec::new();
+        let mut menu_action = None;
+        let mut refresh_overlay = false;
+        {
+            let Some(control) = self.v4_control.as_mut() else {
+                return false;
+            };
+            match event {
+                WindowEvent::ModifiersChanged(modifiers) => {
+                    control.set_modifiers(modifiers.state())
+                }
+                WindowEvent::KeyboardInput { event, .. } => {
+                    let key = UiKeyEvent::from_winit(event);
+                    match control.key(&key) {
+                        InputRoute::Send(input) => {
+                            commands.push(v4::SessionCommand::Input(input));
+                        }
+                        InputRoute::Toggled => refresh_overlay = true,
+                        InputRoute::Menu(action) => menu_action = Some(action),
+                        InputRoute::Dropped => {}
+                    }
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    let surface = self
+                        .window
+                        .as_ref()
+                        .map(|window| {
+                            let size = window.inner_size();
+                            (size.width, size.height)
+                        })
+                        .unwrap_or((0, 0));
+                    let picture = self.v4_picture_size.unwrap_or(surface);
+                    let (x, y) =
+                        crate::multi::app::normalized_position(*position, surface, picture);
+                    if let InputRoute::Send(input) = control.pointer_motion(x, y) {
+                        commands.push(v4::SessionCommand::Input(input));
+                    }
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    if let Some(button) = crate::multi::app::pointer_button(*button) {
+                        let pressed = *state == ElementState::Pressed;
+                        if let InputRoute::Send(input) = control.pointer_button(button, pressed) {
+                            commands.push(v4::SessionCommand::Input(input));
+                        }
+                    }
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let (horizontal, amount) = crate::multi::app::wheel_delta(delta);
+                    if let InputRoute::Send(input) = control.scroll(horizontal, amount) {
+                        commands.push(v4::SessionCommand::Input(input));
+                    }
+                }
+                WindowEvent::Focused(focus) => {
+                    self.window_focused = *focus;
+                    if !*focus {
+                        let was_controller = control.is_controller();
+                        for release in control.focus_lost() {
+                            commands.push(v4::SessionCommand::Input(release));
+                        }
+                        if was_controller {
+                            let window = control.window();
+                            commands.push(v4::SessionCommand::Control(
+                                ControlMessage::ControlReleased {
+                                    window,
+                                    reason: nesprotocol::v4::input::CONTROL_RELEASE_RELEASED,
+                                },
+                            ));
+                            tracing::info!(
+                                window,
+                                "window lost focus; released held input and the lease"
+                            );
+                        }
+                        refresh_overlay = true;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        self.v4_send_all(commands);
+        if let Some(action) = menu_action {
+            self.v4_menu_action(action);
+        } else if refresh_overlay {
+            self.sync_v4_control_overlay();
+        }
+        true
+    }
+
+    /// Deliver every host control frame the single v4 session has received.
+    ///
+    /// Grants are applied only when they answer a request this `ControlUi`
+    /// made, through the same `grant_intent` the multi-window app uses. A
+    /// grant delivered with no request in flight is acknowledged and handed
+    /// straight back. The receiver is drained even when no window was selected,
+    /// so a queue that fills cannot stall the session driver.
+    fn drain_v4_control_events(&mut self) {
+        let Some(events) = self.v4_control_events.as_mut() else {
+            return;
+        };
+        let mut messages = Vec::new();
+        while let Ok(message) = events.try_recv() {
+            messages.push(message);
+        }
+        if messages.is_empty() {
+            return;
+        }
+        let mut commands = Vec::new();
+        let mut changed = false;
+        if let Some(control) = self.v4_control.as_mut() {
+            let remote = control.window();
+            for message in messages {
+                match message {
+                    ControlMessage::ControlGranted { window, lease, .. } if window == remote => {
+                        let (accepted, grant_commands) =
+                            crate::multi::app::grant_intent(control, lease);
+                        commands.extend(grant_commands);
+                        if accepted {
+                            tracing::info!(window = remote, lease, "control granted");
+                        } else {
+                            tracing::info!(
+                                window = remote,
+                                lease,
+                                "a grant that did not answer this window's request was released"
+                            );
+                        }
+                        changed = true;
+                    }
+                    other => {
+                        let before = control.state();
+                        commands.extend(v4::apply_control_event(control, other));
+                        changed |= control.state() != before;
+                    }
+                }
+            }
+        } else {
+            // No selected window: the frames name windows this client does not
+            // present, and leaving them unread would eventually block the
+            // driver's forwarding send.
+            tracing::debug!(
+                count = messages.len(),
+                "discarding v4 control frames: no window is selected"
+            );
+        }
+        self.v4_send_all(commands);
+        if changed {
+            self.sync_v4_control_overlay();
+        }
+    }
+
     fn window(&self) -> Option<Arc<Window>> {
         self.window.clone()
     }
@@ -980,6 +1314,14 @@ impl ApplicationHandler for NestriApp {
             None => return,
         };
 
+        // The v4 path owns input as one presenter: its `ControlUi` decides
+        // whether a viewer's key is dropped, a controller's key is sent, or
+        // the chord/menu is local. Returns false for lifecycle events, which
+        // fall through to the shell below.
+        if self.route_v4_window_event(&event) {
+            return;
+        }
+
         // The overlay's pointer, under the gate egui had: Alt held or the full
         // overlay up. What reaches the game is decided elsewhere.
         if self.alt_held || self.overlay_takes_input() {
@@ -990,6 +1332,7 @@ impl ApplicationHandler for NestriApp {
         match event {
             WindowEvent::CloseRequested => {
                 self.stop_signal.store(true, Ordering::SeqCst);
+                self.v4_release_before_close();
                 if let Some(h) = self.v4_handle.take() {
                     h.stop();
                 }
@@ -1261,6 +1604,7 @@ impl ApplicationHandler for NestriApp {
                 }
 
                 if self.stop_signal.load(Ordering::Relaxed) {
+                    self.v4_release_before_close();
                     if let Some(h) = self.v4_handle.take() {
                         h.stop();
                     }
@@ -1413,11 +1757,25 @@ impl ApplicationHandler for NestriApp {
                 let lobby_showing = self.lobby_showing();
                 let mut lobby_outcome = lobby::Outcome::Stay;
                 let overlay_draws = self.overlay.as_ref().is_some_and(|o| o.mode.draws());
+                // The control menu is local UI: text from the selected
+                // window's `ControlUi`, drawn even when the debug overlay is
+                // off or only the stats bar. The full debug overlay draws the
+                // same text through `DebugOverlay.control`.
+                let control_menu = self
+                    .v4_control
+                    .as_ref()
+                    .filter(|control| control.overlay_open())
+                    .map(|control| control.control_menu_text());
                 let mut overlay_frame: Option<(nespaint::Scene, f32)> = match self
                     .paint_overlay
                     .as_mut()
                 {
-                    Some(p) if lobby_showing || overlay_draws || home_held.is_some() => {
+                    Some(p)
+                        if lobby_showing
+                            || overlay_draws
+                            || home_held.is_some()
+                            || control_menu.is_some() =>
+                    {
                         // Input above is converted at this same scale, so
                         // the pointer and what it points at agree.
                         let sf = window.scale_factor() * self.overlay_scale;
@@ -1440,6 +1798,23 @@ impl ApplicationHandler for NestriApp {
                                 self.hub_msg_tx.as_ref(),
                                 self.control_mode_tx.as_ref(),
                             );
+                        }
+                        // The full overlay draws the control block itself; the
+                        // stats bar and the off state need this small window so
+                        // the chord's menu is visible whenever it is open.
+                        if !overlay_draws && let Some(menu) = control_menu.as_deref() {
+                            ctx.window("Control")
+                                .default_pos([16.0, 16.0])
+                                .resizable(false)
+                                .show(&mut ctx, |ui| {
+                                    ui.label(
+                                        ui::RichText::new("[Control]")
+                                            .color(nespaint::Rgba::rgb8(255, 220, 140)),
+                                    );
+                                    for line in menu.lines() {
+                                        ui.label(line);
+                                    }
+                                });
                         }
                         if let Some(held) = home_held {
                             ctx.top_banner(220.0, |ui| {
@@ -1740,6 +2115,11 @@ impl ApplicationHandler for NestriApp {
     /// and without it a stall freezes the stats bar that would have explained
     /// the stall.
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        // Host control frames are delivered here, before the redraw decision,
+        // so a grant or a release that arrived since the last wake changes the
+        // menu and the next event's route. The v2 path has no receiver and
+        // this is a no-op for it.
+        self.drain_v4_control_events();
         let Some(window) = self.window() else {
             return;
         };
@@ -1761,6 +2141,7 @@ impl ApplicationHandler for NestriApp {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.v4_release_before_close();
         if let Some(handle) = self.v4_handle.take() {
             // Asks the driver to drain queued control and close; it no longer
             // aborts, so a final release is not torn mid-frame.

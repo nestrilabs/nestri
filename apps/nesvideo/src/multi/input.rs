@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 
 use nesclient::v4::InputMessage;
+use nespaint::{Bounds, Corners, Fill, Quad, Rgba, Scene, Text, TextStyle};
 use nesprotocol::v4::ids::WindowId as RemoteWindowId;
 use nesprotocol::v4::input::{
     CONTROL_RELEASE_RELEASED, KeyAction, KeyInput, PointerInput, PointerKind,
@@ -622,6 +623,46 @@ fn menu_modifiers_clear(modifiers: ModifiersState) -> bool {
     !modifiers.control_key() && !modifiers.alt_key() && !modifiers.super_key()
 }
 
+/// Draw one presenter's open control menu at the top-left of its window.
+///
+/// The `ControlUi` builds the lines; this is only presentation. `scale` is the
+/// window's scale factor, so the menu's logical size is stable across displays.
+/// Nothing is drawn for an empty menu, which is also what a closed one builds.
+pub(crate) fn draw_control_menu(menu: &str, scale: f32, text: &mut Text, scene: &mut Scene) {
+    const PAD: f32 = 8.0;
+    const LINE_H: f32 = 18.0;
+    const WIDTH: f32 = 220.0;
+    const MARGIN: f32 = 12.0;
+
+    let lines: Vec<&str> = menu.lines().filter(|line| !line.is_empty()).collect();
+    if lines.is_empty() {
+        return;
+    }
+    let height = PAD * 2.0 + LINE_H * lines.len() as f32;
+    let bounds = Bounds::new(MARGIN, MARGIN, WIDTH, height);
+    scene.quad(
+        Quad::new(
+            bounds,
+            Corners::circular(6.0),
+            Fill::solid(Rgba([0.0, 0.0, 0.0, 0.78])),
+        )
+        .bordered(1.0, Fill::solid(Rgba([0.35, 0.36, 0.42, 0.9]))),
+    );
+    let style = TextStyle::new("Geist", 600, 12.0);
+    let mut y = MARGIN + PAD;
+    let layout = |line: &str, text: &mut Text| text.layout(line, &style, None, scale);
+    for line in lines {
+        let laid_out = layout(line, text);
+        text.paint(
+            scene,
+            &laid_out,
+            [MARGIN + PAD, y],
+            Rgba([0.93, 0.93, 0.95, 0.95]),
+        );
+        y += LINE_H;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,6 +708,29 @@ mod tests {
             _ => "?",
         };
         key(code, Key::Character(character.into()), None, action)
+    }
+
+    #[test]
+    fn the_control_menu_draws_only_when_it_has_lines() {
+        use nespaint::{Scene, Text};
+
+        let mut text = Text::geist();
+        let mut scene = Scene::new();
+        draw_control_menu(
+            "Release control [R]\nHide remote cursors [H]",
+            1.0,
+            &mut text,
+            &mut scene,
+        );
+        assert!(
+            scene.primitives.len() >= 3,
+            "one panel and two labels are drawn, got {}",
+            scene.primitives.len()
+        );
+
+        let mut closed = Scene::new();
+        draw_control_menu("", 1.0, &mut text, &mut closed);
+        assert!(closed.primitives.is_empty(), "a closed menu draws nothing");
     }
 
     #[test]

@@ -46,7 +46,9 @@ use crate::debug_overlay::DebugOverlay;
 use crate::input::KeyMode;
 use crate::multi::catalog::CatalogUpdate;
 use crate::multi::cursors::{RemoteCursors, picture_coordinates, picture_rect};
-use crate::multi::input::{ControlState, ControlUi, InputRoute, MenuAction, UiKeyEvent};
+use crate::multi::input::{
+    ControlState, ControlUi, InputRoute, MenuAction, UiKeyEvent, draw_control_menu,
+};
 use crate::multi::placement::{FocusOwner, MonitorRect, PlacementMemory};
 use crate::multi::plan::{WindowPlan, WindowSpec};
 use crate::multi::presenter::{
@@ -1137,22 +1139,7 @@ impl MultiWindowApp {
                     Self::flush_presence(presenter, true);
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
-                    let (horizontal, amount) = match delta {
-                        MouseScrollDelta::LineDelta(x, y) => {
-                            if x.abs() >= y.abs() && *x != 0.0 {
-                                (true, (x * 1000.0) as i32)
-                            } else {
-                                (false, (y * 1000.0) as i32)
-                            }
-                        }
-                        MouseScrollDelta::PixelDelta(position) => {
-                            if position.x.abs() >= position.y.abs() && position.x != 0.0 {
-                                (true, position.x.round() as i32)
-                            } else {
-                                (false, position.y.round() as i32)
-                            }
-                        }
-                    };
+                    let (horizontal, amount) = wheel_delta(delta);
                     if let InputRoute::Send(input) = presenter.control.scroll(horizontal, amount) {
                         presenter
                             .session
@@ -1318,85 +1305,22 @@ impl MultiWindowApp {
     ///
     /// Grants are not here: [`Self::drain_control_events`] collects them and
     /// goes through [`Self::apply_input_grant`], the one place that decides a
-    /// grant answers this presenter's own request.
+    /// grant answers this presenter's own request. The frame semantics
+    /// themselves are shared with the single-window app
+    /// ([`crate::v4::apply_control_event`]), so a release or refusal cannot
+    /// mean one thing in a presenter and another in the one-window client.
     fn apply_control_message(
         presenter: &mut Presenter,
         remote: RemoteWindowId,
         message: ControlMessage,
     ) {
-        match message {
-            ControlMessage::ControlReleased { window, reason } if window == remote => {
-                for release in presenter.control.lose_control() {
-                    presenter
-                        .session
-                        .session
-                        .send_command(SessionCommand::Input(release));
-                }
-                tracing::info!(
-                    window = remote,
-                    reason,
-                    "the lease ended; released held input and returned to viewer"
-                );
-            }
-            ControlMessage::ControlRequested {
-                window,
-                request_id,
-                requester_label,
-            } if window == remote => {
-                if presenter.control.pending_request(request_id) {
-                    tracing::info!(
-                        window = remote,
-                        request_id,
-                        requester = requester_label.as_deref().unwrap_or("another client"),
-                        "control requested; the menu now offers grant or decline"
-                    );
-                }
-            }
-            ControlMessage::ControlRejected {
-                window,
-                request_id,
-                reason,
-            } if window == remote => {
-                for release in presenter.control.lose_control() {
-                    presenter
-                        .session
-                        .session
-                        .send_command(SessionCommand::Input(release));
-                }
-                tracing::info!(
-                    window = remote,
-                    request_id,
-                    reason,
-                    "control request refused; back to viewer"
-                );
-            }
-            ControlMessage::InputRejected { window, reason } if window == remote => {
-                // The host says this client is not the window's controller (or
-                // its lease is stale). That belief was wrong: drop local
-                // control and release everything held rather than keep sending
-                // events the host will refuse.
-                if presenter.control.is_controller() {
-                    for release in presenter.control.lose_control() {
-                        presenter
-                            .session
-                            .session
-                            .send_command(SessionCommand::Input(release));
-                    }
-                    presenter
-                        .session
-                        .session
-                        .send_command(SessionCommand::Control(ControlMessage::ControlReleased {
-                            window,
-                            reason: CONTROL_RELEASE_RELEASED,
-                        }));
-                }
-                tracing::warn!(
-                    window = remote,
-                    reason,
-                    "the host refused input; released control"
-                );
-            }
-            other => tracing::debug!(?other, "unrelated control message"),
+        // The helper acts only on a frame that names the presenter's own
+        // window; the parameter keeps the call site explicit about whose frame
+        // this is.
+        debug_assert_eq!(remote, presenter.control.window());
+        let commands = crate::v4::apply_control_event(&mut presenter.control, message);
+        for command in commands {
+            presenter.session.session.send_command(command);
         }
     }
 
@@ -1602,7 +1526,7 @@ pub(crate) fn normalized_position(
 }
 
 /// The wire button index for a winit mouse button, if this build sends it.
-fn pointer_button(button: MouseButton) -> Option<u8> {
+pub(crate) fn pointer_button(button: MouseButton) -> Option<u8> {
     match button {
         MouseButton::Left => Some(0),
         MouseButton::Middle => Some(1),
@@ -1610,6 +1534,30 @@ fn pointer_button(button: MouseButton) -> Option<u8> {
         MouseButton::Back => Some(3),
         MouseButton::Forward => Some(4),
         MouseButton::Other(other) => Some(other as u8),
+    }
+}
+
+/// A scroll delta as the wire's axis and thousandths of a step.
+///
+/// winit reports lines for a wheel and pixels for a touchpad; the wire has one
+/// unit for both. The dominant axis wins so a diagonal gesture is not split
+/// into two events, and pixels are already the thousandths a line becomes.
+pub(crate) fn wheel_delta(delta: &MouseScrollDelta) -> (bool, i32) {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => {
+            if x.abs() >= y.abs() && *x != 0.0 {
+                (true, (x * 1000.0) as i32)
+            } else {
+                (false, (y * 1000.0) as i32)
+            }
+        }
+        MouseScrollDelta::PixelDelta(position) => {
+            if position.x.abs() >= position.y.abs() && position.x != 0.0 {
+                (true, position.x.round() as i32)
+            } else {
+                (false, position.y.round() as i32)
+            }
+        }
     }
 }
 
@@ -1867,13 +1815,14 @@ impl ApplicationHandler<CatalogEvent> for MultiWindowApp {
                 // Remote cursors are drawn in the picture's rectangle, over
                 // the reconstructed frame. `draw` receives the hide toggle as
                 // its one suppression point: the presence map keeps every
-                // entry either way.
-                let mut frame = None;
+                // entry either way. The control menu is this presenter's own
+                // overlay, drawn into the same scene at the window's top-left.
+                let scale = presenter.window.scale_factor() as f32;
+                let mut scene = nespaint::Scene::new();
                 if let Some(spec) = spec
                     && let Ok(remote) = u32::try_from(spec.id)
                     && self.cursors.has_window(remote)
                 {
-                    let scale = presenter.window.scale_factor() as f32;
                     let extent = presenter.window.inner_size();
                     let (x, y, width, height) =
                         picture_rect((spec.width, spec.height), (extent.width, extent.height));
@@ -1883,7 +1832,6 @@ impl ApplicationHandler<CatalogEvent> for MultiWindowApp {
                         (width / f64::from(scale)) as f32,
                         (height / f64::from(scale)) as f32,
                     );
-                    let mut scene = nespaint::Scene::new();
                     self.cursors.draw(
                         remote,
                         area,
@@ -1892,10 +1840,16 @@ impl ApplicationHandler<CatalogEvent> for MultiWindowApp {
                         scale,
                         &mut scene,
                     );
-                    if !scene.primitives.is_empty() {
-                        frame = Some((scene, scale));
-                    }
                 }
+                if presenter.control.overlay_open() {
+                    let menu = presenter.control.control_menu_text();
+                    draw_control_menu(&menu, scale, &mut presenter.paint.text, &mut scene);
+                }
+                let frame = if scene.primitives.is_empty() {
+                    None
+                } else {
+                    Some((scene, scale))
+                };
                 presenter.paint.set_frame(frame);
                 let overlay = Some(&mut presenter.paint as &mut dyn nesrecon::Overlay);
                 if let Err(error) = presenter
@@ -2002,9 +1956,10 @@ impl ApplicationHandler<CatalogEvent> for MultiWindowApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nesclient::v4::InputMessage;
     use nesprotocol::v4::control::{CaptureSources, WindowRole};
     use nesprotocol::v4::ids::WindowId as RemoteWindowId;
-    use nesprotocol::v4::input::KeyAction;
+    use nesprotocol::v4::input::{KeyAction, PointerKind};
     use winit::window::WindowId;
 
     fn spec(id: RemoteWindowId, width: u32, height: u32) -> WindowSpec {
@@ -2401,6 +2356,186 @@ mod tests {
             commands[0],
             SessionCommand::Control(ControlMessage::ControlGranted { lease: 12, .. })
         ));
+    }
+
+    /// Every presenter owns its own `ControlUi`, so a key from one window is
+    /// mapped for that window's remote id and never for a sibling's.
+    #[test]
+    fn input_from_two_presenters_targets_their_own_windows() {
+        let mut first = ControlUi::new(7);
+        let mut second = ControlUi::new(8);
+        first.request_control().expect("the first viewer may ask");
+        first.granted(41);
+        second.request_control().expect("the second viewer may ask");
+        second.granted(42);
+
+        let down = UiKeyEvent {
+            logical: Some(winit::keyboard::Key::Character("a".into())),
+            physical: Some(winit::keyboard::PhysicalKey::Code(
+                winit::keyboard::KeyCode::KeyA,
+            )),
+            text: Some("a".into()),
+            action: KeyAction::Down,
+        };
+        let InputRoute::Send(InputMessage::Key(first_key)) = first.key(&down) else {
+            panic!("a controller's key is sent");
+        };
+        let InputRoute::Send(InputMessage::Key(second_key)) = second.key(&down) else {
+            panic!("a controller's key is sent");
+        };
+        assert_eq!(first_key.window, 7, "the first key names its own window");
+        assert_eq!(second_key.window, 8, "the second key names its own window");
+
+        let InputRoute::Send(InputMessage::Pointer(first_motion)) =
+            first.pointer_motion(400_000, 500_000)
+        else {
+            panic!("a controller's motion is sent");
+        };
+        let InputRoute::Send(InputMessage::Pointer(second_motion)) =
+            second.pointer_motion(100_000, 200_000)
+        else {
+            panic!("a controller's motion is sent");
+        };
+        assert_eq!(first_motion.window, 7);
+        assert_eq!(second_motion.window, 8);
+    }
+
+    /// A grant for window 7 changes window 7 only: window 8's own control
+    /// state keeps its viewer default and drops its input.
+    #[test]
+    fn a_grant_on_one_window_leaves_the_other_a_viewer() {
+        let mut granted_window = ControlUi::new(7);
+        let mut other_window = ControlUi::new(8);
+        granted_window
+            .request_control()
+            .expect("the first viewer may ask");
+
+        let (accepted, commands) = grant_intent(&mut granted_window, 21);
+        assert!(accepted);
+        assert_eq!(
+            granted_window.state(),
+            ControlState::Controller { lease: 21 }
+        );
+        assert_eq!(
+            other_window.state(),
+            ControlState::Viewer,
+            "a grant for one window never broadcasts to a sibling"
+        );
+        assert_eq!(other_window.lease(), None);
+        assert!(
+            !other_window.granted(21),
+            "a grant that did not answer the sibling's request is not its lease"
+        );
+        assert!(
+            commands.iter().all(|command| !matches!(
+                command,
+                SessionCommand::Control(ControlMessage::ControlGranted { window: 8, .. })
+            )),
+            "nothing names the other window"
+        );
+        let down = UiKeyEvent {
+            logical: Some(winit::keyboard::Key::Character("a".into())),
+            physical: Some(winit::keyboard::PhysicalKey::Code(
+                winit::keyboard::KeyCode::KeyA,
+            )),
+            text: Some("a".into()),
+            action: KeyAction::Down,
+        };
+        assert_eq!(
+            other_window.key(&down),
+            InputRoute::Dropped,
+            "the sibling stays a viewer and captures nothing"
+        );
+    }
+
+    /// One controller can hold leases on two windows at once. Giving one back
+    /// releases only that window's held input and leaves the other driving.
+    #[test]
+    fn a_controller_can_hold_two_windows_with_independent_leases() {
+        let mut first = ControlUi::new(7);
+        let mut second = ControlUi::new(8);
+        first.request_control().expect("the first viewer may ask");
+        first.granted(51);
+        second.request_control().expect("the second viewer may ask");
+        second.granted(52);
+
+        assert_eq!(first.lease(), Some(51));
+        assert_eq!(second.lease(), Some(52));
+        assert!(first.is_controller() && second.is_controller());
+
+        let down = UiKeyEvent {
+            logical: Some(winit::keyboard::Key::Character("a".into())),
+            physical: Some(winit::keyboard::PhysicalKey::Code(
+                winit::keyboard::KeyCode::KeyA,
+            )),
+            text: Some("a".into()),
+            action: KeyAction::Down,
+        };
+        assert!(matches!(first.key(&down), InputRoute::Send(_)));
+        assert!(matches!(second.key(&down), InputRoute::Send(_)));
+
+        let releases = first.release_control();
+        assert_eq!(first.state(), ControlState::Viewer);
+        assert_eq!(first.lease(), None);
+        assert_eq!(
+            second.state(),
+            ControlState::Controller { lease: 52 },
+            "releasing one lease leaves the other in place"
+        );
+        assert!(
+            releases.iter().all(|release| match release {
+                InputMessage::Key(key) => key.window == 7,
+                InputMessage::Pointer(pointer) => pointer.window == 7,
+            }),
+            "only the released window's held input comes back"
+        );
+        assert!(matches!(second.key(&down), InputRoute::Send(_)));
+    }
+
+    /// Pointer motion and a button drag are that presenter's own input. A
+    /// viewer's identical drag is dropped and claims no lease.
+    #[test]
+    fn a_pointer_drag_on_one_window_does_not_claim_the_other() {
+        let mut dragging = ControlUi::new(7);
+        dragging
+            .request_control()
+            .expect("the first viewer may ask");
+        dragging.granted(61);
+        let mut other = ControlUi::new(8);
+
+        let InputRoute::Send(InputMessage::Pointer(motion)) =
+            dragging.pointer_motion(250_000, 750_000)
+        else {
+            panic!("the controller's motion is sent");
+        };
+        assert_eq!((motion.window, motion.kind), (7, PointerKind::Motion));
+        let InputRoute::Send(InputMessage::Pointer(down)) = dragging.pointer_button(0, true) else {
+            panic!("the controller's button is sent");
+        };
+        assert_eq!((down.window, down.kind), (7, PointerKind::ButtonDown));
+
+        assert_eq!(
+            other.pointer_motion(250_000, 750_000),
+            InputRoute::Dropped,
+            "a viewer's motion is presence only"
+        );
+        assert_eq!(
+            other.pointer_button(0, true),
+            InputRoute::Dropped,
+            "a viewer's drag is never applied"
+        );
+        assert_eq!(other.state(), ControlState::Viewer);
+        assert_eq!(other.lease(), None);
+        assert_eq!(
+            other.pointer(),
+            (250_000, 750_000),
+            "the viewer still knows where its pointer is"
+        );
+
+        let InputRoute::Send(InputMessage::Pointer(up)) = dragging.pointer_button(0, false) else {
+            panic!("the controller's button-up is sent");
+        };
+        assert_eq!((up.window, up.kind), (7, PointerKind::ButtonUp));
     }
 
     /// A grant is applied to one presenter's control state only. The host

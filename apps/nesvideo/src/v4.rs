@@ -33,7 +33,7 @@ use nesprotocol::v4::codec::{CODEC_ID_AV1, CODEC_ID_H264, CODEC_ID_H265, CODEC_I
 use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile, ControlMessage, WindowInfo};
 use nesprotocol::v4::errors::{CAPTURE_UNAVAILABLE, PROFILE_LOCKED};
 use nesprotocol::v4::ids::{StreamId, WindowId};
-use nesprotocol::v4::input::{KeyAction, PointerKind};
+use nesprotocol::v4::input::{CONTROL_RELEASE_RELEASED, KeyAction, PointerKind};
 use nesprotocol::v4::media::{FEC_EXT_TAG, MediaHeader, StreamDescriptor};
 use nesprotocol::v4::wire::{encode_envelope, find_tlv, read_tlvs};
 use nesrecon::VideoCodec;
@@ -41,6 +41,7 @@ use tokio::sync::mpsc;
 use winit::window::Window;
 
 use crate::NestriApp;
+use crate::multi::input::ControlUi;
 
 /// Plan 2A's synthetic window id. 2B selects from the real catalog; this stays
 /// for the layer host's one-window tests and as the fallback when a caller has
@@ -1221,6 +1222,97 @@ pub fn start_presenter_session(
     })
 }
 
+/// The control state for the single-window path's selected window.
+///
+/// A single-window client is one presenter, so it uses the same [`ControlUi`]
+/// as a multi-window presenter: viewer by default, the local menu, the chord
+/// and every held key. A session with no selected window has no remote id to
+/// address input to, so it has no input state either.
+pub(crate) fn single_window_control(config: &V4SessionConfig) -> Option<ControlUi> {
+    config.window.map(ControlUi::new)
+}
+
+/// Apply one host control frame to one presenter's control state.
+///
+/// Shared by a multi-window presenter and the single-window app, so a release,
+/// refusal or relayed request means exactly the same thing in both. Grants are
+/// deliberately absent: only the caller knows whether a grant answers a
+/// request this control state made (see `multi::app::grant_intent`), and a
+/// broadcast grant must not make a viewer a controller.
+///
+/// Returns every held input release and lease message the caller must queue,
+/// in order. Nothing is sent here.
+pub(crate) fn apply_control_event(
+    control: &mut ControlUi,
+    message: ControlMessage,
+) -> Vec<SessionCommand> {
+    let remote = control.window();
+    let mut commands = Vec::new();
+    match message {
+        ControlMessage::ControlReleased { window, reason } if window == remote => {
+            for release in control.lose_control() {
+                commands.push(SessionCommand::Input(release));
+            }
+            tracing::info!(
+                window = remote,
+                reason,
+                "the lease ended; released held input and returned to viewer"
+            );
+        }
+        ControlMessage::ControlRequested {
+            window,
+            request_id,
+            requester_label,
+        } if window == remote => {
+            if control.pending_request(request_id) {
+                tracing::info!(
+                    window = remote,
+                    request_id,
+                    requester = requester_label.as_deref().unwrap_or("another client"),
+                    "control requested; the menu now offers grant or decline"
+                );
+            }
+        }
+        ControlMessage::ControlRejected {
+            window,
+            request_id,
+            reason,
+        } if window == remote => {
+            for release in control.lose_control() {
+                commands.push(SessionCommand::Input(release));
+            }
+            tracing::info!(
+                window = remote,
+                request_id,
+                reason,
+                "control request refused; back to viewer"
+            );
+        }
+        ControlMessage::InputRejected { window, reason } if window == remote => {
+            // The host says this client is not the window's controller (or its
+            // lease is stale). That belief was wrong: drop local control and
+            // release everything held rather than keep sending events the host
+            // will refuse.
+            if control.is_controller() {
+                for release in control.lose_control() {
+                    commands.push(SessionCommand::Input(release));
+                }
+                commands.push(SessionCommand::Control(ControlMessage::ControlReleased {
+                    window,
+                    reason: CONTROL_RELEASE_RELEASED,
+                }));
+            }
+            tracing::warn!(
+                window = remote,
+                reason,
+                "the host refused input; released control"
+            );
+        }
+        other => tracing::debug!(?other, "unrelated control message"),
+    }
+    commands
+}
+
 /// Start a v4 session in the app's open window.
 ///
 /// The decoder is the same one the v2 path builds, fed from this module's
@@ -1228,7 +1320,15 @@ pub fn start_presenter_session(
 /// second window: only the transport differs. The wiring lives in
 /// [`start_presenter_session`], which a multi-window presenter calls with its
 /// own window and renderer.
-pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow::Result<()> {
+///
+/// The returned receiver carries every host control frame (`ControlGranted`,
+/// `ControlReleased`, `ControlRequested`, `ControlRejected`, `InputRejected`).
+/// The app drains it and applies a grant only when it answers a request its
+/// own `ControlUi` made; the driver never applies one.
+pub fn spawn_v4_session(
+    config: V4SessionConfig,
+    app: &mut NestriApp,
+) -> anyhow::Result<mpsc::Receiver<ControlMessage>> {
     let Some(window) = app.window.clone() else {
         bail!("--v4 needs an open window");
     };
@@ -1240,7 +1340,10 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
     let profile = profile_for(&config)?;
 
     let PresenterSession {
-        decode, session, ..
+        decode,
+        session,
+        control_events,
+        ..
     } = start_presenter_session(
         config.clone(),
         profile,
@@ -1268,7 +1371,7 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
         window = selected,
         "v4 session starting"
     );
-    Ok(())
+    Ok(control_events)
 }
 
 /// What this client has received, what it decoded and what it dropped.
@@ -2923,6 +3026,93 @@ mod tests {
             !refusal_closes_window(Some(&no_source), Some(V4_WINDOW)),
             "CAPTURE_UNAVAILABLE leaves the presentation open for a retry"
         );
+    }
+
+    /// The single-window app's input state is the same `ControlUi` a presenter
+    /// uses: it starts as a viewer for the one selected window and has nothing
+    /// to address when no window was selected.
+    #[test]
+    fn a_single_window_client_starts_as_a_viewer() {
+        let ticket = nesclient::NestriTicket::new(
+            iroh::EndpointAddr::from(iroh::SecretKey::generate().public()),
+            "single-window-control-test".to_owned(),
+        );
+        let config = V4SessionConfig {
+            ticket: ticket.clone(),
+            codec: VideoCodec::H264,
+            bitrate_kbps: 4_000,
+            window: Some(7),
+            window_explicit: true,
+            window_size: Some((1280, 720)),
+        };
+
+        let control = single_window_control(&config).expect("a selected window has input state");
+        assert_eq!(control.window(), 7, "the remote window, not the native one");
+        assert_eq!(control.state(), crate::multi::input::ControlState::Viewer);
+        assert!(!control.is_controller());
+        assert_eq!(control.lease(), None);
+        assert!(!control.overlay_open());
+
+        let unselected = V4SessionConfig {
+            window: None,
+            window_explicit: false,
+            ..config
+        };
+        assert!(
+            single_window_control(&unselected).is_none(),
+            "there is no window to address input to"
+        );
+    }
+
+    /// A release from the host is the same in the single-window app as in a
+    /// presenter: it returns to viewer and the held key is released first.
+    #[test]
+    fn a_single_window_release_returns_it_to_viewer_and_releases_held_input() {
+        use crate::multi::input::{ControlState, InputRoute, UiKeyEvent};
+
+        let ticket = nesclient::NestriTicket::new(
+            iroh::EndpointAddr::from(iroh::SecretKey::generate().public()),
+            "single-window-release-test".to_owned(),
+        );
+        let config = V4SessionConfig {
+            ticket,
+            codec: VideoCodec::H264,
+            bitrate_kbps: 4_000,
+            window: Some(7),
+            window_explicit: true,
+            window_size: Some((1280, 720)),
+        };
+        let mut control =
+            single_window_control(&config).expect("a selected window has input state");
+        control.request_control().expect("a viewer may ask");
+        control.granted(5);
+        let down = UiKeyEvent {
+            logical: Some(winit::keyboard::Key::Character("a".into())),
+            physical: Some(winit::keyboard::PhysicalKey::Code(
+                winit::keyboard::KeyCode::KeyA,
+            )),
+            text: Some("a".into()),
+            action: KeyAction::Down,
+        };
+        assert!(matches!(control.key(&down), InputRoute::Send(_)));
+
+        let commands = apply_control_event(
+            &mut control,
+            ControlMessage::ControlReleased {
+                window: 7,
+                reason: CONTROL_RELEASE_RELEASED,
+            },
+        );
+
+        assert_eq!(control.state(), ControlState::Viewer);
+        assert_eq!(control.lease(), None);
+        assert_eq!(commands.len(), 1, "the held key is released");
+        let SessionCommand::Input(InputMessage::Key(key)) = &commands[0] else {
+            panic!("the release is a key-up, got {:?}", commands[0]);
+        };
+        assert_eq!(key.window, 7);
+        assert_eq!(key.action, KeyAction::Up);
+        assert_eq!(key.symbol, 'a' as u32);
     }
 
     /// The driver's input and lease commands go through the one session: an
