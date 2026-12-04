@@ -32,7 +32,7 @@ use anyhow::{Context, Result, bail};
 use nesclient::NestriTicket;
 use nesprotocol::v4::control::{ControlMessage, WindowInfo};
 use nesprotocol::v4::ids::WindowId as RemoteWindowId;
-use nesprotocol::v4::input::{CONTROL_RELEASE_RELEASED, CURSOR_PRESENCE_REMOVED, CursorPresence};
+use nesprotocol::v4::input::{CONTROL_RELEASE_RELEASED, CursorPresence};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{MouseButton, MouseScrollDelta, WindowEvent};
@@ -45,7 +45,7 @@ use crate::WinitSurface;
 use crate::debug_overlay::DebugOverlay;
 use crate::input::KeyMode;
 use crate::multi::catalog::CatalogUpdate;
-use crate::multi::cursors::RemoteCursors;
+use crate::multi::cursors::{RemoteCursors, picture_coordinates, picture_rect};
 use crate::multi::input::{ControlState, ControlUi, InputRoute, MenuAction, UiKeyEvent};
 use crate::multi::placement::{FocusOwner, MonitorRect, PlacementMemory};
 use crate::multi::plan::{WindowPlan, WindowSpec};
@@ -61,6 +61,15 @@ use crate::v4::{SessionCommand, V4SessionConfig, v4_id_from_codec};
 /// notice a resize and to look alive, the same floor the single-window app
 /// uses.
 const IDLE_REDRAW: Duration = Duration::from_millis(66);
+
+/// The fastest rate at which a presenter sends its own pointer presence.
+///
+/// Presence is display, not input: a viewer cannot act on more than a few
+/// dozen cursor updates a second, and each one occupies the ordered control
+/// queue that also carries releases. Motion is coalesced to the latest
+/// position and sent no faster than this; a button change or cursor exit is
+/// sent immediately.
+const PRESENCE_SEND_INTERVAL: Duration = Duration::from_millis(33);
 
 /// One presented window: its native window, its v4 session and its renderer.
 ///
@@ -99,6 +108,15 @@ pub struct Presenter {
     /// cannot be the input layer's held-button map: that one only records a
     /// controller's buttons and is empty for a viewer.
     pub presence_buttons: u8,
+    /// The newest position not yet sent, coalescing motion to one frame.
+    ///
+    /// A mouse reports far faster than the wire needs; sending every event
+    /// would put the whole motion stream on the presenter's ordered control
+    /// queue. Only the latest matters, and the rate is capped in
+    /// [`MultiWindowApp::flush_presence`].
+    pub pending_presence: Option<CursorPresence>,
+    /// When this presenter last put a presence frame on its session.
+    pub last_presence_sent: Option<Instant>,
 }
 
 impl Drop for Presenter {
@@ -833,6 +851,8 @@ impl MultiWindowApp {
             control,
             paint: crate::overlay::PaintOverlay::new(),
             presence_buttons: 0,
+            pending_presence: None,
+            last_presence_sent: None,
         };
         if let Err(mut rejected) = self.presenters.attach(spec.id, window_id, presenter) {
             // Backstop only: duplicate admission and winit's unique WindowIds
@@ -1036,6 +1056,11 @@ impl MultiWindowApp {
     fn route_input(&mut self, window: WindowId, remote: RemoteWindowId, event: &WindowEvent) {
         let mut refresh_overlay = false;
         let mut menu_action = None;
+        let picture_size = self
+            .presenters
+            .spec_for(window)
+            .map(|spec| (spec.width, spec.height))
+            .unwrap_or((0, 0));
         {
             let Some(presenter) = self.presenters.presenter_mut(window) else {
                 return;
@@ -1068,14 +1093,16 @@ impl MultiWindowApp {
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {
-                    let (x, y) = normalized_position(*position, presenter.surface_size);
+                    let (x, y) =
+                        normalized_position(*position, presenter.surface_size, picture_size);
                     if let InputRoute::Send(input) = presenter.control.pointer_motion(x, y) {
                         presenter
                             .session
                             .session
                             .send_command(SessionCommand::Input(input));
                     }
-                    Self::send_presence(presenter, remote);
+                    Self::queue_presence(presenter, remote, false);
+                    Self::flush_presence(presenter, false);
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
                     let Some(button) = pointer_button(*button) else {
@@ -1100,7 +1127,14 @@ impl MultiWindowApp {
                             presenter.presence_buttons &= !bit;
                         }
                     }
-                    Self::send_presence(presenter, remote);
+                    Self::queue_presence(presenter, remote, false);
+                    Self::flush_presence(presenter, true);
+                }
+                WindowEvent::CursorLeft { .. } => {
+                    // The pointer left this window: its cursor must go from
+                    // the other viewers, not freeze where it last was.
+                    Self::queue_presence(presenter, remote, true);
+                    Self::flush_presence(presenter, true);
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
                     let (horizontal, amount) = match delta {
@@ -1164,13 +1198,16 @@ impl MultiWindowApp {
         }
     }
 
-    /// Send this presenter's own pointer presence for `remote`.
+    /// Remember this presenter's own pointer position for `remote`.
     ///
     /// Presence is not input and is not gated by the lease: a viewer that has
     /// selected a window still tells the host where its pointer is, so the
     /// window's other viewers can see it. `connection` is 0 because a client
     /// has no host connection id; the host fills it in.
-    fn send_presence(presenter: &mut Presenter, remote: RemoteWindowId) {
+    ///
+    /// This only records the latest position. [`Self::flush_presence`] decides
+    /// when it goes on the wire, so a burst of motion costs one control frame.
+    fn queue_presence(presenter: &mut Presenter, remote: RemoteWindowId, removed: bool) {
         let Ok(window) = u32::try_from(remote) else {
             tracing::warn!(
                 window = remote,
@@ -1179,22 +1216,47 @@ impl MultiWindowApp {
             return;
         };
         let (x, y) = presenter.control.pointer();
-        let presence = CursorPresence {
+        presenter.pending_presence = Some(CursorPresence {
             connection: 0,
             window,
             x,
             y,
-            buttons: presenter.presence_buttons & !CURSOR_PRESENCE_REMOVED,
+            buttons: presenter.presence_buttons,
+            removed,
+        });
+    }
+
+    /// Send the coalesced presence when the rate allows, or when forced.
+    ///
+    /// `force` is for a button change and for [`WindowEvent::CursorLeft`]:
+    /// those change what other viewers should see at once, not merely where a
+    /// moving pointer is. A queue that has closed is the session ending, so the
+    /// update is dropped rather than retried.
+    fn flush_presence(presenter: &mut Presenter, force: bool) {
+        let Some(presence) = presenter.pending_presence else {
+            return;
         };
-        if !presenter
+        let now = Instant::now();
+        let due = force
+            || presence.removed
+            || presenter
+                .last_presence_sent
+                .is_none_or(|last| now.duration_since(last) >= PRESENCE_SEND_INTERVAL);
+        if !due {
+            return;
+        }
+        presenter.pending_presence = None;
+        if presenter
             .session
             .session
             .send_command(SessionCommand::Control(ControlMessage::CursorPresence(
                 presence,
             )))
         {
+            presenter.last_presence_sent = Some(now);
+        } else {
             tracing::warn!(
-                window = remote,
+                window = presence.window,
                 "session command queue closed; dropping a presence update"
             );
         }
@@ -1531,16 +1593,12 @@ pub(crate) fn shutdown_commands(control: &mut ControlUi) -> Vec<SessionCommand> 
 /// The wire's pointer coordinates are normalized so the same event means the
 /// same point whatever the client's scale. A zero-sized (minimized) surface has
 /// no coordinate space; it reports the origin rather than dividing by zero.
-pub(crate) fn normalized_position(position: PhysicalPosition<f64>, size: (u32, u32)) -> (u32, u32) {
-    if size.0 == 0 || size.1 == 0 {
-        return (0, 0);
-    }
-    let x = (position.x / f64::from(size.0)).clamp(0.0, 1.0);
-    let y = (position.y / f64::from(size.1)).clamp(0.0, 1.0);
-    (
-        (x * 1_000_000.0).round() as u32,
-        (y * 1_000_000.0).round() as u32,
-    )
+pub(crate) fn normalized_position(
+    position: PhysicalPosition<f64>,
+    window_size: (u32, u32),
+    picture_size: (u32, u32),
+) -> (u32, u32) {
+    picture_coordinates((position.x, position.y), picture_size, window_size)
 }
 
 /// The wire button index for a winit mouse button, if this build sends it.
@@ -1802,30 +1860,34 @@ impl ApplicationHandler<CatalogEvent> for MultiWindowApp {
             AppAction::Redraw(window) => {
                 // No presenter for this id: no placeholder, no session, nothing
                 // to present. The live v4 path owns its own window only.
-                let remote = self.presenters.spec_for(window).map(|spec| spec.id);
+                let spec = self.presenters.spec_for(window).cloned();
                 let Some(presenter) = self.presenters.presenter_mut(window) else {
                     return;
                 };
-                // Remote cursors are drawn in the picture's own coordinates,
-                // over the reconstructed frame. Hidden is a per-presenter view
-                // choice: the presence map keeps every entry either way.
+                // Remote cursors are drawn in the picture's rectangle, over
+                // the reconstructed frame. `draw` receives the hide toggle as
+                // its one suppression point: the presence map keeps every
+                // entry either way.
                 let mut frame = None;
-                if let Some(remote) = remote
-                    && let Ok(remote) = u32::try_from(remote)
-                    && !presenter.control.cursors_hidden()
+                if let Some(spec) = spec
+                    && let Ok(remote) = u32::try_from(spec.id)
                     && self.cursors.has_window(remote)
                 {
                     let scale = presenter.window.scale_factor() as f32;
-                    let size = presenter
-                        .window
-                        .inner_size()
-                        .to_logical::<f32>(presenter.window.scale_factor());
-                    let area = nespaint::Bounds::new(0.0, 0.0, size.width, size.height);
+                    let extent = presenter.window.inner_size();
+                    let (x, y, width, height) =
+                        picture_rect((spec.width, spec.height), (extent.width, extent.height));
+                    let area = nespaint::Bounds::new(
+                        (x / f64::from(scale)) as f32,
+                        (y / f64::from(scale)) as f32,
+                        (width / f64::from(scale)) as f32,
+                        (height / f64::from(scale)) as f32,
+                    );
                     let mut scene = nespaint::Scene::new();
                     self.cursors.draw(
                         remote,
                         area,
-                        false,
+                        presenter.control.cursors_hidden(),
                         &mut presenter.paint.text,
                         scale,
                         &mut scene,
@@ -1893,6 +1955,13 @@ impl ApplicationHandler<CatalogEvent> for MultiWindowApp {
         // Lease and input frames arrive on each presenter's session; apply them
         // every turn so a grant becomes controller before the next key event.
         self.drain_control_events();
+
+        // Send any coalesced pointer position whose rate window has elapsed.
+        // Motion updates are recorded by the event handler, not sent there, so
+        // a fast mouse cannot fill the ordered control queue.
+        for (_window, _spec, presenter) in self.presenters.iter_mut() {
+            Self::flush_presence(presenter, false);
+        }
 
         // A presenter whose own stop is set has ended -- a host-side close, a
         // selection error, a dead connection. Close exactly those windows and
@@ -2365,23 +2434,48 @@ mod tests {
     }
 
     /// Pointer coordinates travel as normalized millionths, clamped to the
-    /// surface; a minimized surface has no coordinate space.
+    /// picture; a minimized surface has no coordinate space.
     #[test]
-    fn a_pointer_position_is_normalized_to_the_surface() {
+    fn a_pointer_position_is_normalized_to_the_picture() {
         let size = (1280, 720);
+        let picture = (1280, 720);
         assert_eq!(
-            normalized_position(PhysicalPosition::new(640.0, 360.0), size),
+            normalized_position(PhysicalPosition::new(640.0, 360.0), size, picture),
             (500_000, 500_000)
         );
         assert_eq!(
-            normalized_position(PhysicalPosition::new(-10.0, 900.0), size),
+            normalized_position(PhysicalPosition::new(-10.0, 900.0), size, picture),
             (0, 1_000_000),
-            "outside the surface is clamped, not wrapped"
+            "outside the picture is clamped, not wrapped"
         );
         assert_eq!(
-            normalized_position(PhysicalPosition::new(320.0, 180.0), (0, 0)),
+            normalized_position(PhysicalPosition::new(320.0, 180.0), (0, 0), picture),
             (0, 0),
             "a minimized surface has no position"
+        );
+    }
+
+    /// A 1080p picture in a taller window is letterboxed: a pointer in the bar
+    /// clamps to the picture's edge, and the picture centre is not the window
+    /// centre.
+    #[test]
+    fn a_letterboxed_window_maps_the_pointer_to_the_picture() {
+        let picture = (1920, 1080);
+        let window = (1920, 1440);
+        assert_eq!(
+            normalized_position(PhysicalPosition::new(960.0, 720.0), window, picture),
+            (500_000, 500_000),
+            "the picture's centre, not the window's"
+        );
+        assert_eq!(
+            normalized_position(PhysicalPosition::new(960.0, 90.0), window, picture),
+            (500_000, 0),
+            "the top bar is the picture's top edge"
+        );
+        assert_eq!(
+            normalized_position(PhysicalPosition::new(960.0, 1350.0), window, picture),
+            (500_000, 1_000_000),
+            "the bottom bar is the picture's bottom edge"
         );
     }
 

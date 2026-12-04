@@ -89,7 +89,8 @@
 //! 0x0299  CursorPresence::window (u32)
 //! 0x029A  CursorPresence::x (u32, millionths)
 //! 0x029B  CursorPresence::y (u32, millionths)
-//! 0x029C  CursorPresence::buttons (u8 bitmask; bit 7 means removed)
+//! 0x029C  CursorPresence::buttons (u8 bitmask)
+//! 0x029D  CursorPresence::removed (flag)
 //! ```
 //!
 //! [`ClientProfile`] is **fixed-layout**: the value of `0x0264` / `0x027B` is
@@ -327,6 +328,8 @@ pub const TAG_CURSOR_X: u16 = 0x029A;
 pub const TAG_CURSOR_Y: u16 = 0x029B;
 /// Tag for [`CursorPresence::buttons`] (`u8` bitmask).
 pub const TAG_CURSOR_BUTTONS: u16 = 0x029C;
+/// Tag for [`CursorPresence::removed`] (flag: 1 means the cursor left).
+pub const TAG_CURSOR_REMOVED: u16 = 0x029D;
 
 // ── Audio layout capabilities ───────────────────────────────────
 
@@ -1202,6 +1205,11 @@ fn cursor_presence_value(presence: &CursorPresence) -> Result<Vec<u8>, WireError
     put_tlv(&mut value, TAG_CURSOR_X, &presence.x.to_le_bytes());
     put_tlv(&mut value, TAG_CURSOR_Y, &presence.y.to_le_bytes());
     put_tlv(&mut value, TAG_CURSOR_BUTTONS, &[presence.buttons]);
+    put_tlv(
+        &mut value,
+        TAG_CURSOR_REMOVED,
+        &[u8::from(presence.removed)],
+    );
     Ok(value)
 }
 
@@ -1211,12 +1219,19 @@ fn decode_cursor_presence(tlvs: &[Tlv<'_>]) -> Result<CursorPresence, WireError>
     if window == 0 {
         return Err(WireError::ZeroWindowId);
     }
+    // Absent is false: an older peer that has no removal flag never sent one,
+    // and a presence update is the only other meaning.
+    let removed = match find_tlv(tlvs, TAG_CURSOR_REMOVED) {
+        None => false,
+        Some(_) => flag_field(tlvs, TAG_CURSOR_REMOVED, "removed")?,
+    };
     Ok(CursorPresence {
         connection: u64_field(tlvs, TAG_CURSOR_CONNECTION, "connection")?,
         window,
         x: pointer_coordinate_field(tlvs, TAG_CURSOR_X, "x")?,
         y: pointer_coordinate_field(tlvs, TAG_CURSOR_Y, "y")?,
         buttons: u8_field(tlvs, TAG_CURSOR_BUTTONS, "buttons")?,
+        removed,
     })
 }
 
@@ -2513,6 +2528,7 @@ mod tests {
             x: 250_000,
             y: 750_000,
             buttons: 0b0000_0101,
+            removed: false,
         };
         let message = ControlMessage::CursorPresence(presence);
 
@@ -2541,6 +2557,51 @@ mod tests {
             find_tlv(&tlvs, TAG_CURSOR_BUTTONS),
             Some(&[0b0000_0101][..])
         );
+        assert_eq!(find_tlv(&tlvs, TAG_CURSOR_REMOVED), Some(&[0][..]));
+    }
+
+    #[test]
+    fn a_cursor_presence_removal_is_its_own_flag_and_buttons_stay_pure() {
+        let removal = CursorPresence {
+            connection: 3,
+            window: 7,
+            x: 0,
+            y: 1_000_000,
+            buttons: 0b0000_0010,
+            removed: true,
+        };
+        let message = ControlMessage::CursorPresence(removal);
+        let envelope = encoded(&message);
+        let tlvs = read_tlvs(&envelope.body).expect("body is a TLV list");
+        assert_eq!(find_tlv(&tlvs, TAG_CURSOR_REMOVED), Some(&[1][..]));
+        assert_eq!(
+            find_tlv(&tlvs, TAG_CURSOR_BUTTONS),
+            Some(&[0b0000_0010][..]),
+            "buttons carries the held mask, never a removal bit"
+        );
+        assert_eq!(round_trip(&message), message);
+    }
+
+    #[test]
+    fn an_absent_cursor_removed_flag_is_a_presence_update() {
+        let body = body_of(&[
+            (TAG_CURSOR_CONNECTION, &9u64.to_le_bytes()),
+            (TAG_CURSOR_WINDOW, &7u32.to_le_bytes()),
+            (TAG_CURSOR_X, &0u32.to_le_bytes()),
+            (TAG_CURSOR_Y, &0u32.to_le_bytes()),
+            (TAG_CURSOR_BUTTONS, &[0]),
+        ]);
+        let envelope = Envelope {
+            kind: KIND_CURSOR_PRESENCE,
+            flags: 0,
+            body,
+        };
+        match decode_control_message(&envelope).expect("a known message") {
+            DecodedControl::Message(ControlMessage::CursorPresence(presence)) => {
+                assert!(!presence.removed, "absence is an update, not a removal");
+            }
+            other => panic!("expected cursor presence, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2551,6 +2612,7 @@ mod tests {
             x: POINTER_COORDINATE_MAX + 1,
             y: 0,
             buttons: 0,
+            removed: false,
         });
         assert!(encode_control_message(&outside).is_err());
     }

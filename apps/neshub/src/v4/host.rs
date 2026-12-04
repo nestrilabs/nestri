@@ -32,7 +32,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use nesprotocol::v4::control::{
@@ -41,7 +41,7 @@ use nesprotocol::v4::control::{
 };
 use nesprotocol::v4::errors;
 use nesprotocol::v4::ids::{ClientId, WindowId};
-use nesprotocol::v4::input::{CURSOR_PRESENCE_REMOVED, CursorPresence};
+use nesprotocol::v4::input::CursorPresence;
 use nesprotocol::v4::layer_ipc::LayerFormat;
 use nesprotocol::v4::window_ipc::{BufferFrame, WindowIpc};
 use nesprotocol::v4::wire::{
@@ -487,6 +487,27 @@ impl SelectedSource {
     }
 }
 
+/// The fastest rate at which the host relays one connection's motion.
+///
+/// A mouse can report far faster than a viewer can read or the network needs
+/// to carry, and presence has no acknowledgement to make every sample matter.
+/// Coalescing to the latest position at 30 Hz keeps a viewer from multiplying
+/// its traffic by the number of watchers at input rate; the idle retry path
+/// flushes the last position even when the motion has stopped.
+const CURSOR_RELAY_INTERVAL: Duration = Duration::from_millis(33);
+
+/// One connection's last presence on one window, and what was last relayed.
+///
+/// `latest` is the coalescing point: a newer motion replaces it and is sent
+/// only when the rate allows. `relayed` says whether the latest position has
+/// reached the window's other viewers, so the idle flush can finish a burst.
+#[derive(Debug)]
+struct CursorRelay {
+    latest: CursorPresence,
+    relayed: Option<CursorPresence>,
+    last: Option<Instant>,
+}
+
 /// The host side of one v4 session: a catalog, sessions and the slot they read.
 pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     host: HostSession,
@@ -637,10 +658,11 @@ pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     /// The last cursor presence one connection sent for one window.
     ///
     /// Presence is relayed, not applied to a seat, so this is not lease state.
-    /// It exists so a disconnect can tell the window's remaining viewers that
-    /// the cursor left; a presence update replaces the entry and a removal
-    /// message deletes it.
-    cursor_presence: BTreeMap<(ClientId, WindowId), CursorPresence>,
+    /// It exists so a disconnect or unsubscribe can tell the window's
+    /// remaining viewers that the cursor left, and so a new viewer can be
+    /// shown a stationary pointer. Each entry coalesces motion to the latest
+    /// position; `relayed` and `last` cap the relay rate.
+    cursor_relays: BTreeMap<(ClientId, WindowId), CursorRelay>,
 }
 
 impl V4Host<ImportedWindow> {
@@ -732,7 +754,7 @@ impl V4Host<ImportedWindow> {
             input_leases: InputLeases::new(),
             input_sink: None,
             next_request_id: 0,
-            cursor_presence: BTreeMap::new(),
+            cursor_relays: BTreeMap::new(),
         }
     }
 }
@@ -809,7 +831,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             input_leases: InputLeases::new(),
             input_sink: None,
             next_request_id: 0,
-            cursor_presence: BTreeMap::new(),
+            cursor_relays: BTreeMap::new(),
         }
     }
 
@@ -1146,8 +1168,8 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         }
     }
 
-    /// Relay one connection's pointer presence to the other viewers of its
-    /// window.
+    /// Record one connection's pointer presence and relay the latest position
+    /// to the other viewers of its window.
     ///
     /// Presence is not input: a viewer that holds no lease sends it for a
     /// window it selected, and the host never asks [`InputLeases`] whether it
@@ -1159,8 +1181,11 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     /// the host's own name for the connection, never the wire's. The sender is
     /// excluded: a client draws other clients' cursors, not its own.
     ///
-    /// A [`CURSOR_PRESENCE_REMOVED`] message deletes the stored entry and is
-    /// relayed without being stored, so a later update can start fresh.
+    /// Motion is coalesced: the newest position replaces the stored one, and
+    /// it reaches the wire only when [`CURSOR_RELAY_INTERVAL`] has elapsed
+    /// since the last relay (a button change is immediate). The pending latest
+    /// is flushed by [`Self::flush_cursor_presence`] on the idle path, so a
+    /// stationary pointer still ends up where it stopped.
     fn relay_cursor_presence(
         &mut self,
         client: ClientId,
@@ -1184,17 +1209,99 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             return Vec::new();
         }
 
-        let removed = presence.buttons & CURSOR_PRESENCE_REMOVED != 0;
         let relayed = CursorPresence {
             connection: client,
             ..*presence
         };
-        if removed {
-            self.cursor_presence.remove(&(client, window));
-        } else {
-            self.cursor_presence.insert((client, window), relayed);
+        if relayed.removed {
+            self.cursor_relays.remove(&(client, window));
+            return self.broadcast_cursor_presence(Some(client), window, relayed);
         }
-        self.broadcast_cursor_presence(Some(client), window, relayed)
+
+        let now = Instant::now();
+        let send = match self.cursor_relays.get_mut(&(client, window)) {
+            None => {
+                self.cursor_relays.insert(
+                    (client, window),
+                    CursorRelay {
+                        latest: relayed,
+                        relayed: None,
+                        last: None,
+                    },
+                );
+                true
+            }
+            Some(relay) => {
+                let buttons_changed = relay
+                    .relayed
+                    .is_none_or(|sent| sent.buttons != relayed.buttons);
+                let due = relay
+                    .last
+                    .is_none_or(|last| now.duration_since(last) >= CURSOR_RELAY_INTERVAL);
+                relay.latest = relayed;
+                due || buttons_changed
+            }
+        };
+        if send && let Some(relay) = self.cursor_relays.get_mut(&(client, window)) {
+            relay.relayed = Some(relayed);
+            relay.last = Some(now);
+            return self.broadcast_cursor_presence(Some(client), window, relayed);
+        }
+        Vec::new()
+    }
+
+    /// Relay every coalesced position that has not reached its viewers yet.
+    ///
+    /// The server's idle retry calls this, so a burst's last sample is not
+    /// lost when the mouse stops between two relay windows. It is also the
+    /// only path that makes a pause in motion visible without waiting for
+    /// another event from the same client.
+    pub fn flush_cursor_presence(&mut self) -> Vec<V4Output> {
+        let pending: Vec<(ClientId, WindowId, CursorPresence)> = self
+            .cursor_relays
+            .iter()
+            .filter(|(_, relay)| relay.relayed != Some(relay.latest))
+            .map(|((client, window), relay)| (*client, *window, relay.latest))
+            .collect();
+        let mut outputs = Vec::new();
+        for (client, window, presence) in pending {
+            if let Some(relay) = self.cursor_relays.get_mut(&(client, window)) {
+                relay.relayed = Some(presence);
+                relay.last = Some(Instant::now());
+            }
+            outputs.extend(self.broadcast_cursor_presence(Some(client), window, presence));
+        }
+        outputs
+    }
+
+    /// Show every stored cursor on `window` to one newly subscribed client.
+    ///
+    /// Without this a viewer that subscribes while another client's pointer is
+    /// stationary sees nothing until that pointer moves. The sender's own
+    /// entry is skipped: a client never draws its own cursor.
+    fn replay_cursor_presence(&self, client: ClientId, window: WindowId) -> Vec<V4Output> {
+        self.cursor_relays
+            .iter()
+            .filter(|((sender, stored), _)| *stored == window && *sender != client)
+            .filter_map(|(_, relay)| {
+                encode_output(HostOutput::Control {
+                    client,
+                    message: ControlMessage::CursorPresence(relay.latest),
+                })
+            })
+            .collect()
+    }
+
+    /// Forget one connection's cursor on a window and tell its viewers.
+    fn forget_cursor_presence(&mut self, client: ClientId, window: WindowId) -> Vec<V4Output> {
+        let Some(relay) = self.cursor_relays.remove(&(client, window)) else {
+            return Vec::new();
+        };
+        let removed = CursorPresence {
+            removed: true,
+            ..relay.latest
+        };
+        self.broadcast_cursor_presence(Some(client), window, removed)
     }
 
     /// Send one presence message to every viewer of `window` except `sender`.
@@ -1516,16 +1623,16 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 // removal: a relay entry that silently disappears would leave
                 // a ghost pointer on their screens.
                 let departed: Vec<CursorPresence> = self
-                    .cursor_presence
+                    .cursor_relays
                     .iter()
                     .filter(|((connection, _), _)| *connection == client)
-                    .map(|(_, presence)| *presence)
+                    .map(|(_, relay)| relay.latest)
                     .collect();
-                self.cursor_presence
+                self.cursor_relays
                     .retain(|(connection, _), _| *connection != client);
                 for presence in departed {
                     let removed = CursorPresence {
-                        buttons: presence.buttons | CURSOR_PRESENCE_REMOVED,
+                        removed: true,
                         ..presence
                     };
                     outputs.extend(self.broadcast_cursor_presence(
@@ -2157,7 +2264,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 self.layer_windows.retain(|_, mapped| *mapped != window);
                 // Cursor presence is kept only so a disconnect can be relayed;
                 // a closed window has no remaining viewers for it to help.
-                self.cursor_presence
+                self.cursor_relays
                     .retain(|(_, watched), _| *watched != window);
                 // The id is not reused, so its source statement must not
                 // outlive the catalog entry it described.
@@ -2231,7 +2338,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         // names a different window.
         self.layer_windows.clear();
         // Presence names windows from the dead compositor's id space.
-        self.cursor_presence.clear();
+        self.cursor_relays.clear();
         let windows: Vec<WindowId> = std::mem::take(&mut self.compositor_windows)
             .into_iter()
             .collect();
@@ -2711,7 +2818,12 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     /// reconcile — they are rebuildable from the session set and re-asking on a
     /// timer would only add work (and log lines) while no compositor is bound.
     pub fn retry_window_messages(&mut self) -> Vec<V4Output> {
-        self.take_pending_acks()
+        let mut outputs = self.take_pending_acks();
+        // The same idle path finishes a coalesced cursor burst: without it a
+        // position that arrived inside the relay window would wait for the
+        // next motion, which may never come.
+        outputs.extend(self.flush_cursor_presence());
+        outputs
     }
 
     /// Record that one window IPC message did not reach the compositor.
@@ -2842,12 +2954,29 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             }));
             return outputs;
         }
+        let cursor_window = match &message {
+            ControlMessage::Subscribe { window, .. } => Some((*window, false)),
+            ControlMessage::Unsubscribe { window } => Some((*window, true)),
+            _ => None,
+        };
         let mut outputs: Vec<V4Output> = self
             .host
             .handle(HostInput::Control { client, message })
             .into_iter()
             .filter_map(encode_output)
             .collect();
+        // Presence follows a subscription. A new viewer is shown any cursor
+        // already resting on the window; an unsubscribing viewer's own cursor
+        // is retracted from the remaining viewers. Both happen after the
+        // session set changed, so the replay/removal addresses the right
+        // clients and never the departed one.
+        if let Some((window, unsubscribed)) = cursor_window {
+            if unsubscribed {
+                outputs.extend(self.forget_cursor_presence(client, window));
+            } else if self.host.subscribed_windows(client).contains(&window) {
+                outputs.extend(self.replay_cursor_presence(client, window));
+            }
+        }
         // A subscribe may have created the first session on a window, and an
         // unsubscribe may have dropped the last. Either way the compositor is
         // told once, after the session set has changed.
@@ -3305,6 +3434,11 @@ impl<F: StoredFrame + 'static> V4Server<F> {
 
         let mut retry = tokio::time::interval(WINDOW_IPC_RETRY_INTERVAL);
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Coalesced cursor motion gets its own clock: the retry interval is
+        // half a second, which would leave a stopped pointer visibly behind.
+        // This is the same rate the host already allows a single relay.
+        let mut cursor_flush = tokio::time::interval(CURSOR_RELAY_INTERVAL);
+        cursor_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The lease table's timers are whole seconds. Tick it once a second
         // from this loop, not per frame: a request's grace, a pending request's
         // expiry and the idle timeout must not depend on the capture rate, and
@@ -3389,6 +3523,15 @@ impl<F: StoredFrame + 'static> V4Server<F> {
                     }
                     dispatch_outputs(&mut host, &mut clients, window.as_deref(), outputs).await;
                 }
+                _ = cursor_flush.tick() => {
+                    // Finish a coalesced burst: the latest position of each
+                    // connection, at the same rate motion is relayed.
+                    let outputs = host.flush_cursor_presence();
+                    if outputs.is_empty() {
+                        continue;
+                    }
+                    dispatch_outputs(&mut host, &mut clients, window.as_deref(), outputs).await;
+                }
             }
         }
 
@@ -3413,8 +3556,8 @@ mod tests {
     use nesprotocol::v4::ids::WIRE_VERSION;
     use nesprotocol::v4::input::{
         CONTROL_RELEASE_DISCONNECT, CONTROL_RELEASE_RELEASED, CONTROL_RELEASE_REVOKED,
-        CURSOR_PRESENCE_REMOVED, CursorPresence, INPUT_MODIFIER_CTRL, INPUT_REJECT_NO_LEASE,
-        INPUT_REJECT_NOT_CONTROLLER, InputMode, KeyAction, KeyInput, PointerInput, PointerKind,
+        CursorPresence, INPUT_MODIFIER_CTRL, INPUT_REJECT_NO_LEASE, INPUT_REJECT_NOT_CONTROLLER,
+        InputMode, KeyAction, KeyInput, PointerInput, PointerKind,
     };
     use nesprotocol::v4::media::{
         MediaKind, StreamDescriptor, VideoStreamDescriptor, decode_media_datagram,
@@ -8619,6 +8762,7 @@ mod tests {
                 x: 250_000,
                 y: 500_000,
                 buttons: 0,
+                removed: false,
             }),
         ));
 
@@ -8632,6 +8776,7 @@ mod tests {
                 x: 250_000,
                 y: 500_000,
                 buttons: 0,
+                removed: false,
             }),
             "the host fills its own connection id and relays the position"
         );
@@ -8679,6 +8824,7 @@ mod tests {
                 x: 100_000,
                 y: 200_000,
                 buttons: 1,
+                removed: false,
             }),
         ));
 
@@ -8690,10 +8836,10 @@ mod tests {
             ControlMessage::CursorPresence(presence) => {
                 assert_eq!(presence.connection, LEAVING);
                 assert_eq!(presence.window, 7);
-                assert_ne!(
-                    presence.buttons & CURSOR_PRESENCE_REMOVED,
-                    0,
-                    "the message says the cursor has left"
+                assert!(presence.removed, "the message says the cursor has left");
+                assert_eq!(
+                    presence.buttons, 1,
+                    "the held-button mask is unchanged by the removal"
                 );
             }
             other => panic!("expected a presence removal, got {other:?}"),
@@ -8739,12 +8885,222 @@ mod tests {
                 x: 1,
                 y: 2,
                 buttons: 0,
+                removed: false,
             }),
         ));
 
         assert!(
             controls_for(&outputs, WATCHER).is_empty(),
             "a cursor on window 7 must not reach a viewer of window 8"
+        );
+    }
+
+    /// Unsubscribing ends that connection's cursor on the window: the
+    /// remaining viewers must not keep drawing a pointer from a client that
+    /// no longer watches it.
+    #[test]
+    fn unsubscribing_removes_the_cursor_from_the_other_viewers() {
+        const LEAVING: ClientId = 6;
+        const STAYING: ClientId = 14;
+
+        let mut fixture = frame_host();
+        open(&mut fixture, 7, 1920, 1080);
+        for client in [LEAVING, STAYING] {
+            fixture.host.handle(control_as(client, &hello()));
+            fixture.host.handle(control_as(
+                client,
+                &ControlMessage::Subscribe {
+                    window: 7,
+                    profile: profile(),
+                },
+            ));
+        }
+        fixture.host.handle(control_as(
+            LEAVING,
+            &ControlMessage::CursorPresence(CursorPresence {
+                connection: 0,
+                window: 7,
+                x: 400_000,
+                y: 300_000,
+                buttons: 0,
+                removed: false,
+            }),
+        ));
+
+        let outputs = fixture.host.handle(control_as(
+            LEAVING,
+            &ControlMessage::Unsubscribe { window: 7 },
+        ));
+
+        let received = controls_for(&outputs, STAYING);
+        let removal = received
+            .iter()
+            .find_map(|message| match message {
+                ControlMessage::CursorPresence(presence) if presence.removed => Some(*presence),
+                _ => None,
+            })
+            .expect("the staying viewer is told the cursor left");
+        assert_eq!(removal.connection, LEAVING);
+        assert_eq!(removal.window, 7);
+        assert!(
+            controls_for(&outputs, LEAVING).is_empty(),
+            "the unsubscribed client is not addressed"
+        );
+
+        // A presence that arrives after the unsubscribe names a window the
+        // sender no longer watches, so it is dropped rather than re-created.
+        let after = fixture.host.handle(control_as(
+            LEAVING,
+            &ControlMessage::CursorPresence(CursorPresence {
+                connection: 0,
+                window: 7,
+                x: 1,
+                y: 2,
+                buttons: 0,
+                removed: false,
+            }),
+        ));
+        assert!(
+            controls_for(&after, STAYING).is_empty(),
+            "an unsubscribed sender cannot bring its cursor back"
+        );
+    }
+
+    /// A viewer that subscribes after another's pointer has stopped must see
+    /// it: the stored latest presence is replayed to the newcomer.
+    #[test]
+    fn a_new_viewer_is_shown_an_already_stationary_cursor() {
+        const SENDER: ClientId = 8;
+        const NEWCOMER: ClientId = 16;
+
+        let mut fixture = frame_host();
+        open(&mut fixture, 7, 1920, 1080);
+        fixture.host.handle(control_as(SENDER, &hello()));
+        fixture.host.handle(control_as(
+            SENDER,
+            &ControlMessage::Subscribe {
+                window: 7,
+                profile: profile(),
+            },
+        ));
+        fixture.host.handle(control_as(
+            SENDER,
+            &ControlMessage::CursorPresence(CursorPresence {
+                connection: 0,
+                window: 7,
+                x: 620_000,
+                y: 330_000,
+                buttons: 0,
+                removed: false,
+            }),
+        ));
+
+        fixture.host.handle(control_as(NEWCOMER, &hello()));
+        let outputs = fixture.host.handle(control_as(
+            NEWCOMER,
+            &ControlMessage::Subscribe {
+                window: 7,
+                profile: profile(),
+            },
+        ));
+
+        let replayed = controls_for(&outputs, NEWCOMER)
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::CursorPresence(presence) => Some(presence),
+                _ => None,
+            })
+            .expect("the stationary cursor is replayed");
+        assert_eq!(replayed.connection, SENDER);
+        assert_eq!((replayed.x, replayed.y), (620_000, 330_000));
+        assert!(!replayed.removed);
+    }
+
+    /// Motion is coalesced: a second position inside the relay window replaces
+    /// the first without a frame, and the idle flush delivers the latest one.
+    /// A button change is not motion and is relayed immediately.
+    #[test]
+    fn cursor_motion_is_coalesced_to_the_latest_position() {
+        const SENDER: ClientId = 10;
+        const VIEWER: ClientId = 18;
+
+        let mut fixture = frame_host();
+        open(&mut fixture, 7, 1920, 1080);
+        for client in [SENDER, VIEWER] {
+            fixture.host.handle(control_as(client, &hello()));
+            fixture.host.handle(control_as(
+                client,
+                &ControlMessage::Subscribe {
+                    window: 7,
+                    profile: profile(),
+                },
+            ));
+        }
+
+        let first = fixture.host.handle(control_as(
+            SENDER,
+            &ControlMessage::CursorPresence(CursorPresence {
+                connection: 0,
+                window: 7,
+                x: 100_000,
+                y: 100_000,
+                buttons: 0,
+                removed: false,
+            }),
+        ));
+        assert_eq!(
+            controls_for(&first, VIEWER)
+                .iter()
+                .filter(|message| matches!(message, ControlMessage::CursorPresence(_)))
+                .count(),
+            1,
+            "the first position is relayed immediately"
+        );
+
+        let second = fixture.host.handle(control_as(
+            SENDER,
+            &ControlMessage::CursorPresence(CursorPresence {
+                connection: 0,
+                window: 7,
+                x: 200_000,
+                y: 200_000,
+                buttons: 0,
+                removed: false,
+            }),
+        ));
+        assert!(
+            controls_for(&second, VIEWER).is_empty(),
+            "a second position inside the window is coalesced, not sent"
+        );
+
+        let flushed = fixture.host.flush_cursor_presence();
+        let latest = controls_for(&flushed, VIEWER)
+            .into_iter()
+            .find_map(|message| match message {
+                ControlMessage::CursorPresence(presence) => Some(presence),
+                _ => None,
+            })
+            .expect("the idle flush sends the latest position");
+        assert_eq!((latest.x, latest.y), (200_000, 200_000));
+
+        let pressed = fixture.host.handle(control_as(
+            SENDER,
+            &ControlMessage::CursorPresence(CursorPresence {
+                connection: 0,
+                window: 7,
+                x: 300_000,
+                y: 300_000,
+                buttons: 1,
+                removed: false,
+            }),
+        ));
+        assert_eq!(
+            controls_for(&pressed, VIEWER)
+                .iter()
+                .filter(|message| matches!(message, ControlMessage::CursorPresence(_)))
+                .count(),
+            1,
+            "a button change bypasses the motion interval"
         );
     }
 }

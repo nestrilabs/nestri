@@ -14,13 +14,66 @@
 use std::collections::BTreeMap;
 
 use nespaint::{Bounds, Corners, Fill, Quad, Rgba, Scene, Text, TextStyle};
-use nesprotocol::v4::input::{CURSOR_PRESENCE_REMOVED, CursorPresence, POINTER_COORDINATE_MAX};
+use nesprotocol::v4::input::{CursorPresence, POINTER_COORDINATE_MAX};
 
 /// How large a remote cursor is drawn, in points.
 const CURSOR_RADIUS: f32 = 5.0;
 /// The darker disc inside the translucent ring, so a light picture still
 /// shows an edge.
 const CURSOR_CORE: f32 = 2.0;
+
+/// The picture's rectangle inside a window that letterboxes it.
+///
+/// Aspect-fit, using the same arithmetic as the renderer's blit viewport: a
+/// 1920x1080 picture in a 1920x1440 window is `(0, 180, 1920, 1080)`, with a
+/// 180-pixel bar above and below. Coordinates on the wire are relative to this
+/// rectangle, never to the window, or a cursor would drift into the bars and
+/// land at the wrong place in the picture.
+///
+/// Returns `(x, y, width, height)` in the window's units (pixels when the
+/// inputs are physical, points when they are logical). A zero picture or
+/// window has no rectangle; the window's full extent is returned so a
+/// degenerate size does not divide by zero.
+pub fn picture_rect(picture_size: (u32, u32), window_size: (u32, u32)) -> (f64, f64, f64, f64) {
+    let (pw, ph) = (f64::from(picture_size.0), f64::from(picture_size.1));
+    let (ww, wh) = (f64::from(window_size.0), f64::from(window_size.1));
+    if pw == 0.0 || ph == 0.0 || ww == 0.0 || wh == 0.0 {
+        return (0.0, 0.0, ww, wh);
+    }
+    let picture_aspect = pw / ph;
+    if picture_aspect > ww / wh {
+        // Wider than the window: full width, bars above and below.
+        let h = ww / picture_aspect;
+        (0.0, (wh - h) * 0.5, ww, h)
+    } else {
+        // Taller than the window: full height, pillars left and right.
+        let w = wh * picture_aspect;
+        ((ww - w) * 0.5, 0.0, w, wh)
+    }
+}
+
+/// Map a window position into the picture's normalized millionths.
+///
+/// The position is measured from the picture rect, not the window, so a point
+/// in a letterbox bar clamps to the picture's edge instead of describing a
+/// place outside it. This is the same mapping the host applies to presence, so
+/// a local pointer and a remote cursor agree.
+pub fn picture_coordinates(
+    position: (f64, f64),
+    picture_size: (u32, u32),
+    window_size: (u32, u32),
+) -> (u32, u32) {
+    let (px, py, pw, ph) = picture_rect(picture_size, window_size);
+    if pw <= 0.0 || ph <= 0.0 {
+        return (0, 0);
+    }
+    let x = ((position.0 - px) / pw).clamp(0.0, 1.0);
+    let y = ((position.1 - py) / ph).clamp(0.0, 1.0);
+    (
+        (x * f64::from(POINTER_COORDINATE_MAX)).round() as u32,
+        (y * f64::from(POINTER_COORDINATE_MAX)).round() as u32,
+    )
+}
 
 /// The remote cursors this client currently knows about.
 ///
@@ -39,12 +92,12 @@ impl RemoteCursors {
 
     /// Apply one host presence message.
     ///
-    /// A removal ([`CURSOR_PRESENCE_REMOVED`]) deletes the entry and returns
-    /// `false`. A malformed entry — no connection, no window, or a coordinate
-    /// outside the window — is ignored rather than drawn at a guessed place.
-    /// Returns whether a cursor is now stored.
+    /// A removal (`removed`) deletes the entry and returns `false`. A
+    /// malformed entry — no connection, no window, or a coordinate outside
+    /// the window — is ignored rather than drawn at a guessed place. Returns
+    /// whether a cursor is now stored.
     pub fn update(&mut self, presence: CursorPresence) -> bool {
-        if presence.buttons & CURSOR_PRESENCE_REMOVED != 0 {
+        if presence.removed {
             self.entries.remove(&(presence.connection, presence.window));
             return false;
         }
@@ -161,6 +214,7 @@ mod tests {
             x,
             y,
             buttons: 0,
+            removed: false,
         }
     }
 
@@ -173,6 +227,85 @@ mod tests {
         let mut scene = Scene::new();
         cursors.draw(window, area(), hidden, &mut text, 1.0, &mut scene);
         scene
+    }
+
+    #[test]
+    fn a_picture_rect_is_aspect_fit_inside_the_window() {
+        // 1920x1080 in 1920x1440: full width, 180-pixel bars above and below.
+        assert_eq!(
+            picture_rect((1920, 1080), (1920, 1440)),
+            (0.0, 180.0, 1920.0, 1080.0)
+        );
+        // 1080x1920 in 1920x1080: full height, pillars left and right.
+        let (x, y, w, h) = picture_rect((1080, 1920), (1920, 1080));
+        assert_eq!((y, h), (0.0, 1080.0));
+        assert_eq!(w, 607.5);
+        assert_eq!(x, (1920.0 - 607.5) * 0.5);
+        // A malformed size has no rectangle to divide by.
+        assert_eq!(
+            picture_rect((0, 1080), (1920, 1440)),
+            (0.0, 0.0, 1920.0, 1440.0)
+        );
+        assert_eq!(picture_rect((1920, 1080), (0, 0)), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_letterboxed_window_maps_presence_to_the_picture() {
+        let picture = (1920, 1080);
+        let window = (1920, 1440);
+        // The picture's centre, not the window's: the window's centre is 720,
+        // which is the picture's bottom edge in this letterbox.
+        assert_eq!(
+            picture_coordinates((960.0, 720.0), picture, window),
+            (500_000, 500_000)
+        );
+        assert_eq!(
+            picture_coordinates((960.0, 180.0), picture, window),
+            (500_000, 0)
+        );
+        assert_eq!(
+            picture_coordinates((960.0, 1260.0), picture, window),
+            (500_000, 1_000_000)
+        );
+        // A point in a bar clamps to the picture's edge.
+        assert_eq!(
+            picture_coordinates((960.0, 90.0), picture, window),
+            (500_000, 0)
+        );
+        assert_eq!(
+            picture_coordinates((960.0, 1350.0), picture, window),
+            (500_000, 1_000_000)
+        );
+        assert_eq!(
+            picture_coordinates((-40.0, 720.0), picture, window),
+            (0, 500_000)
+        );
+    }
+
+    #[test]
+    fn drawing_uses_the_picture_rect_not_the_window() {
+        let mut cursors = RemoteCursors::new();
+        assert!(cursors.update(presence(7, 7, 500_000, 500_000)));
+        let mut text = Text::geist();
+        let mut scene = Scene::new();
+        let (x, y, w, h) = picture_rect((1920, 1080), (1920, 1440));
+        cursors.draw(
+            7,
+            Bounds::new(x as f32, y as f32, w as f32, h as f32),
+            false,
+            &mut text,
+            1.0,
+            &mut scene,
+        );
+        let centre = match &scene.primitives[0] {
+            nespaint::Primitive::Quad(quad) => quad.bounds,
+            other => panic!("expected the cursor ring, got {other:?}"),
+        };
+        assert_eq!(
+            centre.origin,
+            [960.0 - CURSOR_RADIUS, 720.0 - CURSOR_RADIUS],
+            "the cursor is centred on the picture, not on the window"
+        );
     }
 
     #[test]
@@ -214,7 +347,7 @@ mod tests {
         assert!(cursors.update(presence(2, 7, 20, 20)));
 
         assert!(!cursors.update(CursorPresence {
-            buttons: CURSOR_PRESENCE_REMOVED,
+            removed: true,
             ..presence(1, 7, 10, 10)
         }));
 

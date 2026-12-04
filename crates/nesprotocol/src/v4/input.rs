@@ -199,10 +199,10 @@ impl PointerKind {
 /// it. The host replaces it with the real connection id before relaying, and
 /// a client never sees its own presence.
 ///
-/// `buttons` is a bitmask of held pointer buttons, bit N for button N. Bit 7
-/// ([`CURSOR_PRESENCE_REMOVED`]) says this connection's cursor has left the
-/// window: the host synthesizes it when a connection disconnects, and a client
-/// drops that connection's entry instead of drawing it.
+/// `buttons` is a bitmask of held pointer buttons, bit N for button N.
+/// `removed` says this connection's cursor has left the window: the host
+/// synthesizes it when a connection disconnects, unsubscribes or the pointer
+/// leaves, and a client drops that connection's entry instead of drawing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CursorPresence {
     /// The host's connection id. Zero on a client's own outgoing message.
@@ -213,17 +213,14 @@ pub struct CursorPresence {
     pub x: u32,
     /// Vertical position in millionths, `0..=1_000_000`.
     pub y: u32,
-    /// Held pointer buttons, bit N for button N; bit 7 means removed.
+    /// Held pointer buttons, bit N for button N.
     pub buttons: u8,
+    /// True when this connection's cursor has left the window.
+    ///
+    /// A dedicated flag, not a bit in `buttons`: the button mask stays the
+    /// exact set of held buttons and no button number means "gone".
+    pub removed: bool,
 }
-
-/// [`CursorPresence::buttons`] bit: this connection's cursor has left.
-///
-/// One kind carries both presence and its removal so a window close and a
-/// disconnect need no second message. The bit is never a real button: the
-/// pointer protocol numbers buttons from zero and a client masks its own
-/// buttons below this bit.
-pub const CURSOR_PRESENCE_REMOVED: u8 = 1 << 7;
 
 /// One pointer event, targeted at a window.
 ///
