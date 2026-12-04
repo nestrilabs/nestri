@@ -15,10 +15,12 @@ cargo run -p nesvideo
 DISABLE_NESCAPTURE=1 cargo run -p nesvideo -- --v4 --codec h264 --bitrate-kbps 10000
 ```
 
-It needs a ticket from `neshub --v4`. It has no audio, input, overlay or lobby,
-and it refuses v2-only flags (`--depth`, `--chroma`, `--dump-frames`). The
-client must not run its own capture layer on a machine that also hosts the
-stream; `DISABLE_NESCAPTURE=1` prevents the self-capture and the layer's global
+It needs a ticket from `neshub --v4`. It has no audio or lobby, and it refuses
+v2-only flags (`--depth`, `--chroma`, `--dump-frames`). Input is present but
+control-gated: a client watches until the host grants it the window's lease
+(see [Input and control](#input-and-control)). The client must not run its own
+capture layer on a machine that also hosts the stream;
+`DISABLE_NESCAPTURE=1` prevents the self-capture and the layer's global
 command-socket collision.
 
 ### Multi-window
@@ -68,6 +70,46 @@ listed but refused with `CAPTURE_UNAVAILABLE`; only a window with a committed
 DMA-BUF has a source. See
 [docs/v4-plan2b1.md](../../docs/v4-plan2b1.md) and
 [docs/v4-plan2b1-acceptance.md](../../docs/v4-plan2b1-acceptance.md).
+
+### Input and control
+
+Every `--v4` client starts as a **viewer**. A viewer's key, pointer button and
+scroll events are dropped by its own `ControlUi` before they reach the wire, so
+watching changes nothing on the host. Control is a per-window lease:
+
+- `Ctrl+Shift+D` opens or closes the local control menu; the chord's press and
+  release never reach the game.
+- `R` requests the lease, cancels a pending request, or releases the lease.
+- `G` accepts a relayed request and `D` declines it. Only the controller can
+  answer, and the decision moves the lease to the requester.
+- `H` hides or shows other clients' remote cursors without forgetting them.
+
+A request that finds no controller is granted after a three-second grace
+period, so a second viewer has time to ask too. A lease ends on release, a
+decline, an idle timeout, a disconnect, or when this client's window loses
+focus (holding input across an unfocused window would leave keys down on the
+host). Losing the lease releases only this client's held keys and buttons
+first. The host refuses a handoff (`DragHeld`) while the controller still holds
+a button; this client releases its own held input before sending an accept, so
+the gesture ends at the handoff instead of being stolen mid-motion.
+
+`--input-mode` chooses how a controller's keys are expressed:
+
+```bash
+nesvideo --v4 --ticket "$TICKET" --window 3                     # logical (default)
+nesvideo --v4 --ticket "$TICKET" --window 3 --input-mode physical
+```
+
+- `logical` sends the symbol the client's layout labels. An AZERTY client's
+  key labelled `W` reaches a QWERTY host as `w`.
+- `physical` sends the USB HID usage of the key's position. The same key
+  reaches the host as `z`, the key in that position, so WASD stays under the
+  same fingers on every layout.
+
+The mode applies from the next mapped event; a held key is released in the mode
+it was pressed in. The flag requires `--v4`.
+
+See [docs/v4-plan3b-acceptance.md](../../docs/v4-plan3b-acceptance.md).
 
 Without a ticket it opens a list of hosts on this network -- agents started
 with `neslet agent --lan` -- to pick a user, a game and stream it. A session

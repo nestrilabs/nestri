@@ -225,6 +225,30 @@ See [`docs/v4-plan2b2.md`](../../docs/v4-plan2b2.md) and
 See [`docs/v4-plan2b1.md`](../../docs/v4-plan2b1.md) and
 [`docs/v4-plan2b1-acceptance.md`](../../docs/v4-plan2b1-acceptance.md).
 
+## Input injection (v4 Plan 3B)
+
+nescope dials neshub's input socket (`--input-ipc`) and reads one frame per
+message. A v4 frame is `[version u8 = 1][window u32 LE][kind u8][payload]`; an
+older frame with no target keeps its seat-wide meaning. A targeted frame first
+resolves the catalog id against the mapped windows and focuses that window;
+input for a vanished id is dropped rather than injected into whatever happens
+to hold focus. A viewer's event never arrives here: neshub refuses it before
+the input IPC.
+
+- A key carries an `InputMode`. `logical` is an XKB keysym, which nescope
+  resolves against the host keymap (pressing the modifier level that produces
+  it); `physical` is a USB HID usage, which nescope translates straight to an
+  evdev keycode, so the host layout cannot change which key moves.
+- A key that commits text is a text tap in either mode: the press injects the
+  text's keysyms, the release has nothing left to release and is ignored.
+- A targeted pointer is normalized to millionths of the window; motion, button
+  and scroll are applied to the window's surface without moving the host
+  pointer outside it.
+- Pointer presence (`CursorPresence`) is not injected. It is broadcast by the
+  hub to the other viewers of the window and drawn by the client.
+
+See [docs/v4-plan3b-acceptance.md](../../docs/v4-plan3b-acceptance.md).
+
 ## HDR Support
 
 nescope supports two HDR signaling paths:

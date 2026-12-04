@@ -96,6 +96,41 @@ A hub with no compositor is not broken: it binds the socket and serves an empty
 catalog until nescope connects. A compositor restart clears the mirror and the
 frame store before the new catalog is accepted.
 
+### Input leases and control (Plan 3B)
+
+Every v4 connection starts as a **viewer**. One connection at a time holds a
+per-window input lease; a key, pointer button or scroll from any other
+connection is answered with `InputRejected` (`NO_LEASE` or `NOT_CONTROLLER`)
+and never reaches the input IPC. The lease table is pure and clock-free: the
+host ticks it once a second, so grace, pending expiry and idle release are the
+same on every run.
+
+- A request that finds no controller is granted after a three-second grace
+  (`GRACE_TICKS = 3`), so a second viewer can ask in time.
+- A request to a controller is relayed; the controller's `ControlDecision`
+  accepts (lease moves) or declines (`DECLINED`). An unanswered request expires
+  after fifteen seconds (`PENDING_TTL_TICKS`) with `TIMEOUT`.
+- A controller that sends no input for fifteen minutes (`DEFAULT_IDLE_TICKS =
+  900`) is released with `CONTROL_RELEASE_TIMEOUT`.
+- A disconnect releases that connection's lease and its held keys/buttons, and
+  only those: another connection's held input is untouched. The release is
+  seen when the transport notices the disconnect, not at the instant the peer
+  process dies.
+- While the controller holds a pointer button, an accept is refused
+  `DRAG_HELD`; the request stays pending so the controller can accept after the
+  button-up.
+- `CursorPresence` is display, not input: a viewer sends it too, the host
+  relays the latest position to the other viewers of that window (never the
+  sender), and refuses it for a window the sender does not watch.
+
+Keys carry an `InputMode`. Logical mode sends the XKB keysym the client's
+layout labels; nescope resolves it to a host keycode. Physical mode sends the
+USB HID usage of the key's position; nescope translates the usage to an evdev
+keycode, so injection never depends on the host layout. The host does not
+rewrite either field: the client's `--input-mode` is the authority.
+
+See [docs/v4-plan3b-acceptance.md](../../docs/v4-plan3b-acceptance.md).
+
 ### Layer fallback and source switch (Plan 2B2)
 
 The catalog's `sources` is a bit set: `0x01` is a committed compositor DMA-BUF,

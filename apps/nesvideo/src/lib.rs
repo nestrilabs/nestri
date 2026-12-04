@@ -308,6 +308,11 @@ pub struct NestriApp {
     /// Host control frames for the single v4 session, in arrival order.
     /// Drained in `about_to_wait`; the driver never applies a grant.
     v4_control_events: Option<mpsc::Receiver<nesprotocol::v4::control::ControlMessage>>,
+    /// How a controller's keys are expressed: the client's layout (logical,
+    /// the default) or physical USB HID positions. The single window's
+    /// `ControlUi` receives it on creation; the multi-window app owns the same
+    /// choice itself.
+    input_mode: input::KeyMode,
     /// This client's own pointer presence: coalesced motion, held buttons and
     /// the same send rate a presenter uses. Presence is sent for a viewer too:
     /// it is display, not input.
@@ -442,6 +447,7 @@ impl NestriApp {
             v4_handle: None,
             v4_control: None,
             v4_control_events: None,
+            input_mode: input::KeyMode::Logical,
             v4_presence: PresenceTracker::new(),
             v4_cursors: RemoteCursors::new(),
             audio_decode_handle: None,
@@ -495,6 +501,19 @@ impl NestriApp {
     /// frame rate has holes in it and holes make every metric meaningless.
     pub fn set_dump_dir(&mut self, dir: std::path::PathBuf) {
         self.dump_dir = Some(dir);
+    }
+
+    /// How a controller's keys are expressed.
+    ///
+    /// The mode applies from the next mapped event; a held key is released in
+    /// the mode it was pressed in. It can be set before or after the v4 session
+    /// starts: an existing `ControlUi` is updated here, and a later one is
+    /// created with this mode. It changes no lease and no subscription.
+    pub fn set_input_mode(&mut self, mode: input::KeyMode) {
+        self.input_mode = mode;
+        if let Some(control) = self.v4_control.as_mut() {
+            control.set_mode(mode);
+        }
     }
 
     /// Replace the default chain with exactly these passes, in this order.
@@ -764,8 +783,13 @@ impl NestriApp {
             };
             // The selected window is the presenter's remote id; input and the
             // lease are addressed to it. A session with no window has nothing
-            // to address, so it stays a picture with no input state.
-            let control = v4::single_window_control(&config);
+            // to address, so it stays a picture with no input state. The
+            // CLI-selected key mode is applied here, where the `ControlUi` is
+            // made.
+            let mut control = v4::single_window_control(&config);
+            if let Some(control) = control.as_mut() {
+                control.set_mode(self.input_mode);
+            }
             match v4::spawn_v4_session(config, self) {
                 Ok(control_events) => {
                     self.v4_control = control;
@@ -1191,7 +1215,14 @@ impl NestriApp {
                         InputRoute::Menu(action) => menu_action = Some(action),
                         // The chord is local UI; the next redraw reads the
                         // open state from the control UI.
-                        InputRoute::Toggled | InputRoute::Dropped => {}
+                        InputRoute::Toggled => {
+                            tracing::debug!(
+                                window = control.window(),
+                                open = control.overlay_open(),
+                                "control menu toggled"
+                            );
+                        }
+                        InputRoute::Dropped => {}
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {
@@ -1327,6 +1358,13 @@ impl NestriApp {
                     ControlMessage::CursorPresence(presence)
                         if u64::from(presence.window) == remote =>
                     {
+                        tracing::debug!(
+                            connection = presence.connection,
+                            x = presence.x,
+                            y = presence.y,
+                            removed = presence.removed,
+                            "remote cursor presence"
+                        );
                         self.v4_cursors.update(presence);
                     }
                     other => commands.extend(v4::apply_control_event(control, other)),

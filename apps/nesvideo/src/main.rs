@@ -7,6 +7,7 @@ use clap::Parser;
 use nesclient::NestriTicket;
 use nesprotocol::v4::control::WindowInfo;
 use nesprotocol::v4::ids::WindowId;
+use nesvideo::input::KeyMode;
 
 use nesvideo::multi::{
     CatalogConnection, CatalogEvent, CatalogMode, MultiConfig, MultiWindowApp, WindowPlan,
@@ -69,6 +70,17 @@ struct Args {
     /// starting a decoder. Requires `--v4` and `--ticket`.
     #[arg(long)]
     list_windows: bool,
+
+    /// How a controller's keys are expressed: `logical` (the default) sends
+    /// the symbol the client's layout labels, `physical` sends the USB HID
+    /// position. Requires `--v4`.
+    ///
+    /// Logical mode follows the client: a key labelled `W` on an AZERTY client
+    /// reaches a QWERTY host as `w`. Physical mode keeps the position: the same
+    /// key reaches the host as the key in that position, `z`. A held key keeps
+    /// the mode it was pressed in; only the next mapped event uses a new one.
+    #[arg(long, value_name = "MODE", value_parser = ["logical", "physical"])]
+    input_mode: Option<String>,
 
     /// Replay an Annex-B elementary stream from disk instead of connecting.
     ///
@@ -295,6 +307,19 @@ fn catalog_mode(args: &Args, plan: &WindowPlan) -> CatalogMode {
     }
 }
 
+/// How a controller's keys are expressed on the wire.
+///
+/// `--input-mode` is optional and means `logical` when absent, matching the
+/// `ControlUi` default. Clap already restricts the two accepted spellings, so
+/// an unknown value never reaches this function.
+fn input_mode(args: &Args) -> KeyMode {
+    match args.input_mode.as_deref() {
+        None | Some("logical") => KeyMode::Logical,
+        Some("physical") => KeyMode::Physical,
+        Some(other) => unreachable!("clap admits only logical and physical, got {other:?}"),
+    }
+}
+
 /// Follow the host's catalog for as long as the multi-window app runs.
 ///
 /// One catalog connection, opened with the catalog profile: it selects no
@@ -367,11 +392,13 @@ fn run_multi(
     ticket: NestriTicket,
     codec: nesrecon::VideoCodec,
     bitrate_kbps: u32,
+    input_mode: KeyMode,
 ) -> Result<()> {
     tracing::info!(
         windows = plan.windows.len(),
         ?codec,
         bitrate_kbps,
+        ?input_mode,
         "starting multi-window v4 presentation"
     );
 
@@ -384,6 +411,7 @@ fn run_multi(
     let event_loop = winit::event_loop::EventLoop::<CatalogEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let mut app = MultiWindowApp::new(plan, config, mode, stop.clone());
+    app.set_input_mode(input_mode);
     runtime.spawn(follow_catalog(ticket, proxy, stop));
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -410,11 +438,18 @@ fn main() -> Result<()> {
 
     // `--window`, `--windows`, `--all` and `--list-windows` are selections in
     // a v4 catalog; without `--v4` there is no catalog to select from.
+    // `--input-mode` is likewise a v4 control-path option: accepting it on the
+    // v2 path would advertise a behaviour that path does not have.
     if !args.v4
-        && (args.window.is_some() || args.windows.is_some() || args.all || args.list_windows)
+        && (args.window.is_some()
+            || args.windows.is_some()
+            || args.all
+            || args.list_windows
+            || args.input_mode.is_some())
     {
         bail!(
-            "--window, --windows, --all and --list-windows select a v4 catalog window; pass --v4"
+            "--window, --windows, --all, --list-windows and --input-mode select or configure a v4 \
+             session; pass --v4"
         );
     }
     if args.window == Some(0) {
@@ -439,6 +474,9 @@ fn main() -> Result<()> {
     // The app-level stop flag. The multi-window branch shares this same flag
     // with its app and catalog task; the single-window path keeps it as before.
     let stop_signal = Arc::new(AtomicBool::new(false));
+    // Resolved once, before either presenter exists: both paths receive the
+    // same mode and neither re-parses the CLI.
+    let input_mode = input_mode(&args);
 
     let source = if args.v4 {
         let Some(ticket) = args.ticket.as_deref() else {
@@ -520,6 +558,7 @@ fn main() -> Result<()> {
                     ticket,
                     codec,
                     bitrate_kbps,
+                    input_mode,
                 );
             }
             V4Presentation::Single(chosen) => {
@@ -649,6 +688,7 @@ fn main() -> Result<()> {
     if let Some((w, h)) = output_size {
         app.set_output_size(w, h);
     }
+    app.set_input_mode(input_mode);
     app.set_colour_space(match args.colour_space.as_str() {
         "hdr" => nesrecon::ColourSpace::Hdr2100Pq,
         _ => nesrecon::ColourSpace::Sdr709,
@@ -683,10 +723,11 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, V4Presentation, catalog_mode, presentation};
+    use super::{Args, V4Presentation, catalog_mode, input_mode, presentation};
     use clap::Parser;
     use nesprotocol::v4::control::{CaptureSources, WindowInfo, WindowRole};
     use nesprotocol::v4::ids::WindowId;
+    use nesvideo::input::KeyMode;
     use nesvideo::multi::{CatalogMode, WindowSpec};
 
     fn parsed(argv: &[&str]) -> Args {
@@ -894,6 +935,45 @@ mod tests {
         assert!(
             Args::try_parse_from(["nesvideo", "--v4", "--all", "--list-windows"]).is_err(),
             "--all and --list-windows are exclusive"
+        );
+    }
+
+    /// The input mode is optional and defaults to logical; physical is the
+    /// only other accepted spelling, and clap refuses anything else before a
+    /// connection is made.
+    #[test]
+    fn input_mode_defaults_to_logical_and_accepts_physical() {
+        let default = parsed(&["nesvideo", "--v4", "--window", "2"]);
+        assert_eq!(
+            input_mode(&default),
+            KeyMode::Logical,
+            "absent --input-mode is logical"
+        );
+
+        let explicit = parsed(&[
+            "nesvideo",
+            "--v4",
+            "--window",
+            "2",
+            "--input-mode",
+            "logical",
+        ]);
+        assert_eq!(input_mode(&explicit), KeyMode::Logical);
+
+        let physical = parsed(&[
+            "nesvideo",
+            "--v4",
+            "--window",
+            "2",
+            "--input-mode",
+            "physical",
+        ]);
+        assert_eq!(input_mode(&physical), KeyMode::Physical);
+
+        assert!(
+            Args::try_parse_from(["nesvideo", "--v4", "--window", "2", "--input-mode", "usb"])
+                .is_err(),
+            "an unknown mode is refused on the CLI"
         );
     }
 }
