@@ -458,11 +458,14 @@ impl ControlUi {
     }
 
     /// Route pointer motion, in millionths of the window's width and height.
+    ///
+    /// The position is recorded even for a viewer: it is that presenter's own
+    /// cursor presence, which the host relays without applying it as input.
     pub fn pointer_motion(&mut self, x: u32, y: u32) -> InputRoute {
+        self.pointer = (x.min(1_000_000), y.min(1_000_000));
         if !self.is_controller() {
             return InputRoute::Dropped;
         }
-        self.pointer = (x.min(1_000_000), y.min(1_000_000));
         InputRoute::Send(InputMessage::Pointer(PointerInput {
             window: self.window,
             x: self.pointer.0,
@@ -471,6 +474,11 @@ impl ControlUi {
             button: 0,
             amount: 0,
         }))
+    }
+
+    /// The last pointer position this presenter saw, in millionths.
+    pub fn pointer(&self) -> (u32, u32) {
+        self.pointer
     }
 
     /// Route a button press or release at the last pointer position.
@@ -681,6 +689,11 @@ mod tests {
         assert_eq!(ui.pointer_motion(500_000, 500_000), InputRoute::Dropped);
         assert_eq!(ui.pointer_button(0, true), InputRoute::Dropped);
         assert_eq!(ui.scroll(false, 1000), InputRoute::Dropped);
+        assert_eq!(
+            ui.pointer(),
+            (500_000, 500_000),
+            "a viewer still tracks its pointer: that is the presence it sends"
+        );
     }
 
     #[test]

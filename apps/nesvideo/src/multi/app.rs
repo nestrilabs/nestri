@@ -32,7 +32,7 @@ use anyhow::{Context, Result, bail};
 use nesclient::NestriTicket;
 use nesprotocol::v4::control::{ControlMessage, WindowInfo};
 use nesprotocol::v4::ids::WindowId as RemoteWindowId;
-use nesprotocol::v4::input::CONTROL_RELEASE_RELEASED;
+use nesprotocol::v4::input::{CONTROL_RELEASE_RELEASED, CURSOR_PRESENCE_REMOVED, CursorPresence};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{MouseButton, MouseScrollDelta, WindowEvent};
@@ -45,6 +45,7 @@ use crate::WinitSurface;
 use crate::debug_overlay::DebugOverlay;
 use crate::input::KeyMode;
 use crate::multi::catalog::CatalogUpdate;
+use crate::multi::cursors::RemoteCursors;
 use crate::multi::input::{ControlState, ControlUi, InputRoute, MenuAction, UiKeyEvent};
 use crate::multi::placement::{FocusOwner, MonitorRect, PlacementMemory};
 use crate::multi::plan::{WindowPlan, WindowSpec};
@@ -88,11 +89,28 @@ pub struct Presenter {
     /// default, controller only while a grant that answered its own request
     /// applies. It holds the local menu and every held key/button.
     pub control: ControlUi,
+    /// The scene this presenter draws over its picture: remote cursors today,
+    /// and any future picture-space overlay. Created once so the glyph atlas
+    /// outlives a frame.
+    pub paint: crate::overlay::PaintOverlay,
+    /// Pointer buttons currently down locally, as the presence bitmask.
+    ///
+    /// Presence is sent for every presenter, not only the controller, so this
+    /// cannot be the input layer's held-button map: that one only records a
+    /// controller's buttons and is empty for a viewer.
+    pub presence_buttons: u8,
 }
 
 impl Drop for Presenter {
     fn drop(&mut self) {
         self.renderer.release_decoded_pictures();
+        // The cursor painter owns device objects built for this surface's
+        // swapchain format. Wait idle before releasing them, exactly as the
+        // single-window app does, or a recorded scene could still be running.
+        unsafe {
+            let _ = self.renderer.ctx.wait_idle();
+            self.paint.destroy(&self.renderer.ctx.device);
+        }
     }
 }
 
@@ -448,6 +466,10 @@ pub struct MultiWindowApp {
     /// The app's one debug/control overlay. The menu text is the open
     /// presenter's `control_menu`; no display is created here.
     pub overlay: DebugOverlay,
+    /// Where every remote presenter's pointer is, per window. Presence is
+    /// app-level because a presenter receives only the windows it presents,
+    /// but the map is one so a disconnect removal can clear it once.
+    pub cursors: RemoteCursors,
     /// Which remote window's menu currently owns `overlay.control`.
     control_menu_window: Option<RemoteWindowId>,
 }
@@ -488,6 +510,7 @@ impl MultiWindowApp {
             user_closed: HashSet::new(),
             input_mode: KeyMode::Logical,
             overlay: DebugOverlay::new(),
+            cursors: RemoteCursors::new(),
             control_menu_window: None,
         }
     }
@@ -808,6 +831,8 @@ impl MultiWindowApp {
             stop,
             surface_size: (spec.width, spec.height),
             control,
+            paint: crate::overlay::PaintOverlay::new(),
+            presence_buttons: 0,
         };
         if let Err(mut rejected) = self.presenters.attach(spec.id, window_id, presenter) {
             // Backstop only: duplicate admission and winit's unique WindowIds
@@ -878,6 +903,9 @@ impl MultiWindowApp {
             // its surface on that window during the presenter's drop.
             let window_keepalive = presenter.window.clone();
             self.clear_control_overlay_for(presenter.control.window());
+            if let Ok(remote) = u32::try_from(presenter.control.window()) {
+                self.cursors.remove_window(remote);
+            }
             Self::release_presenter_control(&mut presenter);
             drop(presenter);
             drop(window_keepalive);
@@ -1047,6 +1075,7 @@ impl MultiWindowApp {
                             .session
                             .send_command(SessionCommand::Input(input));
                     }
+                    Self::send_presence(presenter, remote);
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
                     let Some(button) = pointer_button(*button) else {
@@ -1061,6 +1090,17 @@ impl MultiWindowApp {
                             .session
                             .send_command(SessionCommand::Input(input));
                     }
+                    // The presence mask is independent of the input route: a
+                    // viewer's button is not applied to a seat, but other
+                    // viewers still see it held.
+                    if let Some(bit) = presence_button_bit(button) {
+                        if pressed {
+                            presenter.presence_buttons |= bit;
+                        } else {
+                            presenter.presence_buttons &= !bit;
+                        }
+                    }
+                    Self::send_presence(presenter, remote);
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
                     let (horizontal, amount) = match delta {
@@ -1124,6 +1164,42 @@ impl MultiWindowApp {
         }
     }
 
+    /// Send this presenter's own pointer presence for `remote`.
+    ///
+    /// Presence is not input and is not gated by the lease: a viewer that has
+    /// selected a window still tells the host where its pointer is, so the
+    /// window's other viewers can see it. `connection` is 0 because a client
+    /// has no host connection id; the host fills it in.
+    fn send_presence(presenter: &mut Presenter, remote: RemoteWindowId) {
+        let Ok(window) = u32::try_from(remote) else {
+            tracing::warn!(
+                window = remote,
+                "cursor presence cannot name a window id wider than u32"
+            );
+            return;
+        };
+        let (x, y) = presenter.control.pointer();
+        let presence = CursorPresence {
+            connection: 0,
+            window,
+            x,
+            y,
+            buttons: presenter.presence_buttons & !CURSOR_PRESENCE_REMOVED,
+        };
+        if !presenter
+            .session
+            .session
+            .send_command(SessionCommand::Control(ControlMessage::CursorPresence(
+                presence,
+            )))
+        {
+            tracing::warn!(
+                window = remote,
+                "session command queue closed; dropping a presence update"
+            );
+        }
+    }
+
     /// Deliver every host control frame each presenter has received.
     ///
     /// Grants are applied here and only here: this presenter applies one when
@@ -1141,6 +1217,7 @@ impl MultiWindowApp {
         // same public entry point a caller uses, so "only its own request"
         // has exactly one implementation.
         let mut grants: Vec<(RemoteWindowId, u64)> = Vec::new();
+        let mut presences: Vec<CursorPresence> = Vec::new();
         for (window, remote) in targets {
             let Some(presenter) = self.presenters.presenter_mut(window) else {
                 continue;
@@ -1150,12 +1227,23 @@ impl MultiWindowApp {
                     ControlMessage::ControlGranted { window, lease, .. } if window == remote => {
                         grants.push((remote, lease));
                     }
+                    ControlMessage::CursorPresence(presence)
+                        if u64::from(presence.window) == remote =>
+                    {
+                        presences.push(presence);
+                    }
                     other => Self::apply_control_message(presenter, remote, other),
                 }
             }
         }
         for (window, lease) in grants {
             self.apply_input_grant(window, lease);
+        }
+        // Presence is a map of its own, not presenter state: apply it once the
+        // presenter borrows are over. A removal is resolved here too, so the
+        // map and what is drawn cannot disagree.
+        for presence in presences {
+            self.cursors.update(presence);
         }
         // A release, refusal or pending request changes what the open menu
         // offers; republish the text from the control state.
@@ -1279,6 +1367,7 @@ impl MultiWindowApp {
         self.pending_opens.clear();
         self.overlay.control = None;
         self.control_menu_window = None;
+        self.cursors = RemoteCursors::new();
     }
 
     /// Close one presenter, keeping every sibling.
@@ -1297,6 +1386,9 @@ impl MultiWindowApp {
         }
         let window_keepalive = presenter.window.clone();
         self.clear_control_overlay_for(spec.id);
+        if let Ok(remote) = u32::try_from(spec.id) {
+            self.cursors.remove_window(remote);
+        }
         Self::release_presenter_control(&mut presenter);
         drop(presenter);
         drop(window_keepalive);
@@ -1461,6 +1553,15 @@ fn pointer_button(button: MouseButton) -> Option<u8> {
         MouseButton::Forward => Some(4),
         MouseButton::Other(other) => Some(other as u8),
     }
+}
+
+/// The presence bitmask bit for a wire button number.
+///
+/// Bit 7 is the protocol's "cursor left" marker, so only buttons 0..=6 have a
+/// presence bit. A higher button still travels as input; it simply has no
+/// representation in the presence mask.
+fn presence_button_bit(button: u8) -> Option<u8> {
+    if button < 7 { Some(1 << button) } else { None }
 }
 
 /// Whether a reported surface size asks the renderer for a new swapchain.
@@ -1701,12 +1802,43 @@ impl ApplicationHandler<CatalogEvent> for MultiWindowApp {
             AppAction::Redraw(window) => {
                 // No presenter for this id: no placeholder, no session, nothing
                 // to present. The live v4 path owns its own window only.
+                let remote = self.presenters.spec_for(window).map(|spec| spec.id);
                 let Some(presenter) = self.presenters.presenter_mut(window) else {
                     return;
                 };
+                // Remote cursors are drawn in the picture's own coordinates,
+                // over the reconstructed frame. Hidden is a per-presenter view
+                // choice: the presence map keeps every entry either way.
+                let mut frame = None;
+                if let Some(remote) = remote
+                    && let Ok(remote) = u32::try_from(remote)
+                    && !presenter.control.cursors_hidden()
+                    && self.cursors.has_window(remote)
+                {
+                    let scale = presenter.window.scale_factor() as f32;
+                    let size = presenter
+                        .window
+                        .inner_size()
+                        .to_logical::<f32>(presenter.window.scale_factor());
+                    let area = nespaint::Bounds::new(0.0, 0.0, size.width, size.height);
+                    let mut scene = nespaint::Scene::new();
+                    self.cursors.draw(
+                        remote,
+                        area,
+                        false,
+                        &mut presenter.paint.text,
+                        scale,
+                        &mut scene,
+                    );
+                    if !scene.primitives.is_empty() {
+                        frame = Some((scene, scale));
+                    }
+                }
+                presenter.paint.set_frame(frame);
+                let overlay = Some(&mut presenter.paint as &mut dyn nesrecon::Overlay);
                 if let Err(error) = presenter
                     .renderer
-                    .render(&mut presenter.session.decode, None)
+                    .render(&mut presenter.session.decode, overlay)
                 {
                     tracing::error!(window = ?window, "multi-window render: {error:#}");
                 }
@@ -2262,6 +2394,16 @@ mod tests {
         assert_eq!(pointer_button(MouseButton::Right), Some(2));
         assert_eq!(pointer_button(MouseButton::Back), Some(3));
         assert_eq!(pointer_button(MouseButton::Forward), Some(4));
+    }
+
+    /// Presence reserves bit 7 for "left", so only buttons 0..=6 have a mask
+    /// bit. A higher button still travels as input; it just cannot be shown.
+    #[test]
+    fn presence_buttons_stay_below_the_removal_bit() {
+        assert_eq!(presence_button_bit(0), Some(0b0000_0001));
+        assert_eq!(presence_button_bit(6), Some(0b0100_0000));
+        assert_eq!(presence_button_bit(7), None);
+        assert_eq!(presence_button_bit(255), None);
     }
 
     /// The per-presenter session config names the spec's committed picture, not a

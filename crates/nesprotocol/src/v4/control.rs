@@ -85,6 +85,11 @@
 //! 0x0295  InputRejected::reason (u16)
 //! 0x0296  ControlDecision::accept (flag)
 //! 0x0297  ControlRejected::reason (u16)
+//! 0x0298  CursorPresence::connection (u64, host-assigned; 0 from a client)
+//! 0x0299  CursorPresence::window (u32)
+//! 0x029A  CursorPresence::x (u32, millionths)
+//! 0x029B  CursorPresence::y (u32, millionths)
+//! 0x029C  CursorPresence::buttons (u8 bitmask; bit 7 means removed)
 //! ```
 //!
 //! [`ClientProfile`] is **fixed-layout**: the value of `0x0264` / `0x027B` is
@@ -132,7 +137,8 @@ use super::audio::{
 use super::clock::{CLOCK_PROBE_LEN, ClockProbe, decode_clock_probe, encode_clock_probe};
 use super::ids::{StreamId, WindowId};
 use super::input::{
-    InputMode, KeyAction, KeyInput, POINTER_COORDINATE_MAX, PointerInput, PointerKind,
+    CursorPresence, InputMode, KeyAction, KeyInput, POINTER_COORDINATE_MAX, PointerInput,
+    PointerKind,
 };
 use super::media::{StreamDescriptor, decode_stream_descriptor, encode_stream_descriptor};
 use super::report::{ReceiverReport, decode_receiver_report, encode_receiver_report};
@@ -186,6 +192,8 @@ pub const KIND_POINTER_INPUT: u16 = 0x0114;
 pub const KIND_INPUT_REJECTED: u16 = 0x0115;
 /// `ControlRejected`: the host refused a lease request and names why.
 pub const KIND_CONTROL_REJECTED: u16 = 0x0116;
+/// `CursorPresence`: one connection's pointer position on one window.
+pub const KIND_CURSOR_PRESENCE: u16 = 0x0117;
 
 // ── General control fields, 0x0262..=0x7FFF ─────────────────────
 
@@ -309,6 +317,16 @@ pub const TAG_REJECT_REASON: u16 = 0x0295;
 pub const TAG_DECISION_ACCEPT: u16 = 0x0296;
 /// Tag for a control rejection's reason (`u16`).
 pub const TAG_REQUEST_REJECT_REASON: u16 = 0x0297;
+/// Tag for [`CursorPresence::connection`] (`u64`).
+pub const TAG_CURSOR_CONNECTION: u16 = 0x0298;
+/// Tag for [`CursorPresence::window`] (`u32`).
+pub const TAG_CURSOR_WINDOW: u16 = 0x0299;
+/// Tag for [`CursorPresence::x`] (`u32`, millionths).
+pub const TAG_CURSOR_X: u16 = 0x029A;
+/// Tag for [`CursorPresence::y`] (`u32`, millionths).
+pub const TAG_CURSOR_Y: u16 = 0x029B;
+/// Tag for [`CursorPresence::buttons`] (`u8` bitmask).
+pub const TAG_CURSOR_BUTTONS: u16 = 0x029C;
 
 // ── Audio layout capabilities ───────────────────────────────────
 
@@ -702,6 +720,12 @@ pub enum ControlMessage {
         /// and its siblings.
         reason: u16,
     },
+    /// One connection's pointer presence on one window.
+    ///
+    /// Not input: a viewer may send it without a lease, and the host relays it
+    /// to the window's other viewers without applying it. `connection` is 0 on
+    /// a client's outgoing message; the host fills its own connection id.
+    CursorPresence(super::input::CursorPresence),
 }
 
 impl ControlMessage {
@@ -731,6 +755,7 @@ impl ControlMessage {
             Self::PointerInput(_) => KIND_POINTER_INPUT,
             Self::InputRejected { .. } => KIND_INPUT_REJECTED,
             Self::ControlRejected { .. } => KIND_CONTROL_REJECTED,
+            Self::CursorPresence(_) => KIND_CURSOR_PRESENCE,
         }
     }
 
@@ -921,6 +946,7 @@ pub fn decode_control_message(envelope: &Envelope) -> Result<DecodedControl, Wir
             request_id: u64_field(&tlvs, TAG_REQUEST_ID, "request_id")?,
             reason: u16_field(&tlvs, TAG_REQUEST_REJECT_REASON, "reason")?,
         },
+        KIND_CURSOR_PRESENCE => ControlMessage::CursorPresence(decode_cursor_presence(&tlvs)?),
         kind => {
             return Ok(DecodedControl::Unknown {
                 kind,
@@ -1098,6 +1124,10 @@ fn message_body(message: &ControlMessage) -> Result<Vec<u8>, WireError> {
             put_tlv(&mut body, TAG_REQUEST_ID, &request_id.to_le_bytes());
             put_tlv(&mut body, TAG_REQUEST_REJECT_REASON, &reason.to_le_bytes());
         }
+        ControlMessage::CursorPresence(presence) => {
+            let value = cursor_presence_value(presence)?;
+            body.extend_from_slice(&value);
+        }
     }
     Ok(body)
 }
@@ -1144,6 +1174,50 @@ fn pointer_input_value(input: &PointerInput) -> Result<Vec<u8>, WireError> {
     put_tlv(&mut value, TAG_POINTER_BUTTON, &[input.button]);
     put_tlv(&mut value, TAG_POINTER_AMOUNT, &input.amount.to_le_bytes());
     Ok(value)
+}
+
+/// Build one pointer-presence message's fields.
+///
+/// `connection` may be zero: that is a client's own message, which the host
+/// rewrites before relaying. The window may not be zero, and both coordinates
+/// use the pointer range.
+fn cursor_presence_value(presence: &CursorPresence) -> Result<Vec<u8>, WireError> {
+    if presence.window == 0 {
+        return Err(WireError::ZeroWindowId);
+    }
+    check_pointer_coordinate("x", presence.x)?;
+    check_pointer_coordinate("y", presence.y)?;
+
+    let mut value = Vec::new();
+    put_tlv(
+        &mut value,
+        TAG_CURSOR_CONNECTION,
+        &presence.connection.to_le_bytes(),
+    );
+    put_tlv(
+        &mut value,
+        TAG_CURSOR_WINDOW,
+        &presence.window.to_le_bytes(),
+    );
+    put_tlv(&mut value, TAG_CURSOR_X, &presence.x.to_le_bytes());
+    put_tlv(&mut value, TAG_CURSOR_Y, &presence.y.to_le_bytes());
+    put_tlv(&mut value, TAG_CURSOR_BUTTONS, &[presence.buttons]);
+    Ok(value)
+}
+
+/// Read one pointer-presence message's fields.
+fn decode_cursor_presence(tlvs: &[Tlv<'_>]) -> Result<CursorPresence, WireError> {
+    let window = u32_field(tlvs, TAG_CURSOR_WINDOW, "window")?;
+    if window == 0 {
+        return Err(WireError::ZeroWindowId);
+    }
+    Ok(CursorPresence {
+        connection: u64_field(tlvs, TAG_CURSOR_CONNECTION, "connection")?,
+        window,
+        x: pointer_coordinate_field(tlvs, TAG_CURSOR_X, "x")?,
+        y: pointer_coordinate_field(tlvs, TAG_CURSOR_Y, "y")?,
+        buttons: u8_field(tlvs, TAG_CURSOR_BUTTONS, "buttons")?,
+    })
 }
 
 /// Read one key event's fields.
@@ -1548,8 +1622,8 @@ mod tests {
     use crate::v4::fec::{FEC_SCHEME_RS, FecParams};
     use crate::v4::ids::{StreamId, WIRE_VERSION, WindowId};
     use crate::v4::input::{
-        CONTROL_REJECT_BUSY, CONTROL_RELEASE_DISCONNECT, INPUT_REJECT_STALE_LEASE, InputMode,
-        KeyAction, KeyInput, PointerInput, PointerKind,
+        CONTROL_REJECT_BUSY, CONTROL_RELEASE_DISCONNECT, CursorPresence, INPUT_REJECT_STALE_LEASE,
+        InputMode, KeyAction, KeyInput, PointerInput, PointerKind,
     };
     use crate::v4::media::{StreamDescriptor, VideoStreamDescriptor};
     use crate::v4::report::{PathKind, ReceiverReport, StreamSample};
@@ -2429,5 +2503,55 @@ mod tests {
             decode_control_message(&envelope),
             Err(WireError::EmptyReceiverReport)
         );
+    }
+
+    #[test]
+    fn a_cursor_presence_round_trips_with_its_host_connection() {
+        let presence = CursorPresence {
+            connection: 42,
+            window: 7,
+            x: 250_000,
+            y: 750_000,
+            buttons: 0b0000_0101,
+        };
+        let message = ControlMessage::CursorPresence(presence);
+
+        assert_eq!(message.kind(), KIND_CURSOR_PRESENCE);
+        assert_eq!(KIND_CURSOR_PRESENCE, 0x0117);
+        assert_eq!(round_trip(&message), message);
+        let envelope = encoded(&message);
+        let tlvs = read_tlvs(&envelope.body).expect("body is a TLV list");
+        assert_eq!(
+            find_tlv(&tlvs, TAG_CURSOR_CONNECTION),
+            Some(&42u64.to_le_bytes()[..])
+        );
+        assert_eq!(
+            find_tlv(&tlvs, TAG_CURSOR_WINDOW),
+            Some(&7u32.to_le_bytes()[..])
+        );
+        assert_eq!(
+            find_tlv(&tlvs, TAG_CURSOR_X),
+            Some(&250_000u32.to_le_bytes()[..])
+        );
+        assert_eq!(
+            find_tlv(&tlvs, TAG_CURSOR_Y),
+            Some(&750_000u32.to_le_bytes()[..])
+        );
+        assert_eq!(
+            find_tlv(&tlvs, TAG_CURSOR_BUTTONS),
+            Some(&[0b0000_0101][..])
+        );
+    }
+
+    #[test]
+    fn a_cursor_presence_coordinate_is_refused_outside_the_window() {
+        let outside = ControlMessage::CursorPresence(CursorPresence {
+            connection: 1,
+            window: 7,
+            x: POINTER_COORDINATE_MAX + 1,
+            y: 0,
+            buttons: 0,
+        });
+        assert!(encode_control_message(&outside).is_err());
     }
 }

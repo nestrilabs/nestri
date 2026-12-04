@@ -691,7 +691,8 @@ impl ClientSession {
             message @ (ControlMessage::ControlRequested { .. }
             | ControlMessage::ControlGranted { .. }
             | ControlMessage::ControlRejected { .. }
-            | ControlMessage::InputRejected { .. }) => control = Some(message),
+            | ControlMessage::InputRejected { .. }
+            | ControlMessage::CursorPresence(_)) => control = Some(message),
             message @ ControlMessage::ControlReleased { window, .. } => {
                 self.input_leases.remove(&window);
                 control = Some(message);

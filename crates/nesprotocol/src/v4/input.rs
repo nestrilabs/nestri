@@ -186,6 +186,45 @@ impl PointerKind {
     }
 }
 
+/// One connection's pointer position on one window, for remote-cursor display.
+///
+/// This is **presence**, not input: a viewer sends it for a window it has
+/// selected even while it holds no lease, and the host relays it to the other
+/// viewers of that window without applying it to any seat. `x` and `y` are
+/// millionths of the window's width and height, the same fixed point as
+/// [`PointerInput`], so the message stays `Eq` and every client scales it to
+/// its own picture.
+///
+/// A client writes `connection` as 0: it does not know the host's name for
+/// it. The host replaces it with the real connection id before relaying, and
+/// a client never sees its own presence.
+///
+/// `buttons` is a bitmask of held pointer buttons, bit N for button N. Bit 7
+/// ([`CURSOR_PRESENCE_REMOVED`]) says this connection's cursor has left the
+/// window: the host synthesizes it when a connection disconnects, and a client
+/// drops that connection's entry instead of drawing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CursorPresence {
+    /// The host's connection id. Zero on a client's own outgoing message.
+    pub connection: u64,
+    /// The window the pointer is over. Never zero.
+    pub window: u32,
+    /// Horizontal position in millionths, `0..=1_000_000`.
+    pub x: u32,
+    /// Vertical position in millionths, `0..=1_000_000`.
+    pub y: u32,
+    /// Held pointer buttons, bit N for button N; bit 7 means removed.
+    pub buttons: u8,
+}
+
+/// [`CursorPresence::buttons`] bit: this connection's cursor has left.
+///
+/// One kind carries both presence and its removal so a window close and a
+/// disconnect need no second message. The bit is never a real button: the
+/// pointer protocol numbers buttons from zero and a client masks its own
+/// buttons below this bit.
+pub const CURSOR_PRESENCE_REMOVED: u8 = 1 << 7;
+
 /// One pointer event, targeted at a window.
 ///
 /// `x` and `y` are millionths of the window's width and height, so the same
@@ -279,13 +318,13 @@ mod tests {
     use crate::v4::control::{
         ControlMessage, DecodedControl, KIND_CONTROL_DECISION, KIND_CONTROL_GRANTED,
         KIND_CONTROL_REJECTED, KIND_CONTROL_RELEASED, KIND_CONTROL_REQUEST, KIND_CONTROL_REQUESTED,
-        KIND_INPUT_HELLO, KIND_INPUT_REJECTED, KIND_KEY_INPUT, KIND_POINTER_INPUT,
-        TAG_CONTROL_LEASE, TAG_CONTROLLER_LABEL, TAG_DECISION_ACCEPT, TAG_INPUT_ACTION,
-        TAG_INPUT_CAPABILITIES, TAG_INPUT_CLIENT_LAYOUT, TAG_INPUT_MODE, TAG_INPUT_MODIFIERS,
-        TAG_KEY_SYMBOL, TAG_KEY_TEXT, TAG_KEY_USAGE, TAG_MESSAGE_WINDOW, TAG_POINTER_AMOUNT,
-        TAG_POINTER_BUTTON, TAG_POINTER_KIND, TAG_POINTER_X, TAG_POINTER_Y, TAG_REJECT_REASON,
-        TAG_RELEASE_REASON, TAG_REQUEST_ID, TAG_REQUEST_REJECT_REASON, TAG_REQUESTER_LABEL,
-        decode_control_message, encode_control_message,
+        KIND_CURSOR_PRESENCE, KIND_INPUT_HELLO, KIND_INPUT_REJECTED, KIND_KEY_INPUT,
+        KIND_POINTER_INPUT, TAG_CONTROL_LEASE, TAG_CONTROLLER_LABEL, TAG_DECISION_ACCEPT,
+        TAG_INPUT_ACTION, TAG_INPUT_CAPABILITIES, TAG_INPUT_CLIENT_LAYOUT, TAG_INPUT_MODE,
+        TAG_INPUT_MODIFIERS, TAG_KEY_SYMBOL, TAG_KEY_TEXT, TAG_KEY_USAGE, TAG_MESSAGE_WINDOW,
+        TAG_POINTER_AMOUNT, TAG_POINTER_BUTTON, TAG_POINTER_KIND, TAG_POINTER_X, TAG_POINTER_Y,
+        TAG_REJECT_REASON, TAG_RELEASE_REASON, TAG_REQUEST_ID, TAG_REQUEST_REJECT_REASON,
+        TAG_REQUESTER_LABEL, decode_control_message, encode_control_message,
     };
     use crate::v4::wire::{Envelope, MAX_CONTROL_BODY, put_tlv, read_tlvs};
 
@@ -912,8 +951,8 @@ mod tests {
         assert_eq!(round_trip(&bare), bare);
         assert_eq!(value(&bare, TAG_CONTROLLER_LABEL), None);
 
-        // The ten kinds are consecutive and leave 0x0117 free for cursor
-        // presence.
+        // The eleven kinds are consecutive through cursor presence; 0x0118 is
+        // still free and must decode as unknown.
         let kinds = [
             KIND_INPUT_HELLO,
             KIND_CONTROL_REQUEST,
@@ -925,19 +964,20 @@ mod tests {
             KIND_POINTER_INPUT,
             KIND_INPUT_REJECTED,
             KIND_CONTROL_REJECTED,
+            KIND_CURSOR_PRESENCE,
         ];
         for (offset, kind) in kinds.into_iter().enumerate() {
             assert_eq!(kind, 0x010D + offset as u16);
         }
         let envelope = Envelope {
-            kind: 0x0117,
+            kind: 0x0118,
             flags: 0,
             body: Vec::new(),
         };
         assert_eq!(
             decode_control_message(&envelope),
             Ok(DecodedControl::Unknown {
-                kind: 0x0117,
+                kind: 0x0118,
                 flags: 0,
             })
         );

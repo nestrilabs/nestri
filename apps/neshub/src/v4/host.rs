@@ -41,6 +41,7 @@ use nesprotocol::v4::control::{
 };
 use nesprotocol::v4::errors;
 use nesprotocol::v4::ids::{ClientId, WindowId};
+use nesprotocol::v4::input::{CURSOR_PRESENCE_REMOVED, CursorPresence};
 use nesprotocol::v4::layer_ipc::LayerFormat;
 use nesprotocol::v4::window_ipc::{BufferFrame, WindowIpc};
 use nesprotocol::v4::wire::{
@@ -633,6 +634,13 @@ pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     /// One counter for every window, as the protocol requires: a decision
     /// names only the id, so two pending requests may never share one.
     next_request_id: u64,
+    /// The last cursor presence one connection sent for one window.
+    ///
+    /// Presence is relayed, not applied to a seat, so this is not lease state.
+    /// It exists so a disconnect can tell the window's remaining viewers that
+    /// the cursor left; a presence update replaces the entry and a removal
+    /// message deletes it.
+    cursor_presence: BTreeMap<(ClientId, WindowId), CursorPresence>,
 }
 
 impl V4Host<ImportedWindow> {
@@ -724,6 +732,7 @@ impl V4Host<ImportedWindow> {
             input_leases: InputLeases::new(),
             input_sink: None,
             next_request_id: 0,
+            cursor_presence: BTreeMap::new(),
         }
     }
 }
@@ -800,6 +809,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             input_leases: InputLeases::new(),
             input_sink: None,
             next_request_id: 0,
+            cursor_presence: BTreeMap::new(),
         }
     }
 
@@ -1029,7 +1039,8 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             message,
             ControlMessage::KeyInput(_) | ControlMessage::PointerInput(_)
         );
-        if !lease_message && !input_message {
+        let presence_message = matches!(message, ControlMessage::CursorPresence(_));
+        if !lease_message && !input_message && !presence_message {
             return None;
         }
         // A lease is a statement about a session, and input is only meaningful
@@ -1038,10 +1049,10 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         // table. The session layer's `HANDSHAKE_REQUIRED` has the same meaning
         // for a subscription.
         if !self.host.handshake_accepted(client) {
-            if input_message {
+            if input_message || presence_message {
                 tracing::debug!(
                     %client,
-                    "dropping input from a connection that has not completed its handshake"
+                    "dropping input or presence from a connection that has not completed its handshake"
                 );
                 return Some(Vec::new());
             }
@@ -1128,8 +1139,85 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             ControlMessage::PointerInput(pointer) => {
                 Some(self.route_input(client, InputMessage::Pointer(*pointer)))
             }
+            ControlMessage::CursorPresence(presence) => {
+                Some(self.relay_cursor_presence(client, presence))
+            }
             _ => None,
         }
+    }
+
+    /// Relay one connection's pointer presence to the other viewers of its
+    /// window.
+    ///
+    /// Presence is not input: a viewer that holds no lease sends it for a
+    /// window it selected, and the host never asks [`InputLeases`] whether it
+    /// may input. The host does require that the sender is watching the
+    /// window and that the window exists, so a presence message cannot make a
+    /// cursor appear on a window the sender is not presenting.
+    ///
+    /// The client writes `connection` as 0; the id it is broadcast under is
+    /// the host's own name for the connection, never the wire's. The sender is
+    /// excluded: a client draws other clients' cursors, not its own.
+    ///
+    /// A [`CURSOR_PRESENCE_REMOVED`] message deletes the stored entry and is
+    /// relayed without being stored, so a later update can start fresh.
+    fn relay_cursor_presence(
+        &mut self,
+        client: ClientId,
+        presence: &CursorPresence,
+    ) -> Vec<V4Output> {
+        let window = WindowId::from(presence.window);
+        if self.host.window(window).is_none() {
+            tracing::debug!(
+                %client,
+                window,
+                "dropping cursor presence for a window the catalog does not hold"
+            );
+            return Vec::new();
+        }
+        if !self.host.subscribed_windows(client).contains(&window) {
+            tracing::debug!(
+                %client,
+                window,
+                "dropping cursor presence for a window the sender does not watch"
+            );
+            return Vec::new();
+        }
+
+        let removed = presence.buttons & CURSOR_PRESENCE_REMOVED != 0;
+        let relayed = CursorPresence {
+            connection: client,
+            ..*presence
+        };
+        if removed {
+            self.cursor_presence.remove(&(client, window));
+        } else {
+            self.cursor_presence.insert((client, window), relayed);
+        }
+        self.broadcast_cursor_presence(Some(client), window, relayed)
+    }
+
+    /// Send one presence message to every viewer of `window` except `sender`.
+    ///
+    /// Presence has no request/response pairing, so there is no id to answer:
+    /// the sender's own copy is the only one left out, which is what stops a
+    /// client from drawing its own pointer back at itself.
+    fn broadcast_cursor_presence(
+        &self,
+        sender: Option<ClientId>,
+        window: WindowId,
+        presence: CursorPresence,
+    ) -> Vec<V4Output> {
+        self.clients_watching(window)
+            .into_iter()
+            .filter(|client| Some(*client) != sender)
+            .filter_map(|client| {
+                encode_output(HostOutput::Control {
+                    client,
+                    message: ControlMessage::CursorPresence(presence),
+                })
+            })
+            .collect()
     }
 
     /// The source map this host writes and the factory chooses from.
@@ -1422,6 +1510,30 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                     .input_leases
                     .apply(LeaseEvent::Disconnect { connection: client });
                 outputs.extend(self.apply_lease_outcomes(None, None, 0, disconnect));
+                // A disconnect ends that connection's cursor as well as its
+                // lease. The window's remaining viewers are the only ones who
+                // ever saw it, and they hear about it only through a presence
+                // removal: a relay entry that silently disappears would leave
+                // a ghost pointer on their screens.
+                let departed: Vec<CursorPresence> = self
+                    .cursor_presence
+                    .iter()
+                    .filter(|((connection, _), _)| *connection == client)
+                    .map(|(_, presence)| *presence)
+                    .collect();
+                self.cursor_presence
+                    .retain(|(connection, _), _| *connection != client);
+                for presence in departed {
+                    let removed = CursorPresence {
+                        buttons: presence.buttons | CURSOR_PRESENCE_REMOVED,
+                        ..presence
+                    };
+                    outputs.extend(self.broadcast_cursor_presence(
+                        None,
+                        WindowId::from(presence.window),
+                        removed,
+                    ));
+                }
                 outputs.extend(self.reconcile_requests());
                 outputs
             }
@@ -2043,6 +2155,10 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 // The layer binding named a window that no longer exists; the
                 // pid will be bound again if that layer supplies another one.
                 self.layer_windows.retain(|_, mapped| *mapped != window);
+                // Cursor presence is kept only so a disconnect can be relayed;
+                // a closed window has no remaining viewers for it to help.
+                self.cursor_presence
+                    .retain(|(_, watched), _| *watched != window);
                 // The id is not reused, so its source statement must not
                 // outlive the catalog entry it described.
                 self.source_map.remove(window);
@@ -2114,6 +2230,8 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         // compositor starts at id 1 and would otherwise inherit a pid that now
         // names a different window.
         self.layer_windows.clear();
+        // Presence names windows from the dead compositor's id space.
+        self.cursor_presence.clear();
         let windows: Vec<WindowId> = std::mem::take(&mut self.compositor_windows)
             .into_iter()
             .collect();
@@ -3295,8 +3413,8 @@ mod tests {
     use nesprotocol::v4::ids::WIRE_VERSION;
     use nesprotocol::v4::input::{
         CONTROL_RELEASE_DISCONNECT, CONTROL_RELEASE_RELEASED, CONTROL_RELEASE_REVOKED,
-        INPUT_MODIFIER_CTRL, INPUT_REJECT_NO_LEASE, INPUT_REJECT_NOT_CONTROLLER, InputMode,
-        KeyAction, KeyInput, PointerInput, PointerKind,
+        CURSOR_PRESENCE_REMOVED, CursorPresence, INPUT_MODIFIER_CTRL, INPUT_REJECT_NO_LEASE,
+        INPUT_REJECT_NOT_CONTROLLER, InputMode, KeyAction, KeyInput, PointerInput, PointerKind,
     };
     use nesprotocol::v4::media::{
         MediaKind, StreamDescriptor, VideoStreamDescriptor, decode_media_datagram,
@@ -8466,5 +8584,167 @@ mod tests {
             && haystack
                 .windows(needle.len())
                 .any(|window| window == needle)
+    }
+
+    /// A cursor presence names the window it is over and the host's own
+    /// connection id, not the zero a client writes. Only viewers of that
+    /// window hear it, and the sender does not hear its own pointer back.
+    #[test]
+    fn a_cursor_presence_is_broadcast_only_to_viewers_of_that_window() {
+        const SENDER: ClientId = 5;
+        const SAME_WINDOW: ClientId = 9;
+        const OTHER_WINDOW: ClientId = 13;
+
+        let mut fixture = frame_host();
+        open(&mut fixture, 7, 1920, 1080);
+        open(&mut fixture, 8, 1280, 720);
+        for (client, window) in [(SENDER, 7), (SAME_WINDOW, 7), (OTHER_WINDOW, 8)] {
+            fixture.host.handle(control_as(client, &hello()));
+            fixture.host.handle(control_as(
+                client,
+                &ControlMessage::Subscribe {
+                    window,
+                    profile: profile(),
+                },
+            ));
+        }
+
+        // The sender is a viewer: it holds no lease, and presence is not input.
+        assert!(!fixture.host.input_leases().may_input(SENDER, 7));
+        let outputs = fixture.host.handle(control_as(
+            SENDER,
+            &ControlMessage::CursorPresence(CursorPresence {
+                connection: 0,
+                window: 7,
+                x: 250_000,
+                y: 500_000,
+                buttons: 0,
+            }),
+        ));
+
+        let received = controls_for(&outputs, SAME_WINDOW);
+        assert_eq!(received.len(), 1, "the same window's viewer hears it");
+        assert_eq!(
+            received[0],
+            ControlMessage::CursorPresence(CursorPresence {
+                connection: SENDER,
+                window: 7,
+                x: 250_000,
+                y: 500_000,
+                buttons: 0,
+            }),
+            "the host fills its own connection id and relays the position"
+        );
+        assert!(
+            controls_for(&outputs, SENDER).is_empty(),
+            "a client does not receive its own cursor"
+        );
+        assert!(
+            controls_for(&outputs, OTHER_WINDOW).is_empty(),
+            "a viewer of another window must not see this cursor"
+        );
+        assert!(
+            outputs
+                .iter()
+                .all(|output| !matches!(output, V4Output::Input(_))),
+            "presence is relayed as control traffic, never applied to a seat"
+        );
+    }
+
+    /// A disconnect removes the cursor from the window's remaining viewers.
+    /// The relay entry is not enough: without a removal they would keep a
+    /// pointer for a connection that no longer exists.
+    #[test]
+    fn a_leaving_clients_cursor_is_removed() {
+        const LEAVING: ClientId = 3;
+        const STAYING: ClientId = 11;
+
+        let mut fixture = frame_host();
+        open(&mut fixture, 7, 1920, 1080);
+        for client in [LEAVING, STAYING] {
+            fixture.host.handle(control_as(client, &hello()));
+            fixture.host.handle(control_as(
+                client,
+                &ControlMessage::Subscribe {
+                    window: 7,
+                    profile: profile(),
+                },
+            ));
+        }
+        fixture.host.handle(control_as(
+            LEAVING,
+            &ControlMessage::CursorPresence(CursorPresence {
+                connection: 0,
+                window: 7,
+                x: 100_000,
+                y: 200_000,
+                buttons: 1,
+            }),
+        ));
+
+        let outputs = fixture.host.handle(V4Event::ClientGone(LEAVING));
+
+        let received = controls_for(&outputs, STAYING);
+        assert_eq!(received.len(), 1, "the remaining viewer is told once");
+        match &received[0] {
+            ControlMessage::CursorPresence(presence) => {
+                assert_eq!(presence.connection, LEAVING);
+                assert_eq!(presence.window, 7);
+                assert_ne!(
+                    presence.buttons & CURSOR_PRESENCE_REMOVED,
+                    0,
+                    "the message says the cursor has left"
+                );
+            }
+            other => panic!("expected a presence removal, got {other:?}"),
+        }
+        assert!(
+            controls_for(&outputs, LEAVING).is_empty(),
+            "a departed connection is not addressed"
+        );
+    }
+
+    /// Presence is per window: one connection may watch two windows and its
+    /// cursor on one must not reach the viewers of the other.
+    #[test]
+    fn cursor_presence_is_not_broadcast_across_windows() {
+        const WATCHER: ClientId = 4;
+        const SENDER: ClientId = 21;
+
+        let mut fixture = frame_host();
+        open(&mut fixture, 7, 1920, 1080);
+        open(&mut fixture, 8, 1280, 720);
+        fixture.host.handle(control_as(WATCHER, &hello()));
+        fixture.host.handle(control_as(
+            WATCHER,
+            &ControlMessage::Subscribe {
+                window: 8,
+                profile: profile(),
+            },
+        ));
+        fixture.host.handle(control_as(SENDER, &hello()));
+        fixture.host.handle(control_as(
+            SENDER,
+            &ControlMessage::Subscribe {
+                window: 7,
+                profile: profile(),
+            },
+        ));
+
+        let outputs = fixture.host.handle(control_as(
+            SENDER,
+            &ControlMessage::CursorPresence(CursorPresence {
+                connection: 0,
+                window: 7,
+                x: 1,
+                y: 2,
+                buttons: 0,
+            }),
+        ));
+
+        assert!(
+            controls_for(&outputs, WATCHER).is_empty(),
+            "a cursor on window 7 must not reach a viewer of window 8"
+        );
     }
 }
