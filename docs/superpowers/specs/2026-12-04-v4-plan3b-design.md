@@ -24,7 +24,10 @@ composition UI beyond committing composed text.
    request; the host relays it to the controller; the controller accepts or
    declines. If the window has no controller, the first request is granted
    after a short grace period. Disconnect, crash or idle timeout releases the
-   lease and releases every key and button held by that controller.
+   lease and releases every key and button held by that controller. The idle
+   lease is 15 minutes of no controller input by default (configurable on the
+   host); an unanswered request expires after 15 seconds and the requester is
+   told with `ControlRejected`.
 4. **Keyboard and pointer share one physical pointer and one keyboard.** There
    is no second host pointer. In explicit mode, non-controller input is
    dropped with an `InputRejected` status, never silently applied. Pointer
@@ -60,6 +63,7 @@ ControlRequested { window, request_id, requester_label }
 ControlDecision { request_id, accept: bool }
 ControlGranted { window, controller_label, lease: u64 }
 ControlReleased { window, reason: released | timeout | disconnect | revoked }
+ControlRejected { window, request_id, reason: busy | declined | not_controller | stale | timeout | drag_held }
 
 KeyEvent {
     window: WindowId,
