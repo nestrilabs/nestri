@@ -4,8 +4,10 @@
 //! once. `plan` decides which catalog entries are presented and at what
 //! picture size; later modules own a presenter per window.
 
+pub mod app;
 pub mod plan;
 pub mod presenter;
 
+pub use app::{MultiConfig, MultiWindowApp, Presenter};
 pub use plan::{PlanError, WindowPlan, WindowSpec, plan_windows};
 pub use presenter::{PresenterSession, presenter_profile, start_presenter_session};

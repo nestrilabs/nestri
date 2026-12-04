@@ -31,4 +31,5 @@ winit.workspace = true
 nespaint = { path = "../../crates/nespaint" }
 
 [dev-dependencies]
+iroh.workspace = true
 png.workspace = true

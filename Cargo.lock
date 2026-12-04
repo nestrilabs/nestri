@@ -3155,6 +3155,7 @@ dependencies = [
  "anyhow",
  "ash",
  "clap",
+ "iroh",
  "nesclient",
  "neslan",
  "nespaint",

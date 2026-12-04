@@ -164,7 +164,7 @@ fn overlay_scale_from_env() -> f64 {
 /// the delta is rounded, rather than after.
 const LINES_TO_WHEEL_UNITS: f32 = 12.0;
 
-struct WinitSurface(Arc<Window>);
+pub(crate) struct WinitSurface(pub(crate) Arc<Window>);
 
 impl raw_window_handle::HasDisplayHandle for WinitSurface {
     fn display_handle(
