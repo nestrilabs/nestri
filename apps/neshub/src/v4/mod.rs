@@ -14,6 +14,7 @@ pub mod encoded;
 pub mod frame_store;
 pub mod host;
 pub mod hybrid_factory;
+pub mod multi_client;
 pub mod pixelforge_encoder;
 #[cfg(test)]
 mod two_window_tests;

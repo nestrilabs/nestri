@@ -34,7 +34,6 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use nesprotocol::v4::control::{
     CaptureSources, ControlMessage, DecodedControl, WindowInfo, WindowRole, decode_control_message,
@@ -43,7 +42,6 @@ use nesprotocol::v4::control::{
 use nesprotocol::v4::errors;
 use nesprotocol::v4::ids::{ClientId, WindowId};
 use nesprotocol::v4::layer_ipc::LayerFormat;
-use nesprotocol::v4::media::MAX_MEDIA_DATAGRAM_BYTES;
 use nesprotocol::v4::window_ipc::{BufferFrame, WindowIpc};
 use nesprotocol::v4::wire::{
     CONTROL_FRAME_PREFIX_LEN, FLAG_REQUEST, control_frame_len, decode_envelope,
@@ -58,6 +56,7 @@ use super::compositor_import::{ImportError, ImportedWindow};
 use super::encoded::{CaptureFormat, EncodedSlot, PreEncodedFactory};
 use super::frame_store::{CompositorFrameStore, StoredFrame};
 use super::hybrid_factory::{SourceEntry, SourceMap};
+use super::multi_client::{CLIENT_OUTPUT_QUEUE, ClientTable, serve_client};
 use super::window_ipc::WindowIpcServer;
 
 /// The one ALPN a Plan 2A connection speaks.
@@ -66,11 +65,13 @@ use super::window_ipc::WindowIpcServer;
 /// re-exported here for the host binary.
 pub use nesprotocol::v4::ALPN_V4;
 
-/// The one connection Plan 2A serves.
+/// The id Plan 2A gave its one client.
 ///
 /// `ClientId` is the host's own name for a client; iroh names connections by
-/// endpoint id. With one client there is nothing to disambiguate, and a stable
-/// non-zero id keeps the session layer's statements about clients true.
+/// endpoint id. [`ClientTable`] hands this id to the first accepted connection
+/// and counts upward, so a single client is still client 1 — the session
+/// layer's statements about it, and every Plan 2A test that names it, stay
+/// true.
 pub const V4_CLIENT: ClientId = 1;
 
 /// How long the control stream may fail to make progress before the session
@@ -81,7 +82,7 @@ pub const V4_CLIENT: ClientId = 1;
 /// loop and every datagram behind it, so each control write and the initial
 /// stream accept are bounded. Five seconds is far longer than a healthy write
 /// and far shorter than a client would wait before deciding the host is dead.
-const CONTROL_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const CONTROL_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The application close code for a control stream this host cannot read.
 ///
@@ -109,8 +110,19 @@ const WINDOW_IPC_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 /// connection do any work.
 const WINDOW_IPC_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
-/// The application close code for a second client while one is already active.
-const CLOSE_BUSY: u32 = 0x11;
+/// How many accepted connections may wait for the owner to name one.
+///
+/// Accepting is decoupled from naming so a handshake in progress never delays
+/// the owner; the depth only has to hold a burst of dials.
+const ACCEPT_QUEUE: usize = 8;
+
+/// How many connection events may wait for the owner.
+///
+/// Control envelopes and departures from every connection share this channel
+/// with the host's own producers (capture, the compositor reader). It is the
+/// owner's input backlog, not a per-client budget: a full channel slows every
+/// connection's sender, which is the backpressure the wire already has.
+const OWNER_EVENT_QUEUE: usize = 64;
 
 /// How many consecutive compositor frame imports may fail before the window's
 /// sessions are retired.
@@ -2397,7 +2409,7 @@ fn encode_output(output: HostOutput) -> Option<V4Output> {
 /// The framing is defined once in [`nesprotocol::v4::wire`] so the client and
 /// host cannot drift. The whole frame is built first and written with one call,
 /// keeping a prefix and its body adjacent even if a later writer is interleaved.
-async fn write_control(send: &mut SendStream, bytes: &[u8]) -> anyhow::Result<()> {
+pub(super) async fn write_control(send: &mut SendStream, bytes: &[u8]) -> anyhow::Result<()> {
     let mut frame = Vec::with_capacity(4 + bytes.len());
     encode_control_frame(&mut frame, bytes)?;
     send.write_all(&frame).await?;
@@ -2408,29 +2420,13 @@ async fn write_control(send: &mut SendStream, bytes: &[u8]) -> anyhow::Result<()
 ///
 /// The length is bounded by [`control_frame_len`] before the body is allocated:
 /// a peer must not be able to name a 4 GiB frame and make the host reserve it.
-async fn read_control(recv: &mut RecvStream) -> anyhow::Result<Vec<u8>> {
+pub(super) async fn read_control(recv: &mut RecvStream) -> anyhow::Result<Vec<u8>> {
     let mut prefix = [0u8; CONTROL_FRAME_PREFIX_LEN];
     recv.read_exact(&mut prefix).await?;
     let len = control_frame_len(&prefix)?;
     let mut bytes = vec![0u8; len];
     recv.read_exact(&mut bytes).await?;
     Ok(bytes)
-}
-
-/// Why a served session ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionEnd {
-    /// The client, its control stream or the transport ended the session.
-    Normal,
-    /// The peer sent a control frame this host cannot read; close with a code.
-    Unreadable {
-        /// The non-zero application close code.
-        code: u32,
-        /// Why, for the peer's log.
-        reason: &'static str,
-    },
-    /// The endpoint closed while this session was active.
-    EndpointClosed,
 }
 
 /// Write one message to the compositor, bounded and non-fatal.
@@ -2492,90 +2488,78 @@ fn window_messages_first(outputs: Vec<V4Output>) -> Vec<V4Output> {
     window
 }
 
-/// Write every output to the connection. `Some(end)` means the session is over.
+/// Send one event's outputs where they belong.
 ///
-/// Control and media share this loop, so a control write is bounded: a client
-/// that stops reading its stream must not hold every later datagram behind an
-/// `await` that never completes. On timeout the session ends instead of
-/// pretending the write will finish.
-async fn write_outputs<F: StoredFrame + 'static>(
-    connection: &Connection,
-    send: &mut SendStream,
-    window: Option<&WindowIpcServer>,
+/// Client outputs go to the owner's [`ClientTable`]; window IPC goes to the
+/// compositor. The owner never awaits a client: a queued output is written by
+/// that client's own task, and an output that will not queue is decided here,
+/// per client.
+///
+/// The ack/cancel hoist is preserved from the single-client loop: a stalled
+/// client must not swallow the message that releases a compositor buffer.
+///
+/// This is the owner's only fan-out point, which also makes it the seam that is
+/// testable without an iroh endpoint: give it a table with two clients and one
+/// event's outputs, and read the two queues.
+async fn dispatch_outputs<F: StoredFrame + 'static>(
     host: &mut V4Host<F>,
+    clients: &mut ClientTable,
+    window: Option<&WindowIpcServer>,
     outputs: Vec<V4Output>,
-) -> Option<SessionEnd> {
+) {
     for output in window_messages_first(outputs) {
         match output {
-            V4Output::Control { bytes, .. } => {
-                match tokio::time::timeout(CONTROL_STREAM_TIMEOUT, write_control(send, &bytes))
-                    .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::warn!("v4 control stream write failed: {error}");
-                        return Some(SessionEnd::Normal);
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            timeout_ms = CONTROL_STREAM_TIMEOUT.as_millis(),
-                            "v4 control write made no progress; ending the session so media does not queue behind it"
-                        );
-                        return Some(SessionEnd::Normal);
-                    }
-                }
-            }
-            V4Output::Video { datagram, .. } => {
-                // `CaptureLoop` cuts payloads to the wire's `MAX_MEDIA_PAYLOAD`,
-                // so a datagram is at most `MAX_MEDIA_DATAGRAM_BYTES`. Anything
-                // larger is a packetisation bug, and one QUIC refuses before
-                // path MTU discovery (`TooLarge`) — which would look like
-                // ordinary loss. Name it, and keep the control stream the
-                // client is negotiating on alive while dropping the packet.
-                if datagram.len() > MAX_MEDIA_DATAGRAM_BYTES {
-                    tracing::error!(
-                        bytes = datagram.len(),
-                        budget = MAX_MEDIA_DATAGRAM_BYTES,
-                        "dropping an oversized v4 media datagram; the payload split is wrong"
-                    );
-                    continue;
-                }
-                if let Err(error) = connection.send_datagram(Bytes::from(datagram)) {
-                    tracing::warn!("dropping a v4 media datagram: {error}");
-                }
-            }
-            // The host already logged the reason. Closing is the loop's job, so
-            // the peer learns why instead of seeing a stream that went quiet.
-            // The session serves one connection and that connection sent the
-            // frame, so the address is the same for all of them here; a
-            // multi-client loop matches it against its own client id.
-            V4Output::Close { code, reason, .. } => {
-                return Some(SessionEnd::Unreadable { code, reason });
-            }
-            // A request or cancel for the compositor. It is not client traffic
-            // and does not affect this connection: a compositor that is gone
-            // drops the message, and the catalog-clearing path has already run.
             V4Output::WindowIpc(message) => {
                 if !send_to_compositor(window, &message).await {
                     host.window_message_undelivered(&message);
                 }
             }
+            output => {
+                let Some((client, output)) = client_output(output) else {
+                    continue;
+                };
+                let media = matches!(output, ClientOutput::Video(_));
+                if clients.route(client, output) {
+                    continue;
+                }
+                if !clients.contains(client) {
+                    // The connection task has already gone; its `ClientGone` is
+                    // queued or was handled. There is nobody to write to.
+                    tracing::debug!(%client, "dropping an output for a departed v4 client");
+                } else if media {
+                    // One slow client loses its own datagrams and nothing else:
+                    // isolation beats delivery, and the owner never blocks.
+                    tracing::debug!(
+                        %client,
+                        "dropping a v4 media datagram: the client's output queue is full"
+                    );
+                } else {
+                    // Control and close cannot be dropped without leaving the
+                    // client waiting for a message that will never come. Closing
+                    // it instead is the same rule the full-queue case names:
+                    // dropping the sender ends that client's connection task.
+                    tracing::warn!(
+                        %client,
+                        "closing a v4 client whose output queue will not take its control traffic"
+                    );
+                    clients.remove(client);
+                }
+            }
         }
     }
-    None
 }
 
-/// Accept connections and hand them to the session loop.
+/// Accept connections and hand them to the owner.
 ///
-/// This runs apart from the session loop because a handshake is a network
+/// This runs apart from the owner because a handshake is a network
 /// round-trip: a probe, a port scan or a dial that is abandoned halfway must
-/// not delay service to the active client, and its failure is a `warn!` rather
+/// not delay service to connected clients, and its failure is a `warn!` rather
 /// than the end of the host. Every connection that speaks another ALPN is
 /// closed here, so `run` only ever sees v4 peers.
 ///
-/// Accepting while a session is active is deliberate: the session loop refuses
-/// a second peer immediately instead of leaving it waiting for as long as the
-/// first client stays.
+/// Accepting while a session is active is deliberate: every accepted peer is
+/// served by its own connection task, so a second client never waits for the
+/// first to leave and is never refused.
 async fn accept_connections(endpoint: iroh::Endpoint, connections: mpsc::Sender<Connection>) {
     while let Some(incoming) = endpoint.accept().await {
         match incoming.await {
@@ -2590,7 +2574,7 @@ async fn accept_connections(endpoint: iroh::Endpoint, connections: mpsc::Sender<
                     continue;
                 }
                 if connections.send(connection).await.is_err() {
-                    // The session loop is gone; nothing will serve this peer.
+                    // The owner is gone; nothing will serve this peer.
                     return;
                 }
             }
@@ -2604,155 +2588,13 @@ async fn accept_connections(endpoint: iroh::Endpoint, connections: mpsc::Sender<
     }
 }
 
-/// Serve one accepted connection until it ends.
-///
-/// The client opens the control stream and writes its `Hello` on it; the host
-/// accepts that stream. A bidi stream is not visible to the peer until its
-/// first byte arrives, so a host-opened stream would leave the client's
-/// `accept_bi` waiting for a message the host is waiting for the client to
-/// send. Reads run on their own task because a frame read is several awaits and
-/// a cancellation halfway through would lose the stream's framing for every
-/// later message.
-///
-/// Every path out closes the connection — normally, or with the host's refusal
-/// code — so the caller can simply accept the next client.
-async fn serve<F: StoredFrame + 'static>(
-    connection: &Connection,
-    host: &mut V4Host<F>,
-    events: &mut mpsc::Receiver<V4Event>,
-    incoming: &mut mpsc::Receiver<Connection>,
-    window: Option<&WindowIpcServer>,
-) -> SessionEnd {
-    let (mut send, mut recv) =
-        match tokio::time::timeout(CONTROL_STREAM_TIMEOUT, connection.accept_bi()).await {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(error)) => {
-                // The peer dropped before opening a control stream. That is a
-                // dead probe, not a host failure: close it and accept again.
-                tracing::warn!("v4 client opened no control stream: {error}");
-                connection.close(0u32.into(), b"no control stream");
-                return SessionEnd::Normal;
-            }
-            Err(_) => {
-                tracing::warn!(
-                    timeout_ms = CONTROL_STREAM_TIMEOUT.as_millis(),
-                    "v4 client did not open a control stream in time; closing it"
-                );
-                connection.close(0u32.into(), b"no control stream");
-                return SessionEnd::Normal;
-            }
-        };
-    let (control_tx, mut control_rx) = mpsc::channel::<Vec<u8>>(64);
-    let reader = tokio::spawn(async move {
-        loop {
-            match read_control(&mut recv).await {
-                Ok(bytes) => {
-                    if control_tx.send(bytes).await.is_err() {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!("v4 control stream read failed: {error}");
-                    break;
-                }
-            }
-        }
-    });
-
-    let client = V4_CLIENT;
-    let mut retry = tokio::time::interval(WINDOW_IPC_RETRY_INTERVAL);
-    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let end = loop {
-        tokio::select! {
-            event = events.recv() => {
-                let Some(event) = event else {
-                    // Unreachable in practice: the window IPC reader holds a
-                    // sender for the life of the process, so the channel only
-                    // closes if that reader is gone. Ending this client session
-                    // (rather than the host) is the safe reading of a vanished
-                    // event source.
-                    break SessionEnd::Normal;
-                };
-                let outputs = host.handle(event);
-                if let Some(end) = write_outputs(connection, &mut send, window, host, outputs).await
-                {
-                    break end;
-                }
-            }
-            message = control_rx.recv() => {
-                let Some(bytes) = message else {
-                    // The reader ended: EOF, a framing refusal, or a connection
-                    // that closed. Whatever the cause, this session can no
-                    // longer receive control, and a stream session without its
-                    // control half is stuck, not degraded. End it instead of
-                    // serving media to a client that cannot ask for anything.
-                    tracing::warn!("v4 control stream ended; ending the session");
-                    break SessionEnd::Normal;
-                };
-                let outputs = host.handle(V4Event::Control { client, bytes });
-                if let Some(end) = write_outputs(
-                    connection,
-                    &mut send,
-                    window,
-                    host,
-                    outputs,
-                )
-                .await
-                {
-                    break end;
-                }
-            }
-            _ = retry.tick() => {
-                let outputs = host.retry_window_messages();
-                if outputs.is_empty() {
-                    continue;
-                }
-                if let Some(end) = write_outputs(connection, &mut send, window, host, outputs).await
-                {
-                    break end;
-                }
-            }
-            extra = incoming.recv() => {
-                match extra {
-                    // One client at a time. The peer is told why; it is not
-                    // left waiting for a session that will not start.
-                    Some(extra) => {
-                        tracing::warn!(
-                            remote = %extra.remote_id().fmt_short(),
-                            "refusing a second v4 client while one is active"
-                        );
-                        extra.close(CLOSE_BUSY.into(), b"one client at a time");
-                    }
-                    None => break SessionEnd::EndpointClosed,
-                }
-            }
-            _ = connection.closed() => break SessionEnd::Normal,
-        }
-    };
-
-    reader.abort();
-    // The client leaving ends its subscriptions, so the compositor is told to
-    // cancel each window that no longer has one. This is the last chance: the
-    // connection is closed immediately below.
-    let outputs = host.handle(V4Event::ClientGone(client));
-    let _ = write_outputs(connection, &mut send, window, host, outputs).await;
-    let _ = send.finish();
-    match end {
-        SessionEnd::Unreadable { code, reason } => {
-            connection.close(code.into(), reason.as_bytes());
-        }
-        _ => connection.close(0u32.into(), b"v4 session ended"),
-    }
-    end
-}
-
-/// The v4 host endpoint: one active client at a time, and its datagrams.
+/// The v4 host endpoint: one owner task and one connection task per client.
 pub struct V4Server<F: StoredFrame + 'static = ImportedWindow> {
     endpoint: iroh::Endpoint,
     host: V4Host<F>,
     events: mpsc::Receiver<V4Event>,
-    /// The compositor's window IPC, when one was bound. The host produces
-    /// messages for it; the connection itself is not per client.
+    /// The compositor's window IPC, when one was bound. The owner writes the
+    /// host's messages to it; a connection task never does.
     window: Option<Arc<WindowIpcServer>>,
 }
 
@@ -2779,11 +2621,16 @@ impl<F: StoredFrame + 'static> V4Server<F> {
 
     /// Accept clients until the endpoint or the capture side ends.
     ///
-    /// Plan 2A serves one client at a time and keeps serving: a failed
-    /// handshake, a wrong ALPN, a peer that vanishes before its control stream
-    /// and a client that leaves are all reasons to close one connection and
-    /// return to `accept()`. None of them stops `neshub` or the capture task,
-    /// and a reconnect is served without a restart.
+    /// One loop owns [`V4Host`]; each accepted connection is served by its own
+    /// task ([`serve_client`]). The owner is the only caller of
+    /// [`V4Host::handle`], so sessions, the source map, the frame store and the
+    /// layer bindings stay single-threaded — no mutex, no shared host. A failed
+    /// handshake, a wrong ALPN, a client that leaves and a second client that
+    /// dials while the first is streaming are all per-connection events: none of
+    /// them stops `neshub` or the capture task.
+    ///
+    /// The loop ends only when it has nothing left to serve: the event source is
+    /// gone, or the accept loop ended because the endpoint closed.
     pub async fn run(self) -> anyhow::Result<()> {
         let Self {
             endpoint,
@@ -2793,83 +2640,92 @@ impl<F: StoredFrame + 'static> V4Server<F> {
         } = self;
 
         // The accept loop is a separate task so a handshake in progress never
-        // blocks the session that is already running.
-        let (connections, mut incoming) = mpsc::channel::<Connection>(8);
+        // delays the owner.
+        let (connections, mut incoming) = mpsc::channel::<Connection>(ACCEPT_QUEUE);
         let acceptor = tokio::spawn(accept_connections(endpoint.clone(), connections));
+
+        // Connections report control frames and departures here; the host's own
+        // producers (capture, the compositor reader) keep using `events`. The
+        // owner holds `event_tx` for its whole life, so this channel cannot close
+        // while a new client may still need it.
+        let (event_tx, mut client_events) = mpsc::channel::<V4Event>(OWNER_EVENT_QUEUE);
+        let mut clients = ClientTable::new();
+        let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
         let mut retry = tokio::time::interval(WINDOW_IPC_RETRY_INTERVAL);
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
-            // With no client connected the catalog still has to be mirrored:
-            // the compositor may publish before anyone dials, and the next
-            // Hello replays whatever the catalog holds. So the idle wait is on
-            // both a connection and a host event.
-            let connection = tokio::select! {
-                incoming = incoming.recv() => match incoming {
-                    Some(connection) => connection,
-                    None => break,
-                },
-                event = events.recv() => match event {
-                    Some(event) => {
-                        let outputs = host.handle(event);
-                        for output in outputs {
-                            if let V4Output::WindowIpc(message) = output
-                                && !send_to_compositor(window.as_deref(), &message).await
-                            {
-                                host.window_message_undelivered(&message);
-                            }
-                            // With no client connected, control and media
-                            // outputs have nobody to reach. Catalog state has
-                            // already been applied.
-                        }
+            // Reap finished connection tasks so the list stays bounded. Their
+            // `ClientGone` is already queued on `client_events`.
+            tasks.retain(|task| !task.is_finished());
+
+            tokio::select! {
+                connection = incoming.recv() => {
+                    let Some(connection) = connection else {
+                        // The accept loop ended: the endpoint is closed, so
+                        // there is nothing left to serve.
+                        break;
+                    };
+                    let remote = connection.remote_id();
+                    let (outputs, queue) = mpsc::channel(CLIENT_OUTPUT_QUEUE);
+                    let client = clients.insert(outputs);
+                    tracing::info!(
+                        %client,
+                        remote = %remote.fmt_short(),
+                        "v4 client connected"
+                    );
+                    tasks.push(tokio::spawn(serve_client(
+                        connection,
+                        client,
+                        event_tx.clone(),
+                        queue,
+                        window.clone(),
+                    )));
+                }
+                event = events.recv() => {
+                    let Some(event) = event else {
+                        // The window IPC reader holds a sender for the life of
+                        // the process; a closed channel means the host has no
+                        // event source left, so there is nothing to serve.
+                        break;
+                    };
+                    let outputs = host.handle(event);
+                    dispatch_outputs(&mut host, &mut clients, window.as_deref(), outputs).await;
+                }
+                event = client_events.recv() => {
+                    // `event_tx` is held by this loop, so the channel never
+                    // closes while it runs.
+                    let Some(event) = event else {
+                        break;
+                    };
+                    // Retire the client before its outputs are routed so nothing
+                    // is addressed to a connection that is already closing.
+                    if let V4Event::ClientGone(client) = &event {
+                        clients.remove(*client);
+                    }
+                    let outputs = host.handle(event);
+                    dispatch_outputs(&mut host, &mut clients, window.as_deref(), outputs).await;
+                }
+                _ = retry.tick() => {
+                    // A failed ack still has a compositor to reach: retry it
+                    // here so an idle window's held buffer is not pinned until
+                    // the next event.
+                    let outputs = host.retry_window_messages();
+                    if outputs.is_empty() {
                         continue;
                     }
-                    // The window IPC reader holds a sender for the life of the
-                    // process; a closed channel means the host has no event
-                    // source left, so there is nothing to serve.
-                    None => break,
-                },
-                _ = retry.tick() => {
-                    // No client is connected, but a failed ack still has a
-                    // compositor to reach: retry it here so an idle window's
-                    // held buffer is not pinned until the next event.
-                    let outputs = host.retry_window_messages();
-                    for output in outputs {
-                        if let V4Output::WindowIpc(message) = output
-                            && !send_to_compositor(window.as_deref(), &message).await
-                        {
-                            host.window_message_undelivered(&message);
-                        }
-                    }
-                    continue;
+                    dispatch_outputs(&mut host, &mut clients, window.as_deref(), outputs).await;
                 }
-            };
-            let remote = connection.remote_id();
-            tracing::info!(remote = %remote.fmt_short(), "v4 client connected");
-            let end = serve(
-                &connection,
-                &mut host,
-                &mut events,
-                &mut incoming,
-                window.as_deref(),
-            )
-            .await;
-            tracing::info!(
-                remote = %remote.fmt_short(),
-                ?end,
-                "v4 client gone; accepting the next connection"
-            );
-            if matches!(end, SessionEnd::EndpointClosed) {
-                // No endpoint to accept on: the end of the host, not of one
-                // session. A capture task that ends is observed by `run_v4`'s
-                // own select; the event channel itself cannot close while the
-                // window IPC reader holds a sender.
-                break;
             }
         }
 
         acceptor.abort();
+        // Connection tasks own their sockets; aborting them closes them. The
+        // host is dropped with this future.
+        for task in tasks {
+            task.abort();
+        }
         Ok(())
     }
 }
@@ -2930,6 +2786,107 @@ mod tests {
         assert_eq!(
             client_output(V4Output::WindowIpc(WindowIpc::BufferCancel(9))),
             None
+        );
+    }
+
+    /// The owner's fan-out: an output goes to the queue of the client it names
+    /// and nowhere else. This is the Task 2 seam that replaces the single-client
+    /// write loop, and it needs no iroh endpoint.
+    #[tokio::test]
+    async fn an_event_output_reaches_only_the_client_it_names() {
+        let (mut host, _seen) = host();
+        let mut clients = ClientTable::new();
+        let (one, mut one_rx) = mpsc::channel(CLIENT_OUTPUT_QUEUE);
+        let (two, mut two_rx) = mpsc::channel(CLIENT_OUTPUT_QUEUE);
+        let one_id = clients.insert(one);
+        let two_id = clients.insert(two);
+        assert_eq!(one_id, CLIENT, "a single client is still client 1");
+
+        let outputs = host.handle(V4Event::Control {
+            client: two_id,
+            bytes: envelope(&hello()),
+        });
+        dispatch_outputs(&mut host, &mut clients, None, outputs).await;
+
+        assert!(
+            one_rx.try_recv().is_err(),
+            "client 1's queue never sees client 2's catalog replay"
+        );
+        let ClientOutput::Control(bytes) = two_rx.try_recv().expect("client 2 is answered") else {
+            panic!("the catalog replay is control traffic");
+        };
+        assert!(matches!(decode(&bytes), ControlMessage::WindowOpened(_)));
+    }
+
+    /// A full media queue costs one datagram and nothing else: the client stays
+    /// registered so the next frame can arrive.
+    #[tokio::test]
+    async fn a_full_media_queue_drops_one_datagram_and_keeps_the_client() {
+        let (mut host, _seen) = host();
+        let mut clients = ClientTable::new();
+        let (queue, mut queue_rx) = mpsc::channel(1);
+        let client = clients.insert(queue);
+
+        dispatch_outputs(
+            &mut host,
+            &mut clients,
+            None,
+            vec![
+                V4Output::Video {
+                    client,
+                    datagram: vec![1],
+                },
+                V4Output::Video {
+                    client,
+                    datagram: vec![2],
+                },
+            ],
+        )
+        .await;
+
+        assert!(
+            clients.contains(client),
+            "a dropped datagram is not a dropped client"
+        );
+        assert_eq!(
+            queue_rx.try_recv().expect("the first datagram"),
+            ClientOutput::Video(vec![1])
+        );
+        assert!(
+            queue_rx.try_recv().is_err(),
+            "the second datagram was dropped, not queued"
+        );
+    }
+
+    /// Control cannot be dropped: a client whose queue will not take it is
+    /// closed, and only that client.
+    #[tokio::test]
+    async fn a_full_control_queue_closes_only_that_client() {
+        let (mut host, _seen) = host();
+        let mut clients = ClientTable::new();
+        let (one, mut one_rx) = mpsc::channel(1);
+        let (two, mut two_rx) = mpsc::channel(CLIENT_OUTPUT_QUEUE);
+        let one_id = clients.insert(one);
+        let two_id = clients.insert(two);
+
+        // Fill client 1's one slot so its catalog replay cannot be queued.
+        assert!(clients.route(one_id, ClientOutput::Video(vec![0])));
+
+        let outputs = host.handle(V4Event::Control {
+            client: one_id,
+            bytes: envelope(&hello()),
+        });
+        dispatch_outputs(&mut host, &mut clients, None, outputs).await;
+
+        assert!(
+            !clients.contains(one_id),
+            "a client that cannot take control is closed"
+        );
+        assert!(clients.contains(two_id), "the other client is untouched");
+        assert!(two_rx.try_recv().is_err(), "the other client saw nothing");
+        assert_eq!(
+            one_rx.try_recv().expect("the queued datagram"),
+            ClientOutput::Video(vec![0])
         );
     }
 
@@ -3423,6 +3380,49 @@ mod tests {
         );
     }
 
+    /// The close a connection task writes is the one addressed to *it*. Task
+    /// 1's review found this untested: `on_control` emitted a close whose
+    /// client id could have been the constant instead of the event's sender,
+    /// and a single-client host would not have noticed. A distinct id makes a
+    /// swapped address impossible to miss.
+    #[test]
+    fn an_unreadable_envelope_closes_only_the_client_that_sent_it() {
+        let (mut host, _seen) = host();
+        let sender: ClientId = 42;
+
+        let outputs = host.handle(V4Event::Control {
+            client: sender,
+            bytes: vec![0x01, 0x02, 0x00],
+        });
+
+        assert_eq!(outputs.len(), 1, "one decision: close that one connection");
+        let V4Output::Close { client, code, .. } = &outputs[0] else {
+            panic!("an unreadable envelope must close the sender's connection");
+        };
+        assert_eq!(*client, sender, "the close carries the event's client id");
+        assert_ne!(*code, 0, "the close code must be non-zero to be a refusal");
+
+        // The host is not poisoned: another client is still served, and the
+        // catalog replay is addressed to it.
+        let outputs = host.handle(V4Event::Control {
+            client: sender + 1,
+            bytes: envelope(&hello()),
+        });
+        assert!(
+            outputs.iter().any(|output| matches!(
+                output,
+                V4Output::Control { client, .. } if *client == sender + 1
+            )),
+            "a later client is still answered"
+        );
+        assert!(
+            !outputs
+                .iter()
+                .any(|output| matches!(output, V4Output::Close { .. })),
+            "one client's unreadable frame does not close another"
+        );
+    }
+
     /// A correctly framed request whose body does not decode must not be
     /// dropped: a client waiting for `StreamAssigned` would hang forever. The
     /// host answers with a typed `Error` naming the kind.
@@ -3827,11 +3827,12 @@ mod tests {
         server_result.expect("the host ends only when its endpoint closes");
     }
 
-    /// While one client is served, a second is closed immediately with a code
-    /// that says why. It is not left waiting for the first to leave.
+    /// A second client is served, not refused: one owner task, one connection
+    /// task per peer. Plan 2A closed the second dial with `CLOSE_BUSY`; that
+    /// refusal is gone, and neither client's control stream disturbs the other.
     #[tokio::test]
-    async fn a_second_client_is_closed_while_one_is_active() {
-        use iroh::endpoint::{ApplicationClose, ConnectionError, RelayMode, presets};
+    async fn a_second_client_is_served_while_the_first_is_active() {
+        use iroh::endpoint::{RelayMode, presets};
 
         let server_endpoint = iroh::Endpoint::builder(presets::Minimal)
             .alpns(vec![ALPN_V4.to_vec()])
@@ -3844,6 +3845,8 @@ mod tests {
 
         let (commands, _seen) = RecordingCommands::new();
         let factory = PreEncodedFactory::new(WINDOW, CODEC_ID_H264, capture_format(), commands);
+        // Held for the whole test: a closed event channel is its own reason for
+        // the host to end, and this test must exercise two live clients.
         let (_events, events_rx) = mpsc::channel(8);
         let server = V4Server::new(server_endpoint, V4Host::new(factory, config()), events_rx);
 
@@ -3855,43 +3858,37 @@ mod tests {
                 .await
                 .expect("client endpoint");
 
-            let (first, mut send, mut recv) = try_hello(&peer, &addr)
+            let (first, mut first_send, mut first_recv) = try_hello(&peer, &addr)
                 .await
                 .expect("the first client is served");
 
-            let second = tokio::time::timeout(timeout, peer.connect(addr.clone(), ALPN_V4))
+            // The second dial is answered, not closed.
+            let (second, mut second_send, mut second_recv) = try_hello(&peer, &addr)
                 .await
-                .expect("the second connection dials")
-                .expect("a v4 connection");
-            let reason = tokio::time::timeout(timeout, second.closed())
-                .await
-                .expect("the host closes the second client");
-            match reason {
-                ConnectionError::ApplicationClosed(ApplicationClose { error_code, .. }) => {
-                    assert_eq!(
-                        u64::from(error_code),
-                        u64::from(CLOSE_BUSY),
-                        "the close code says the host already has its one client"
-                    );
-                }
-                other => panic!("expected the busy refusal, got {other:?}"),
+                .expect("the second client is served while the first is active");
+
+            // Neither control stream is a casualty of the other: each can
+            // subscribe and read the assignment its own connection gets.
+            let streams = [
+                (&mut first_send, &mut first_recv),
+                (&mut second_send, &mut second_recv),
+            ];
+            for (send, recv) in streams {
+                write_control(send, &envelope(&subscribe()))
+                    .await
+                    .expect("the subscribe is written");
+                let bytes = tokio::time::timeout(timeout, read_control(recv))
+                    .await
+                    .expect("the assignment arrives")
+                    .expect("one envelope");
+                assert!(
+                    matches!(decode(&bytes), ControlMessage::StreamAssigned { .. }),
+                    "both clients keep their own control stream"
+                );
             }
 
-            // The refusal touched only the second connection: the active
-            // client's control stream still works.
-            write_control(&mut send, &envelope(&subscribe()))
-                .await
-                .expect("the first client's control stream is still open");
-            let bytes = tokio::time::timeout(timeout, read_control(&mut recv))
-                .await
-                .expect("the assignment arrives")
-                .expect("one envelope");
-            assert!(
-                matches!(decode(&bytes), ControlMessage::StreamAssigned { .. }),
-                "the active client is still served after a second was refused"
-            );
-
-            first.close(0u32.into(), b"done");
+            first.close(0u32.into(), b"first done");
+            second.close(0u32.into(), b"second done");
             closer.close().await;
             peer.close().await;
         };
@@ -3900,7 +3897,7 @@ mod tests {
             tokio::join!(server.run(), client)
         })
         .await
-        .expect("the host refuses one client without disturbing the other");
+        .expect("the host serves two clients at once");
         server_result.expect("the host ends only when its endpoint closes");
     }
 
@@ -4537,7 +4534,7 @@ mod tests {
         let outputs = fixture.host.handle(composer_event(1, 7, 1920, 1080));
         assert_eq!(outputs.last(), Some(&ack(1, 7)));
 
-        // The write failed: `write_outputs` reports it exactly this way.
+        // The write failed: `dispatch_outputs` reports it exactly this way.
         fixture
             .host
             .window_message_undelivered(&WindowIpc::BufferAck { window: 1, seq: 7 });
