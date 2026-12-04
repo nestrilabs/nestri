@@ -238,8 +238,9 @@ impl V4SessionHandle {
     /// connects with their own timeouts) and only checks stop between
     /// attempts, so an unbounded join would freeze the winit thread for much
     /// longer than a close should take. After [`FINISH_WAIT`] the task is
-    /// detached and the close continues; its `Finish` is already queued, so it
-    /// still drains when the dial returns.
+    /// detached so the close continues; a driver that has already spent the
+    /// close budget in a dial does not get to hold the UI hostage. Its queue
+    /// stays valid for as long as the runtime does.
     pub fn wait_finished(&mut self) {
         let Some(task) = self.task.take() else {
             return;
