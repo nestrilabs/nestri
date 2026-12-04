@@ -44,7 +44,9 @@ use crate::WinitSurface;
 use crate::multi::catalog::CatalogUpdate;
 use crate::multi::placement::{FocusOwner, MonitorRect, PlacementMemory};
 use crate::multi::plan::{WindowPlan, WindowSpec};
-use crate::multi::presenter::{PresenterSession, presenter_profile, start_presenter_session};
+use crate::multi::presenter::{
+    PresenterSession, presenter_profile, start_supervised_presenter_session,
+};
 use crate::v4::{V4SessionConfig, v4_id_from_codec};
 
 /// How often a presenter with no frame arriving is repainted.
@@ -157,6 +159,19 @@ pub enum CatalogEvent {
     Lost(String),
     /// The host closed the catalog connection cleanly.
     Closed,
+}
+
+/// The reason a catalog event ends the catalog read, or `None` for an update.
+///
+/// This is the complete effect of `Lost`/`Closed`: one recorded string. Keeping
+/// it a pure function makes the non-destructive rule testable without an event
+/// loop, and keeps a catalog end structurally unable to reach a presenter.
+pub(crate) fn catalog_end_reason(event: &CatalogEvent) -> Option<String> {
+    match event {
+        CatalogEvent::Lost(reason) => Some(reason.clone()),
+        CatalogEvent::Closed => Some("the v4 host closed the catalog connection".to_owned()),
+        CatalogEvent::Update(_) => None,
+    }
 }
 
 /// The planned slots and the presenters bound to them.
@@ -396,6 +411,11 @@ pub struct MultiWindowApp {
     /// Why the follow-up catalog connection stopped, if it has. Recorded, not
     /// acted on: a lost catalog leaves every presenter running.
     catalog_lost: Option<String>,
+    /// Remote windows the user closed in this process. A catalog replay for one
+    /// of these is not a new window: its empty slot stays empty until the host
+    /// reports a `Closed`, which clears the marker and lets a later `Opened`
+    /// (a genuinely new window) be admitted again.
+    user_closed: HashSet<RemoteWindowId>,
 }
 
 impl MultiWindowApp {
@@ -431,6 +451,7 @@ impl MultiWindowApp {
             last_redraw: HashMap::new(),
             started: false,
             catalog_lost: None,
+            user_closed: HashSet::new(),
         }
     }
 
@@ -538,16 +559,13 @@ impl MultiWindowApp {
         // closes this presenter only; the app-level stop remains the
         // all-windows exit in `about_to_wait`.
         let stop = Arc::new(AtomicBool::new(false));
-        let session = start_presenter_session(
+        let session = start_supervised_presenter_session(
             self.config.presenter_config(&spec),
             profile,
             window.clone(),
             renderer.shared_decode_device(),
             &self.runtime,
             stop.clone(),
-            // A multi presenter must never exit the process: a missing window
-            // closes this presenter and leaves its siblings alone.
-            false,
         )
         .with_context(|| format!("starting the v4 session for window {}", spec.id))?;
 
@@ -595,7 +613,18 @@ impl MultiWindowApp {
     /// session receives its own host `WindowChanged` and resubscribes itself,
     /// so this never re-dials or restarts a presenter.
     pub fn apply_catalog(&mut self, update: CatalogUpdate) -> Vec<AppAction> {
-        let (actions, removed) = route_catalog(&mut self.presenters, &self.catalog, update);
+        // A host `Closed` is the end of the window the user closed: the id is
+        // forgotten, so a later `Opened` for it is a genuinely new window. The
+        // close itself does not reopen anything.
+        if let CatalogUpdate::Closed(id) = &update {
+            self.user_closed.remove(id);
+        }
+        let (actions, removed) = route_catalog(
+            &mut self.presenters,
+            &self.catalog,
+            &self.user_closed,
+            update,
+        );
         for (window, mut presenter) in removed {
             // The native window outlives the presenter: the renderer destroys
             // its surface on that window during the presenter's drop.
@@ -644,7 +673,7 @@ impl MultiWindowApp {
                     // presenter or this action is being replayed: only a still
                     // bound window is closed.
                     if let Some(window) = self.presenters.window_for(id) {
-                        self.close_presenter(window);
+                        self.close_presenter(window, false);
                     }
                     self.pending_opens.remove(&id);
                 }
@@ -685,19 +714,34 @@ impl MultiWindowApp {
                 let actions = self.apply_catalog(update);
                 self.apply_actions(event_loop, actions);
             }
-            CatalogEvent::Lost(reason) => {
-                tracing::warn!(
-                    reason = %reason,
-                    "the v4 catalog connection was lost; presenters keep running"
-                );
-                self.catalog_lost = Some(reason);
-            }
-            CatalogEvent::Closed => {
-                let reason = "the v4 host closed the catalog connection".to_owned();
-                tracing::info!("{reason}; presenters keep running");
-                self.catalog_lost = Some(reason);
+            other => {
+                self.note_catalog_end(other);
             }
         }
+    }
+
+    /// Record a `Lost` or `Closed` catalog event. `true` when it was one.
+    ///
+    /// The whole effect of a catalog end is the one recorded reason. This
+    /// helper deliberately has no access to a presenter, a spec, a pending open
+    /// or the stop flag, so a lost discovery connection cannot be mistaken for
+    /// a streaming failure.
+    fn note_catalog_end(&mut self, event: CatalogEvent) -> bool {
+        let Some(reason) = catalog_end_reason(&event) else {
+            return false;
+        };
+        match &event {
+            CatalogEvent::Lost(reason) => tracing::warn!(
+                reason = %reason,
+                "the v4 catalog connection was lost; presenters keep running"
+            ),
+            CatalogEvent::Closed => {
+                tracing::info!("the v4 host closed the catalog connection; presenters keep running")
+            }
+            CatalogEvent::Update(_) => return false,
+        }
+        self.catalog_lost = Some(reason);
+        true
     }
 
     /// Why the catalog connection stopped, if it has. `None` while it is live.
@@ -739,10 +783,15 @@ impl MultiWindowApp {
     /// Order: stop the session, drop the presenter (pictures back, decoder,
     /// renderer/surface), then let the native window go last. A closed window
     /// that owned focus leaves no owner; no sibling is promoted.
-    fn close_presenter(&mut self, window: WindowId) -> bool {
-        let Some((_spec, mut presenter)) = self.presenters.remove(window) else {
+    fn close_presenter(&mut self, window: WindowId, user_closed: bool) -> bool {
+        let Some((spec, mut presenter)) = self.presenters.remove(window) else {
             return false;
         };
+        if user_closed {
+            // The slot stays as the plan's record, but a catalog replay must
+            // not turn the user's close into a reopen.
+            self.user_closed.insert(spec.id);
+        }
         let window_keepalive = presenter.window.clone();
         Self::stop_presenter(&mut presenter);
         drop(presenter);
@@ -861,19 +910,27 @@ pub(crate) fn admit_spec<P>(
 /// to stop and drop; an opened or changed window is only recorded, because
 /// creating a native window needs the event loop the caller owns.
 ///
-/// `Opened` is admitted by `mode`; `Changed` and `Closed` act on whatever slot
-/// the plan already has, so a window selected at startup keeps receiving its
-/// changes regardless of how later opens are admitted. `Primary` never affects
-/// presentation.
+/// `Opened` is admitted by `mode` and refused when `user_closed` remembers that
+/// id; `Changed` and `Closed` act on whatever slot the plan already has, so a
+/// window selected at startup keeps receiving its changes regardless of how
+/// later opens are admitted. `Primary` never affects presentation.
 pub(crate) fn route_catalog<P>(
     registry: &mut PresenterRegistry<P>,
     mode: &CatalogMode,
+    user_closed: &HashSet<RemoteWindowId>,
     update: CatalogUpdate,
 ) -> (Vec<AppAction>, Vec<(WindowId, P)>) {
     match update {
         CatalogUpdate::Opened(info) => {
             if !mode.admits(info.id) {
                 tracing::debug!(window = info.id, "catalog window not selected");
+                return (Vec::new(), Vec::new());
+            }
+            if user_closed.contains(&info.id) {
+                tracing::debug!(
+                    window = info.id,
+                    "catalog replay for a window the user closed; not reopening it"
+                );
                 return (Vec::new(), Vec::new());
             }
             let Some(spec) = spec_from_info(&info) else {
@@ -1016,7 +1073,7 @@ impl ApplicationHandler<CatalogEvent> for MultiWindowApp {
 
         match decide(id, &event) {
             AppAction::Close(window) => {
-                self.close_presenter(window);
+                self.close_presenter(window, true);
                 if !self.is_live() {
                     self.stop.store(true, Ordering::SeqCst);
                     event_loop.exit();
@@ -1089,7 +1146,7 @@ impl ApplicationHandler<CatalogEvent> for MultiWindowApp {
             presenter.stop.load(Ordering::Relaxed)
         });
         for window in ended {
-            self.close_presenter(window);
+            self.close_presenter(window, false);
         }
         if !self.is_live() {
             self.stop.store(true, Ordering::SeqCst);
@@ -1437,6 +1494,7 @@ mod tests {
         let (actions, removed) = route_catalog(
             &mut registry,
             &CatalogMode::All,
+            &HashSet::new(),
             CatalogUpdate::Opened(catalog_info(7, 1024, 768)),
         );
 
@@ -1469,6 +1527,7 @@ mod tests {
         let (ignored, removed) = route_catalog(
             &mut registry,
             &only,
+            &HashSet::new(),
             CatalogUpdate::Opened(catalog_info(8, 800, 600)),
         );
         assert!(ignored.is_empty(), "an unselected open asks for nothing");
@@ -1482,6 +1541,7 @@ mod tests {
         let (opened, _) = route_catalog(
             &mut registry,
             &only,
+            &HashSet::new(),
             CatalogUpdate::Opened(catalog_info(7, 1024, 768)),
         );
         assert_eq!(opened, vec![AppAction::Open(spec(7, 1024, 768))]);
@@ -1496,6 +1556,7 @@ mod tests {
         let (duplicate, _) = route_catalog(
             &mut registry,
             &only,
+            &HashSet::new(),
             CatalogUpdate::Opened(catalog_info(7, 640, 480)),
         );
         assert!(
@@ -1537,8 +1598,12 @@ mod tests {
             )
             .expect("the second spec has a slot");
 
-        let (actions, removed) =
-            route_catalog(&mut registry, &CatalogMode::All, CatalogUpdate::Closed(2));
+        let (actions, removed) = route_catalog(
+            &mut registry,
+            &CatalogMode::All,
+            &HashSet::new(),
+            CatalogUpdate::Closed(2),
+        );
 
         assert_eq!(actions, vec![AppAction::CloseRemote(2)]);
         assert_eq!(removed.len(), 1, "one presenter is handed back to stop");
@@ -1548,8 +1613,12 @@ mod tests {
 
         // The action is a report of a teardown that already happened: replaying
         // the same close changes nothing.
-        let (again, removed_again) =
-            route_catalog(&mut registry, &CatalogMode::All, CatalogUpdate::Closed(2));
+        let (again, removed_again) = route_catalog(
+            &mut registry,
+            &CatalogMode::All,
+            &HashSet::new(),
+            CatalogUpdate::Closed(2),
+        );
         assert!(again.is_empty(), "CloseRemote is applied once");
         assert!(removed_again.is_empty(), "no presenter is taken twice");
 
@@ -1602,6 +1671,7 @@ mod tests {
         let (actions, removed) = route_catalog(
             &mut registry,
             &CatalogMode::All,
+            &HashSet::new(),
             CatalogUpdate::Changed(catalog_info(7, 1024, 768)),
         );
 
@@ -1646,6 +1716,7 @@ mod tests {
         let (actions, removed) = route_catalog(
             &mut registry,
             &CatalogMode::Only(HashSet::from([2])),
+            &HashSet::new(),
             CatalogUpdate::Changed(catalog_info(7, 1024, 768)),
         );
 
@@ -1676,6 +1747,7 @@ mod tests {
         let (actions, removed) = route_catalog(
             &mut registry,
             &CatalogMode::All,
+            &HashSet::new(),
             CatalogUpdate::Changed(renamed),
         );
 
@@ -1698,6 +1770,10 @@ mod tests {
     /// A presenter that died leaves its planned slot empty. The host
     /// re-announcing that window refreshes the old slot and asks for it to be
     /// opened again; it does not append a duplicate and does not stay lost.
+    ///
+    /// A user close is not a dead presenter: the id is remembered, so the same
+    /// replay does not reopen it. Only a host `Closed` clears that memory, and
+    /// then a genuinely new `Opened` is admitted again.
     #[test]
     fn a_reopened_window_re_admits_its_empty_slot() {
         let mut registry = PresenterRegistry::new(plan(vec![spec(2, 1280, 720)]));
@@ -1709,9 +1785,11 @@ mod tests {
             .expect("the presenter is removed by a close");
         assert_eq!(registry.len(), 0, "the slot is empty, not gone");
 
+        // Dead presenter, no user-close marker: the replay re-admits it.
         let (actions, removed) = route_catalog(
             &mut registry,
             &CatalogMode::Only(HashSet::from([2])),
+            &HashSet::new(),
             CatalogUpdate::Opened(catalog_info(2, 1024, 768)),
         );
 
@@ -1726,6 +1804,41 @@ mod tests {
             registry.spec_mut(2),
             Some(&mut spec(2, 1024, 768)),
             "the re-announced picture replaces the stale one"
+        );
+
+        // User close: the same replay must not resurrect the window.
+        let user_closed = HashSet::from([2]);
+        let (replay, removed) = route_catalog(
+            &mut registry,
+            &CatalogMode::Only(HashSet::from([2])),
+            &user_closed,
+            CatalogUpdate::Opened(catalog_info(2, 1024, 768)),
+        );
+        assert!(
+            replay.is_empty(),
+            "a catalog replay does not reopen a window the user closed"
+        );
+        assert!(removed.is_empty());
+
+        // The host reports the close; the marker is gone. A later Opened is a
+        // genuinely new window and is admitted.
+        let (cleared, _) = route_catalog(
+            &mut registry,
+            &CatalogMode::Only(HashSet::from([2])),
+            &HashSet::new(),
+            CatalogUpdate::Closed(2),
+        );
+        assert_eq!(cleared, vec![AppAction::CloseRemote(2)]);
+        let (reopened, _) = route_catalog(
+            &mut registry,
+            &CatalogMode::Only(HashSet::from([2])),
+            &HashSet::new(),
+            CatalogUpdate::Opened(catalog_info(2, 900, 600)),
+        );
+        assert_eq!(
+            reopened,
+            vec![AppAction::Open(spec(2, 900, 600))],
+            "after the host's Closed, a new Opened is admitted again"
         );
     }
 
@@ -1793,6 +1906,7 @@ mod tests {
         let (opened, removed) = route_catalog(
             &mut registry,
             &CatalogMode::All,
+            &HashSet::new(),
             CatalogUpdate::Opened(catalog_info(7, 0, 720)),
         );
         assert!(opened.is_empty(), "a zero-width window is not presentable");
@@ -1806,6 +1920,7 @@ mod tests {
         let (changed, removed) = route_catalog(
             &mut registry,
             &CatalogMode::All,
+            &HashSet::new(),
             CatalogUpdate::Changed(catalog_info(2, 1280, 0)),
         );
         assert!(changed.is_empty(), "a zero-height picture is not applied");
@@ -1865,6 +1980,92 @@ mod tests {
             .expect("the sibling presenter keeps running");
         assert!(!sibling.stopped);
         assert_eq!(sibling.redraws, 9);
+    }
+
+    /// A `Lost`/`Closed` catalog is a recorded read end, not a presentation
+    /// teardown: the planned specs, the bound-presenter count and every pending
+    /// open are exactly as they were, and the app-level stop is untouched.
+    ///
+    /// This exercises the extracted handler, not a live loss: the live
+    /// isolated-fault case stays BLOCKED in the acceptance record.
+    #[tokio::test]
+    async fn a_lost_or_closed_catalog_leaves_presenters_specs_and_pending_opens_unchanged() {
+        let ticket = nesclient::NestriTicket::new(
+            iroh::EndpointAddr::from(iroh::SecretKey::generate().public()),
+            "catalog-end-test".to_owned(),
+        );
+        let config = MultiConfig {
+            ticket,
+            codec: nesrecon::VideoCodec::H264,
+            bitrate_kbps: 4_000,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut app = MultiWindowApp::new(
+            plan(vec![spec(2, 1280, 720)]),
+            config,
+            CatalogMode::Only(HashSet::from([2, 7])),
+            stop.clone(),
+        );
+        // One admitted-but-unbound window makes the pending set non-empty, so
+        // an accidental teardown is visible.
+        assert_eq!(
+            app.apply_catalog(CatalogUpdate::Opened(catalog_info(7, 1024, 768))),
+            vec![AppAction::Open(spec(7, 1024, 768))]
+        );
+        assert!(app.pending_opens.contains(&7));
+
+        let specs_before: Vec<WindowSpec> = app.presenters.specs().cloned().collect();
+        let pending_before = app.pending_opens.clone();
+        let bound_before = app.presenters.len();
+
+        assert!(
+            app.note_catalog_end(CatalogEvent::Lost("the catalog link dropped".to_owned())),
+            "Lost is a catalog end"
+        );
+        assert_eq!(app.catalog_lost(), Some("the catalog link dropped"));
+        assert_eq!(
+            app.presenters.specs().cloned().collect::<Vec<_>>(),
+            specs_before,
+            "a lost catalog leaves every planned spec in place"
+        );
+        assert_eq!(
+            app.presenters.len(),
+            bound_before,
+            "a lost catalog binds or unbinds no presenter"
+        );
+        assert_eq!(
+            app.pending_opens, pending_before,
+            "a lost catalog leaves a pending open pending"
+        );
+        assert!(
+            !stop.load(Ordering::SeqCst),
+            "no presenter or app stop is set"
+        );
+        assert!(
+            app.is_live(),
+            "the admitted window still keeps the app alive"
+        );
+
+        assert!(
+            app.note_catalog_end(CatalogEvent::Closed),
+            "Closed is a catalog end"
+        );
+        assert_eq!(
+            app.catalog_lost(),
+            Some("the v4 host closed the catalog connection")
+        );
+        assert_eq!(
+            app.presenters.specs().cloned().collect::<Vec<_>>(),
+            specs_before,
+            "a closed catalog leaves every planned spec in place"
+        );
+        assert_eq!(app.presenters.len(), bound_before);
+        assert_eq!(app.pending_opens, pending_before);
+        assert!(!stop.load(Ordering::SeqCst));
+        assert!(
+            catalog_end_reason(&CatalogEvent::Update(CatalogUpdate::Primary(Some(2)))).is_none(),
+            "an update is not a catalog end"
+        );
     }
 
     /// `apply_catalog` is the interface Task 10 will call: it updates the

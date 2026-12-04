@@ -5,12 +5,54 @@
 //! split is deliberate. `NestriApp` keeps its `Reconstructor` for overlay and
 //! resize, and a multi-window presenter keeps its own, so the renderer is never
 //! moved into (or duplicated by) the session helper.
+//!
+//! A multi-window presenter supervises its own streaming connection. One
+//! presenter's transport failure re-dials that presenter with a bounded
+//! backoff; it never sets the app-level stop, so a sibling keeps its session,
+//! its window and its profile. A terminal end (a missing explicit window, a
+//! host refusal, an explicit window close) and an exhausted retry budget set
+//! only this presenter's stop, which `about_to_wait` turns into closing exactly
+//! this window.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use nesprotocol::v4::control::ClientProfile;
+use winit::window::Window;
 
 use crate::multi::plan::WindowSpec;
+use crate::v4::{
+    PresenterDecoder, SessionEnd, V4SessionConfig, V4SessionHandle, checked_profile, run_session,
+    spawn_presenter_decoder, v4_id_from_codec,
+};
 
 pub use crate::v4::{PresenterSession, start_presenter_session};
+
+/// How many re-dials follow a transport failure before this presenter closes.
+///
+/// Three re-dials means at most four connections per failure episode; a stream
+/// already assigned resets the episode, so a long-lived presenter that drops
+/// once every few minutes keeps re-dialing.
+const MAX_RETRIES: usize = 3;
+
+/// The delay before each re-dial, indexed by the number already made.
+const RETRY_BACKOFF: [Duration; MAX_RETRIES] = [
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
+/// Bound on re-dials caused by a streaming catalog replay that disagrees with
+/// the planned picture. The corrected profile should match on the next dial;
+/// this only stops a host that keeps changing its mind.
+const MAX_REPROFILES: usize = MAX_RETRIES;
+
+/// The delay before the next transport re-dial, or `None` when the budget is
+/// spent. `failures` is the number of failures already retried in this episode.
+pub(crate) fn next_retry(failures: usize) -> Option<Duration> {
+    RETRY_BACKOFF.get(failures).copied()
+}
 
 /// The v4 profile for one presented window.
 ///
@@ -25,6 +67,155 @@ pub fn presenter_profile(
     bitrate_kbps: u32,
 ) -> anyhow::Result<ClientProfile> {
     crate::v4::checked_profile(codec_id, spec.width, spec.height, bitrate_kbps)
+}
+
+/// Start one presenter with its own retrying supervisor.
+///
+/// The decoder is built once and survives re-dials; each attempt gets a clone
+/// of the encoded-unit channel, so a failed attempt never closes the decoder's
+/// input. The returned [`PresenterSession`] is the same type the single-window
+/// path returns, so the app has one shutdown path.
+pub(crate) fn start_supervised_presenter_session(
+    config: V4SessionConfig,
+    profile: ClientProfile,
+    window: Arc<Window>,
+    decode_device: Option<nesrecon::SharedVulkanDevice>,
+    runtime: &tokio::runtime::Handle,
+    stop: Arc<AtomicBool>,
+) -> anyhow::Result<PresenterSession> {
+    crate::v4::check_presenter_picture(config.window_size, &profile)?;
+
+    let PresenterDecoder {
+        decode,
+        decode_counts,
+        encoded,
+        idr,
+    } = spawn_presenter_decoder(window.clone(), decode_device)?;
+
+    let task = runtime.spawn(supervise(
+        config,
+        profile,
+        encoded,
+        idr,
+        stop,
+        window,
+        decode_counts,
+    ));
+
+    Ok(PresenterSession {
+        decode,
+        session: V4SessionHandle::from_task(task),
+    })
+}
+
+/// Re-dial one presenter until it ends, its budget is spent, or its window
+/// stops.
+///
+/// A retryable transport end consumes one attempt; a stream assignment resets
+/// the budget, so "the connection dropped after working" is a fresh episode. A
+/// replayed-picture mismatch reconfigures the profile and re-dials without
+/// consuming that budget; it is a correction, not a failure. Every terminal end
+/// (and an exhausted budget) sets only this presenter's stop.
+async fn supervise(
+    mut config: V4SessionConfig,
+    mut profile: ClientProfile,
+    encoded: tokio::sync::mpsc::Sender<(Vec<u8>, nesrecon::VideoCodec)>,
+    mut idr: tokio::sync::mpsc::Receiver<()>,
+    stop: Arc<AtomicBool>,
+    window: Arc<Window>,
+    decode_counts: Arc<nesrecon::FrameCounts>,
+) {
+    let mut retries = 0usize;
+    let mut reprofiles = 0usize;
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let end = run_session(
+            &config,
+            profile.clone(),
+            encoded.clone(),
+            &mut idr,
+            stop.clone(),
+            window.clone(),
+            decode_counts.clone(),
+            // This presenter owns one window among siblings: a selection
+            // failure closes it, never the process.
+            false,
+        )
+        .await;
+
+        match end {
+            SessionEnd::Stopped => return,
+            SessionEnd::Reprofile { width, height } => {
+                if reprofiles >= MAX_REPROFILES {
+                    tracing::error!(
+                        width,
+                        height,
+                        "the streaming catalog kept replaying a different picture; closing this presenter"
+                    );
+                    break;
+                }
+                reprofiles += 1;
+                config.window_size = Some((width, height));
+                match checked_profile(
+                    v4_id_from_codec(config.codec),
+                    width,
+                    height,
+                    config.bitrate_kbps,
+                ) {
+                    Ok(corrected) => {
+                        tracing::info!(
+                            width,
+                            height,
+                            "re-dialing this presenter at the replayed picture"
+                        );
+                        profile = corrected;
+                    }
+                    Err(error) => {
+                        tracing::error!("presenter replay profile: {error:#}");
+                        break;
+                    }
+                }
+            }
+            SessionEnd::Retryable { assigned, reason } => {
+                if assigned {
+                    // A working stream that later dropped starts a new
+                    // episode; only an unassigned connection accumulates.
+                    retries = 0;
+                }
+                let Some(delay) = next_retry(retries) else {
+                    tracing::error!(
+                        attempts = retries + 1,
+                        reason,
+                        "presenter transport failed; retry budget spent, closing only this window"
+                    );
+                    break;
+                };
+                retries += 1;
+                tracing::warn!(
+                    attempt = retries,
+                    delay_ms = delay.as_millis() as u64,
+                    reason,
+                    "presenter transport failed; re-dialing this window"
+                );
+                tokio::time::sleep(delay).await;
+            }
+            SessionEnd::Terminal { reason } => {
+                tracing::error!(
+                    reason,
+                    "presenter ended for a reason a re-dial cannot fix; closing only this window"
+                );
+                break;
+            }
+        }
+    }
+
+    // Only this presenter's stop. `about_to_wait` closes exactly the windows
+    // whose own stop is set, so a sibling keeps its session.
+    stop.store(true, Ordering::SeqCst);
+    window.request_redraw();
 }
 
 #[cfg(test)]
@@ -94,6 +285,21 @@ mod tests {
         assert!(
             crate::v4::check_presenter_picture(Some((640, 480)), &profile).is_err(),
             "no other size can replace the planned picture"
+        );
+    }
+
+    /// Three re-dials, then the presenter's own stop. The delay sequence is
+    /// the bounded backoff the supervisor promises, and `None` is what turns an
+    /// exhausted budget into closing only this window.
+    #[test]
+    fn a_presenters_retry_budget_is_three_backed_off_redials() {
+        assert_eq!(next_retry(0), Some(Duration::from_millis(250)));
+        assert_eq!(next_retry(1), Some(Duration::from_secs(1)));
+        assert_eq!(next_retry(2), Some(Duration::from_secs(2)));
+        assert_eq!(
+            next_retry(3),
+            None,
+            "a fourth dial is refused; the presenter closes instead"
         );
     }
 }

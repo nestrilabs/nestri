@@ -364,10 +364,14 @@ fn should_retry_dial(snapshot: &CatalogSnapshot, attempt: usize) -> bool {
 }
 
 /// Choose the window the streaming connection should present.
+///
+/// The returned [`WindowInfo`] is the connection's own replay, not the earlier
+/// discovery entry: its committed picture is what a Subscribe has to name. The
+/// caller compares that picture with the profile it planned before subscribing.
 fn chosen_from_streaming_catalog(
     snapshot: &CatalogSnapshot,
     requested: Option<WindowId>,
-) -> anyhow::Result<Option<WindowId>> {
+) -> anyhow::Result<Option<WindowInfo>> {
     let entries = catalog_entries(snapshot)?;
     let chosen = choose_window(entries, requested);
     if let Some(window) = requested
@@ -379,7 +383,22 @@ fn chosen_from_streaming_catalog(
             entries.len()
         );
     }
-    Ok(chosen)
+    Ok(chosen.and_then(|window| entries.iter().find(|info| info.id == window).cloned()))
+}
+
+/// The replayed picture a presenter must re-dial at, if it differs from the
+/// profile's planned size.
+///
+/// The plan snapshot is only a statement of intent; the streaming connection's
+/// catalog replay is the authority. Returning the replayed size lets the
+/// supervisor rebuild the session config and profile before any Subscribe is
+/// sent at a stale size. `None` for an unplanned size or a matching replay.
+pub(crate) fn replay_picture_mismatch(
+    window_size: Option<(u32, u32)>,
+    info: &WindowInfo,
+) -> Option<(u32, u32)> {
+    let (width, height) = window_size?;
+    ((width, height) != (info.width, info.height)).then_some((info.width, info.height))
 }
 
 /// Report a fatal selection failure and exit the process.
@@ -958,39 +977,52 @@ pub struct PresenterSession {
     pub session: V4SessionHandle,
 }
 
-/// Build the decoder and v4 session for one window.
+impl V4SessionHandle {
+    /// Wrap an already-spawned driver task.
+    ///
+    /// A multi-window presenter runs its own supervisor around [`run_session`];
+    /// this lets it return the same handle type the single-window path uses so
+    /// shutdown is one `stop()` call either way.
+    pub(crate) fn from_task(task: tokio::task::JoinHandle<()>) -> Self {
+        Self { task }
+    }
+}
+
+/// The decoder and channels one presenter owns.
 ///
-/// `profile` is the exact profile this presenter dials. The helper never
-/// derives a fallback size: a caller that planned a window must pass that
-/// window's `presenter_profile`, and a `config.window_size` that disagrees with
-/// it is refused rather than silently preferred. The caller keeps the window
-/// and renderer; this returns only the pair that drives them. A decoded frame
-/// only ever asks the caller's window for a redraw.
+/// Split from the session driver so a supervisor can re-dial: the decoder (and
+/// its encoded-unit channel) survives a failed connection, while each attempt
+/// borrows the keyframe receiver. Explicit fields rather than a tuple so a
+/// caller cannot confuse the two channels.
+pub(crate) struct PresenterDecoder {
+    /// The decode thread fed by every session attempt.
+    pub decode: nesrecon::VideoDecodeHandle,
+    /// The decoder's own counters, read by each session attempt.
+    pub decode_counts: Arc<nesrecon::FrameCounts>,
+    /// Encoded access units. One clone per attempt; the original stays alive so
+    /// an attempt ending does not close the decoder's input.
+    pub encoded: mpsc::Sender<(Vec<u8>, VideoCodec)>,
+    /// Keyframe requests from the decoder. One attempt owns it at a time.
+    pub idr: mpsc::Receiver<()>,
+}
+
+/// Build the decoder a presented window owns, with its channels.
 ///
-/// `fatal_on_selection_error` decides what a window that vanished between the
-/// discovery and streaming catalogs does. The single-window app owns the whole
-/// process, so it exits with the reason; a multi-window presenter owns one
-/// window among siblings, so it must fail only itself by setting `stop` and
-/// returning. The process must never exit from a multi presenter.
-pub fn start_presenter_session(
-    config: V4SessionConfig,
-    profile: ClientProfile,
+/// Shared by the single-window path and the multi-window supervisor so both
+/// feed the same decode stack. A decoded frame asks the caller's window for a
+/// redraw through the decoder's waker; the caller keeps the window.
+pub(crate) fn spawn_presenter_decoder(
     window: Arc<Window>,
     decode_device: Option<nesrecon::SharedVulkanDevice>,
-    runtime: &tokio::runtime::Handle,
-    stop: Arc<AtomicBool>,
-    fatal_on_selection_error: bool,
-) -> anyhow::Result<PresenterSession> {
-    check_presenter_picture(config.window_size, &profile)?;
-
+) -> anyhow::Result<PresenterDecoder> {
     // The decoder's input is whole access units, exactly as the v2 receiver's
     // reassembler produces them. Depth 64 is the v2 path's depth against a
     // burst, not against a frame.
-    let (encoded_video_tx, encoded_video_rx) = mpsc::channel::<(Vec<u8>, VideoCodec)>(64);
-    let (idr_tx, idr_rx) = mpsc::channel::<()>(1);
+    let (encoded, encoded_rx) = mpsc::channel::<(Vec<u8>, VideoCodec)>(64);
+    let (idr_tx, idr) = mpsc::channel::<()>(1);
 
     let decode = nesrecon::spawn_video_decode(
-        encoded_video_rx,
+        encoded_rx,
         idr_tx,
         decode_device,
         // A live session keeps newest-wins: a dropped frame is the right answer
@@ -1007,15 +1039,52 @@ pub fn start_presenter_session(
             .set(Box::new(move || window.request_redraw()));
     }
 
-    // The decoder's own counters, so the session loop can report decoded frames
-    // per second rather than inferring them from what it submitted.
     let decode_counts = decode.frame_counts.clone();
-    let task = runtime.spawn(run_session(
-        config.ticket.clone(),
-        profile,
+    Ok(PresenterDecoder {
+        decode,
+        decode_counts,
+        encoded,
+        idr,
+    })
+}
+
+/// Build the decoder and v4 session for one window.
+///
+/// `profile` is the exact profile this presenter dials. The helper never
+/// derives a fallback size: a caller that planned a window must pass that
+/// window's `presenter_profile`, and a `config.window_size` that disagrees with
+/// it is refused rather than silently preferred. The caller keeps the window
+/// and renderer; this returns only the pair that drives them. A decoded frame
+/// only ever asks the caller's window for a redraw.
+///
+/// `fatal_on_selection_error` decides what a window that vanished between the
+/// discovery and streaming catalogs does. The single-window app owns the whole
+/// process, so it exits with the reason. A caller with siblings passes `false`
+/// and gets a `SessionEnd::Terminal`; the multi-window supervisor
+/// (`multi::presenter`) owns that policy and never exits the process.
+pub fn start_presenter_session(
+    config: V4SessionConfig,
+    profile: ClientProfile,
+    window: Arc<Window>,
+    decode_device: Option<nesrecon::SharedVulkanDevice>,
+    runtime: &tokio::runtime::Handle,
+    stop: Arc<AtomicBool>,
+    fatal_on_selection_error: bool,
+) -> anyhow::Result<PresenterSession> {
+    check_presenter_picture(config.window_size, &profile)?;
+
+    let PresenterDecoder {
+        decode,
+        decode_counts,
+        encoded,
+        idr,
+    } = spawn_presenter_decoder(window.clone(), decode_device)?;
+
+    let task = runtime.spawn(drive_session(
         config,
-        encoded_video_tx,
-        idr_rx,
+        profile,
+        encoded,
+        idr,
         stop,
         window,
         decode_counts,
@@ -1024,7 +1093,7 @@ pub fn start_presenter_session(
 
     Ok(PresenterSession {
         decode,
-        session: V4SessionHandle { task },
+        session: V4SessionHandle::from_task(task),
     })
 }
 
@@ -1195,30 +1264,58 @@ fn activate_window(
     reselect_at(session, catalog, profile, window)
 }
 
+/// How one [`run_session`] attempt ended.
+///
+/// The single-window driver and the multi-window supervisor both need to know
+/// whether an end is worth another dial. A missing explicit window and a host
+/// refusal are terminal; a transport/dial failure or a clean connection close
+/// is retryable; a replayed picture that disagrees with the planned one asks
+/// for a re-dial at the replayed size before any Subscribe is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionEnd {
+    /// The caller's stop flag was set: the presenter is closing, not failing.
+    Stopped,
+    /// The connection failed at the transport/dial layer. `assigned` records
+    /// whether this attempt had already been assigned a stream, which resets a
+    /// supervisor's retry budget.
+    Retryable { assigned: bool, reason: String },
+    /// The streaming catalog replayed a different committed picture.
+    Reprofile { width: u32, height: u32 },
+    /// A failure another dial cannot fix.
+    Terminal { reason: String },
+}
+
 /// Drive one v4 connection until it closes or the app stops.
 ///
 /// Control flows one way and media the other: the transport owns the wire, the
 /// session owns selection and assignment, and this loop is the only place they
 /// meet. Selection, a re-selection after a resize or close, and a decoder
 /// keyframe request are the control this slice originates.
-async fn run_session(
-    ticket: NestriTicket,
+///
+/// The attempt never sets the stop flag itself: it reports why it ended so the
+/// single-window driver can close its app and the multi-window supervisor can
+/// decide whether to re-dial. `config` is borrowed so a supervisor can correct
+/// `window_size` between attempts.
+pub(crate) async fn run_session(
+    config: &V4SessionConfig,
     profile: ClientProfile,
-    config: V4SessionConfig,
     encoded_tx: mpsc::Sender<(Vec<u8>, VideoCodec)>,
-    mut idr_rx: mpsc::Receiver<()>,
-    app_stop: Arc<AtomicBool>,
-    window: Arc<Window>,
+    idr_rx: &mut mpsc::Receiver<()>,
+    stop: Arc<AtomicBool>,
+    _window: Arc<Window>,
     decode_counts: Arc<nesrecon::FrameCounts>,
     fatal_on_selection_error: bool,
-) {
-    let (mut client, snapshot) = match dial_streaming(&ticket, profile).await {
+) -> SessionEnd {
+    if stop.load(Ordering::Relaxed) {
+        return SessionEnd::Stopped;
+    }
+    let (mut client, snapshot) = match dial_streaming(&config.ticket, profile).await {
         Ok(dialed) => dialed,
         Err(error) => {
-            tracing::error!("v4 session could not connect: {error:#}");
-            app_stop.store(true, Ordering::SeqCst);
-            window.request_redraw();
-            return;
+            return SessionEnd::Retryable {
+                assigned: false,
+                reason: format!("v4 session could not connect: {error:#}"),
+            };
         }
     };
 
@@ -1228,23 +1325,38 @@ async fn run_session(
     // connections is an error, not a silent wait for a subscribe that cannot
     // come.
     let requested = if explicit { config.window } else { None };
-    let mut selected = match chosen_from_streaming_catalog(&snapshot, requested) {
+    let chosen = match chosen_from_streaming_catalog(&snapshot, requested) {
         Ok(selected) => selected,
         Err(error) => {
             if fatal_on_selection_error {
                 exit_selection_error(error);
             }
             // One presenter among siblings: this window cannot be presented,
-            // but the process and the other windows must live. Setting this
-            // presenter's own stop is what makes `about_to_wait` close it.
-            tracing::error!(
-                "v4 window selection failed for this presenter; closing only this window: {error:#}"
-            );
-            app_stop.store(true, Ordering::SeqCst);
-            window.request_redraw();
-            return;
+            // but the process and the other windows must live. The supervisor
+            // turns this terminal end into this presenter's own stop.
+            return SessionEnd::Terminal {
+                reason: format!("v4 window selection failed: {error:#}"),
+            };
         }
     };
+
+    // The replay, not the plan snapshot, names the picture this connection is
+    // about to subscribe at. Re-dial rather than subscribe at a stale size.
+    if let Some(info) = &chosen
+        && let Some((width, height)) = replay_picture_mismatch(config.window_size, info)
+    {
+        tracing::info!(
+            window = info.id,
+            width,
+            height,
+            planned_width = config.window_size.map(|size| size.0),
+            planned_height = config.window_size.map(|size| size.1),
+            "the streaming catalog replayed a different picture; re-dialing at that size"
+        );
+        return SessionEnd::Reprofile { width, height };
+    }
+
+    let mut selected = chosen.as_ref().map(|info| info.id);
 
     // Selection is intent, not a round trip: the streaming catalog has already
     // been read, so the core emits the subscribe immediately. Log success only
@@ -1252,21 +1364,19 @@ async fn run_session(
     match selected {
         Some(selected_window) => {
             if let Err(error) = select_window(&mut client, selected_window).await {
-                tracing::error!("v4 subscribe: {error:#}");
-                app_stop.store(true, Ordering::SeqCst);
-                window.request_redraw();
-                return;
+                return SessionEnd::Retryable {
+                    assigned: false,
+                    reason: format!("v4 subscribe: {error:#}"),
+                };
             }
             if client.session.subscription(selected_window).is_some() {
                 tracing::info!(window = selected_window, "v4 window selected");
             } else {
-                tracing::error!(
-                    window = selected_window,
-                    "the streaming catalog has the window but no Subscribe was emitted"
-                );
-                app_stop.store(true, Ordering::SeqCst);
-                window.request_redraw();
-                return;
+                return SessionEnd::Terminal {
+                    reason: format!(
+                        "the streaming catalog has window {selected_window} but no Subscribe was emitted"
+                    ),
+                };
             }
         }
         None => tracing::warn!(
@@ -1274,13 +1384,9 @@ async fn run_session(
         ),
     }
     if let Some(message) = notice_refusal(&mut client.session, selected) {
-        tracing::error!(
-            message = %message,
-            "the v4 host refused the subscription; closing the window"
-        );
-        app_stop.store(true, Ordering::SeqCst);
-        window.request_redraw();
-        return;
+        return SessionEnd::Terminal {
+            reason: format!("the v4 host refused the subscription: {message}"),
+        };
     }
 
     // A refusal is consumed once by `notice_refusal`; a later poll with no new
@@ -1302,13 +1408,17 @@ async fn run_session(
 
     let mut assembler = FrameAssembler::default();
     let mut announced_stream: Option<StreamId> = None;
+    // Whether this attempt was ever assigned a stream. A supervisor resets its
+    // retry budget once frames have arrived; a connection that dies before any
+    // assignment is still inside the same failure episode.
+    let mut assigned = false;
     // Warn once per stream, not once per datagram.
     let mut fec_shaped_streams: HashSet<StreamId> = HashSet::new();
     let mut skipped_streams: HashSet<StreamId> = HashSet::new();
 
-    'session: loop {
-        if app_stop.load(Ordering::Relaxed) {
-            return;
+    let end = 'session: loop {
+        if stop.load(Ordering::Relaxed) {
+            break 'session SessionEnd::Stopped;
         }
         tokio::select! {
             _ = status_tick.tick() => {
@@ -1317,7 +1427,9 @@ async fn run_session(
                         message = %message,
                         "the v4 host refused the window; closing"
                     );
-                    break 'session;
+                    break 'session SessionEnd::Terminal {
+                        reason: format!("the v4 host refused the window: {message}"),
+                    };
                 }
             }
             _ = counters_tick.tick() => {
@@ -1325,8 +1437,9 @@ async fn run_session(
             }
             idr = idr_rx.recv() => {
                 if idr.is_none() {
-                    tracing::info!("the v4 decoder is gone; ending the session");
-                    break 'session;
+                    break 'session SessionEnd::Terminal {
+                        reason: "the v4 decoder is gone".to_owned(),
+                    };
                 }
                 let stream = selected
                     .and_then(|window| client.session.subscription(window))
@@ -1335,15 +1448,19 @@ async fn run_session(
                     && let Some(output) = keyframe_request(selected_window, stream)
                     && let Err(error) = client.send(vec![output]).await
                 {
-                    tracing::warn!("v4 keyframe request: {error:#}");
-                    break 'session;
+                    break 'session SessionEnd::Retryable {
+                        assigned,
+                        reason: format!("v4 keyframe request: {error:#}"),
+                    };
                 }
                 if let Some(message) = notice_refusal(&mut client.session, selected) {
                     tracing::error!(
                         message = %message,
                         "the v4 host refused the window; closing"
                     );
-                    break 'session;
+                    break 'session SessionEnd::Terminal {
+                        reason: format!("the v4 host refused the window: {message}"),
+                    };
                 }
             }
             event = client.next() => {
@@ -1352,7 +1469,9 @@ async fn run_session(
                         message = %message,
                         "the v4 host refused the window; closing"
                     );
-                    break 'session;
+                    break 'session SessionEnd::Terminal {
+                        reason: format!("the v4 host refused the window: {message}"),
+                    };
                 }
                 match event {
                     Ok(V4Event::Frame { stream, header, data, extensions, .. }) => {
@@ -1398,6 +1517,7 @@ async fn run_session(
                         };
                         if announced_stream != Some(stream) {
                             announced_stream = Some(stream);
+                            assigned = true;
                             tracing::info!(
                                 stream,
                                 codec = codec_name(codec),
@@ -1411,8 +1531,9 @@ async fn run_session(
                                 // is behind, and the next frame is fresher.
                                 Err(mpsc::error::TrySendError::Full(_)) => counters.refused += 1,
                                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                                    tracing::info!("the v4 decoder is gone; ending the session");
-                                    break 'session;
+                                    break 'session SessionEnd::Terminal {
+                                        reason: "the v4 decoder is gone".to_owned(),
+                                    };
                                 }
                             }
                         }
@@ -1439,8 +1560,10 @@ async fn run_session(
                                 ) {
                                     Ok(outputs) => {
                                         if let Err(error) = client.send(outputs).await {
-                                            tracing::error!("v4 resize subscribe: {error:#}");
-                                            break 'session;
+                                            break 'session SessionEnd::Retryable {
+                                                assigned,
+                                                reason: format!("v4 resize subscribe: {error:#}"),
+                                            };
                                         }
                                         tracing::info!(
                                             window = info.id,
@@ -1456,8 +1579,9 @@ async fn run_session(
                                         );
                                     }
                                     Err(error) => {
-                                        tracing::error!("v4 resize: {error:#}");
-                                        break 'session;
+                                        break 'session SessionEnd::Terminal {
+                                            reason: format!("v4 resize: {error:#}"),
+                                        };
                                     }
                                 }
                             } else {
@@ -1472,8 +1596,10 @@ async fn run_session(
                                         "the selected window's metadata changed; nothing to re-subscribe"
                                     );
                                 } else if let Err(error) = client.send(outputs).await {
-                                    tracing::error!("v4 re-subscribe: {error:#}");
-                                    break 'session;
+                                    break 'session SessionEnd::Retryable {
+                                        assigned,
+                                        reason: format!("v4 re-subscribe: {error:#}"),
+                                    };
                                 } else {
                                     tracing::info!(
                                         window = info.id,
@@ -1490,14 +1616,18 @@ async fn run_session(
                         ControlMessage::WindowClosed(id) if selected == Some(id) => {
                             tracing::warn!(window = id, "the selected window closed");
                             if explicit {
-                                break 'session;
+                                break 'session SessionEnd::Terminal {
+                                    reason: format!("the explicitly selected window {id} closed"),
+                                };
                             }
                             let outputs = client.session.deselect(id);
                             if !outputs.is_empty()
                                 && let Err(error) = client.send(outputs).await
                             {
-                                tracing::error!("v4 unsubscribe: {error:#}");
-                                break 'session;
+                                break 'session SessionEnd::Retryable {
+                                    assigned,
+                                    reason: format!("v4 unsubscribe: {error:#}"),
+                                };
                             }
                             selected = None;
                             tracing::warn!(
@@ -1514,8 +1644,10 @@ async fn run_session(
                             match activate_window(&mut client.session, &catalog, &config, info.id) {
                                 Ok(outputs) => {
                                     if let Err(error) = client.send(outputs).await {
-                                        tracing::error!("v4 reopen subscribe: {error:#}");
-                                        break 'session;
+                                        break 'session SessionEnd::Retryable {
+                                            assigned,
+                                            reason: format!("v4 reopen subscribe: {error:#}"),
+                                        };
                                     }
                                     tracing::info!(
                                         window = info.id,
@@ -1531,8 +1663,9 @@ async fn run_session(
                                     );
                                 }
                                 Err(error) => {
-                                    tracing::error!("v4 reopen: {error:#}");
-                                    break 'session;
+                                    break 'session SessionEnd::Terminal {
+                                        reason: format!("v4 reopen: {error:#}"),
+                                    };
                                 }
                             }
                         }
@@ -1554,8 +1687,10 @@ async fn run_session(
                             match activate_window(&mut client.session, &catalog, &config, primary) {
                                 Ok(outputs) => {
                                     if let Err(error) = client.send(outputs).await {
-                                        tracing::error!("v4 primary subscribe: {error:#}");
-                                        break 'session;
+                                        break 'session SessionEnd::Retryable {
+                                            assigned,
+                                            reason: format!("v4 primary subscribe: {error:#}"),
+                                        };
                                     }
                                     selected = Some(primary);
                                     tracing::info!(
@@ -1570,8 +1705,9 @@ async fn run_session(
                                     );
                                 }
                                 Err(error) => {
-                                    tracing::error!("v4 primary selection: {error:#}");
-                                    break 'session;
+                                    break 'session SessionEnd::Terminal {
+                                        reason: format!("v4 primary selection: {error:#}"),
+                                    };
                                 }
                             }
                         }
@@ -1592,8 +1728,10 @@ async fn run_session(
                             match activate_window(&mut client.session, &catalog, &config, next) {
                                 Ok(outputs) => {
                                     if let Err(error) = client.send(outputs).await {
-                                        tracing::error!("v4 primary subscribe: {error:#}");
-                                        break 'session;
+                                        break 'session SessionEnd::Retryable {
+                                            assigned,
+                                            reason: format!("v4 primary subscribe: {error:#}"),
+                                        };
                                     }
                                     selected = Some(next);
                                     tracing::info!(
@@ -1608,8 +1746,9 @@ async fn run_session(
                                     );
                                 }
                                 Err(error) => {
-                                    tracing::error!("v4 primary selection: {error:#}");
-                                    break 'session;
+                                    break 'session SessionEnd::Terminal {
+                                        reason: format!("v4 primary selection: {error:#}"),
+                                    };
                                 }
                             }
                         }
@@ -1623,32 +1762,103 @@ async fn run_session(
                     // old status poll did; a fatal one closes it.
                     Ok(V4Event::Refused(status)) => {
                         if let Some(message) = apply_refusal(&mut client.session, status, selected) {
-                            tracing::error!(
-                                message = %message,
-                                "the v4 host refused the window; closing"
-                            );
-                            break 'session;
+                            break 'session SessionEnd::Terminal {
+                                reason: format!("the v4 host refused the window: {message}"),
+                            };
                         }
                     }
                     // 2B has no audio; a datagram for it is not this slice's.
                     Ok(V4Event::Audio { .. }) => {}
                     Ok(V4Event::Closed) => {
-                        tracing::info!("the v4 session closed by the host");
-                        break 'session;
+                        break 'session SessionEnd::Retryable {
+                            assigned,
+                            reason: "the v4 host closed the session".to_owned(),
+                        };
                     }
                     Err(error) => {
-                        tracing::error!("v4 session: {error:#}");
-                        break 'session;
+                        break 'session SessionEnd::Retryable {
+                            assigned,
+                            reason: format!("v4 session: {error:#}"),
+                        };
                     }
                 }
             }
         }
-    }
+    };
 
-    // A clean end (host closed, or the decoder went away) closes the window the
-    // same way the stop signal does; the idle redraw notices within a frame
-    // floor.
-    app_stop.store(true, Ordering::SeqCst);
+    end
+}
+
+/// Drive one presenter's attempts for the single-window path.
+///
+/// The single-window app owns the process, so a transport failure still ends
+/// the run; what this loop adds is the replayed-picture correction: a session
+/// that finds a different committed size re-dials once at that size instead of
+/// subscribing at the planned one. Retrying a dropped transport is the
+/// multi-window supervisor's job (`multi::presenter`), because only a presenter
+/// with siblings has somewhere to fail to.
+async fn drive_session(
+    mut config: V4SessionConfig,
+    mut profile: ClientProfile,
+    encoded: mpsc::Sender<(Vec<u8>, VideoCodec)>,
+    mut idr: mpsc::Receiver<()>,
+    stop: Arc<AtomicBool>,
+    window: Arc<Window>,
+    decode_counts: Arc<nesrecon::FrameCounts>,
+    fatal_on_selection_error: bool,
+) {
+    let mut reprofiles = 0usize;
+    loop {
+        let end = run_session(
+            &config,
+            profile.clone(),
+            encoded.clone(),
+            &mut idr,
+            stop.clone(),
+            window.clone(),
+            decode_counts.clone(),
+            fatal_on_selection_error,
+        )
+        .await;
+        match end {
+            SessionEnd::Stopped => return,
+            SessionEnd::Reprofile { width, height } if reprofiles < DIAL_ATTEMPTS => {
+                reprofiles += 1;
+                config.window_size = Some((width, height));
+                match profile_at(&config, width, height) {
+                    Ok(corrected) => {
+                        tracing::info!(
+                            width,
+                            height,
+                            "re-dialing the v4 session at the replayed picture"
+                        );
+                        profile = corrected;
+                    }
+                    Err(error) => {
+                        tracing::error!("v4 replay profile: {error:#}");
+                        break;
+                    }
+                }
+            }
+            SessionEnd::Reprofile { width, height } => {
+                tracing::error!(
+                    width,
+                    height,
+                    "the streaming catalog kept replaying a different picture; giving up"
+                );
+                break;
+            }
+            SessionEnd::Retryable { reason, .. } => {
+                tracing::error!("v4 session ended: {reason}");
+                break;
+            }
+            SessionEnd::Terminal { reason } => {
+                tracing::error!("v4 session ended: {reason}");
+                break;
+            }
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
     window.request_redraw();
 }
 
@@ -2089,7 +2299,31 @@ mod tests {
         );
         assert_eq!(
             chosen_from_streaming_catalog(&snapshot, Some(10)).expect("the id is present"),
-            Some(10)
+            Some(catalog_window(10, true)),
+            "the selection carries the streaming replay, not only an id"
+        );
+    }
+
+    /// The streaming replay's committed picture is what the presenter must
+    /// subscribe at. A mismatch with the planned size is a re-dial signal; a
+    /// matching replay (or no planned size) is not.
+    #[test]
+    fn a_replayed_picture_is_the_authority_for_the_presenter_profile() {
+        let replay = catalog_window(10, true);
+        assert_eq!(
+            replay_picture_mismatch(Some((1280, 720)), &replay),
+            None,
+            "a matching plan keeps the session"
+        );
+        assert_eq!(
+            replay_picture_mismatch(Some((1920, 1080)), &replay),
+            Some((replay.width, replay.height)),
+            "a stale planned size asks for a re-dial at the replayed one"
+        );
+        assert_eq!(
+            replay_picture_mismatch(None, &replay),
+            None,
+            "no planned size means the single-window default path"
         );
     }
 

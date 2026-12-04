@@ -207,6 +207,38 @@ fn available_windows(catalog: &[WindowInfo]) -> String {
     }
 }
 
+/// Refuse the single-window measurement flags the multi-window path cannot
+/// apply.
+///
+/// Each `Reconstructor` in the multi path is built with its own surface and no
+/// chain/colour/output settings, so accepting these would silently present
+/// defaults while the run looked configured. They are startup errors, the same
+/// way `--depth`, `--chroma` and `--dump-frames` are for `--v4`.
+fn refuse_multi_measurement_flags(args: &Args) -> Result<()> {
+    if args.output_size.is_some() {
+        bail!(
+            "--output-size is a single-window measurement flag and is not supported with --all/--windows"
+        );
+    }
+    if args.colour_space != "sdr" {
+        bail!(
+            "--colour-space {} is not supported with --all/--windows: the multi path presents SDR",
+            args.colour_space
+        );
+    }
+    if args.passes.is_some() {
+        bail!(
+            "--passes is a single-window reconstruction flag and is not supported with --all/--windows"
+        );
+    }
+    if !args.pass_param.is_empty() {
+        bail!(
+            "--pass-param is a single-window reconstruction flag and is not supported with --all/--windows"
+        );
+    }
+    Ok(())
+}
+
 /// Choose the presentation from the CLI selection and the settled catalog.
 ///
 /// Pure: it reads `args` and `catalog` and returns either the choice or the
@@ -220,6 +252,7 @@ fn presentation(args: &Args, catalog: &[WindowInfo]) -> Result<V4Presentation> {
     }
 
     if args.all || args.windows.is_some() {
+        refuse_multi_measurement_flags(args)?;
         let requested = args.windows.as_deref().unwrap_or(&[]);
         let plan = plan_windows(catalog, requested, args.all).map_err(|error| {
             anyhow::anyhow!(
@@ -774,6 +807,56 @@ mod tests {
             error.to_string().contains("catalog is empty"),
             "the refusal names the empty catalog: {error}"
         );
+    }
+
+    /// The multi path builds its own renderers and cannot apply the
+    /// single-window measurement flags. Accepting one would silently present
+    /// defaults, so each is a typed startup refusal before any presenter.
+    #[test]
+    fn the_multi_path_refuses_single_window_measurement_flags() {
+        let cases: &[&[&str]] = &[
+            &["nesvideo", "--v4", "--all", "--output-size", "1920x1080"],
+            &["nesvideo", "--v4", "--all", "--colour-space", "hdr"],
+            &["nesvideo", "--v4", "--all", "--passes", "deblock,easu"],
+            &[
+                "nesvideo",
+                "--v4",
+                "--all",
+                "--pass-param",
+                "cas.sharpness=0.4",
+            ],
+            &[
+                "nesvideo",
+                "--v4",
+                "--windows",
+                "1,2",
+                "--output-size",
+                "1280x720",
+            ],
+        ];
+
+        for argv in cases {
+            let args = parsed(argv);
+            let error = presentation(&args, &catalog())
+                .expect_err("the multi path cannot apply a measurement flag");
+            assert!(
+                error.to_string().contains("--all/--windows"),
+                "the refusal names the multi path: {error}"
+            );
+        }
+
+        // SDR is the multi path's own colour space; naming it explicitly is
+        // not a refusal. The single-window path keeps these flags.
+        let explicit_sdr = parsed(&["nesvideo", "--v4", "--all", "--colour-space", "sdr"]);
+        assert!(matches!(
+            presentation(&explicit_sdr, &catalog()),
+            Ok(V4Presentation::Multi(_))
+        ));
+        let single = parsed(&["nesvideo", "--v4", "--output-size", "1920x1080"]);
+        assert!(matches!(
+            presentation(&single, &catalog()),
+            Ok(V4Presentation::Single(Some(2)))
+        ));
     }
 
     /// `--windows`, `--all`, `--window` and `--list-windows` name one
