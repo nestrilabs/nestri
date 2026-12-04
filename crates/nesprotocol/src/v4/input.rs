@@ -256,19 +256,36 @@ pub const INPUT_REJECT_STALE_LEASE: u16 = 3;
 /// `InputRejected`: the window no longer exists.
 pub const INPUT_REJECT_WINDOW_GONE: u16 = 4;
 
+// ── Control-request rejection reasons ───────────────────────────
+
+/// `ControlRejected`: another request is already pending on the window.
+pub const CONTROL_REJECT_BUSY: u16 = 1;
+/// `ControlRejected`: the controller declined the handoff.
+pub const CONTROL_REJECT_DECLINED: u16 = 2;
+/// `ControlRejected`: the sender is not the window's controller.
+pub const CONTROL_REJECT_NOT_CONTROLLER: u16 = 3;
+/// `ControlRejected`: the request named a lease that has been superseded.
+pub const CONTROL_REJECT_STALE: u16 = 4;
+/// `ControlRejected`: the request waited too long for an answer.
+pub const CONTROL_REJECT_TIMEOUT: u16 = 5;
+/// `ControlRejected`: the controller still holds a pointer button, so a
+/// handoff would steal a drag.
+pub const CONTROL_REJECT_DRAG_HELD: u16 = 6;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::v4::WireError;
     use crate::v4::control::{
         ControlMessage, DecodedControl, KIND_CONTROL_DECISION, KIND_CONTROL_GRANTED,
-        KIND_CONTROL_RELEASED, KIND_CONTROL_REQUEST, KIND_CONTROL_REQUESTED, KIND_INPUT_HELLO,
-        KIND_INPUT_REJECTED, KIND_KEY_INPUT, KIND_POINTER_INPUT, TAG_CONTROL_LEASE,
-        TAG_CONTROLLER_LABEL, TAG_DECISION_ACCEPT, TAG_INPUT_ACTION, TAG_INPUT_CAPABILITIES,
-        TAG_INPUT_CLIENT_LAYOUT, TAG_INPUT_MODE, TAG_INPUT_MODIFIERS, TAG_KEY_SYMBOL, TAG_KEY_TEXT,
-        TAG_KEY_USAGE, TAG_MESSAGE_WINDOW, TAG_POINTER_AMOUNT, TAG_POINTER_BUTTON,
-        TAG_POINTER_KIND, TAG_POINTER_X, TAG_POINTER_Y, TAG_REJECT_REASON, TAG_RELEASE_REASON,
-        TAG_REQUEST_ID, TAG_REQUESTER_LABEL, decode_control_message, encode_control_message,
+        KIND_CONTROL_REJECTED, KIND_CONTROL_RELEASED, KIND_CONTROL_REQUEST, KIND_CONTROL_REQUESTED,
+        KIND_INPUT_HELLO, KIND_INPUT_REJECTED, KIND_KEY_INPUT, KIND_POINTER_INPUT,
+        TAG_CONTROL_LEASE, TAG_CONTROLLER_LABEL, TAG_DECISION_ACCEPT, TAG_INPUT_ACTION,
+        TAG_INPUT_CAPABILITIES, TAG_INPUT_CLIENT_LAYOUT, TAG_INPUT_MODE, TAG_INPUT_MODIFIERS,
+        TAG_KEY_SYMBOL, TAG_KEY_TEXT, TAG_KEY_USAGE, TAG_MESSAGE_WINDOW, TAG_POINTER_AMOUNT,
+        TAG_POINTER_BUTTON, TAG_POINTER_KIND, TAG_POINTER_X, TAG_POINTER_Y, TAG_REJECT_REASON,
+        TAG_RELEASE_REASON, TAG_REQUEST_ID, TAG_REQUEST_REJECT_REASON, TAG_REQUESTER_LABEL,
+        decode_control_message, encode_control_message,
     };
     use crate::v4::wire::{Envelope, MAX_CONTROL_BODY, put_tlv, read_tlvs};
 
@@ -789,6 +806,35 @@ mod tests {
             );
         }
 
+        // A request's refusal names the window, the host-assigned request id
+        // and why. Every reason is distinct and survives the wire.
+        for (reason, code) in [
+            (CONTROL_REJECT_BUSY, 1u16),
+            (CONTROL_REJECT_DECLINED, 2),
+            (CONTROL_REJECT_NOT_CONTROLLER, 3),
+            (CONTROL_REJECT_STALE, 4),
+            (CONTROL_REJECT_TIMEOUT, 5),
+            (CONTROL_REJECT_DRAG_HELD, 6),
+        ] {
+            assert_eq!(reason, code);
+            let rejected = ControlMessage::ControlRejected {
+                window: 7,
+                request_id: 0x0102_0304_0506_0708,
+                reason,
+            };
+            assert_eq!(rejected.kind(), KIND_CONTROL_REJECTED);
+            assert_eq!(KIND_CONTROL_REJECTED, 0x0116);
+            assert_eq!(round_trip(&rejected), rejected);
+            assert_eq!(
+                value(&rejected, TAG_REQUEST_ID),
+                Some(0x0102_0304_0506_0708u64.to_le_bytes().to_vec())
+            );
+            assert_eq!(
+                value(&rejected, TAG_REQUEST_REJECT_REASON),
+                Some(reason.to_le_bytes().to_vec())
+            );
+        }
+
         // A reason this build does not name still travels: a later reason is
         // not a decode failure.
         let unknown = ControlMessage::InputRejected {
@@ -817,6 +863,11 @@ mod tests {
             ControlMessage::InputRejected {
                 window: 0,
                 reason: INPUT_REJECT_NOT_CONTROLLER,
+            },
+            ControlMessage::ControlRejected {
+                window: 0,
+                request_id: 1,
+                reason: CONTROL_REJECT_BUSY,
             },
         ] {
             assert_eq!(
@@ -861,7 +912,7 @@ mod tests {
         assert_eq!(round_trip(&bare), bare);
         assert_eq!(value(&bare, TAG_CONTROLLER_LABEL), None);
 
-        // The nine kinds are consecutive and leave 0x0116 free for cursor
+        // The ten kinds are consecutive and leave 0x0117 free for cursor
         // presence.
         let kinds = [
             KIND_INPUT_HELLO,
@@ -873,21 +924,72 @@ mod tests {
             KIND_KEY_INPUT,
             KIND_POINTER_INPUT,
             KIND_INPUT_REJECTED,
+            KIND_CONTROL_REJECTED,
         ];
         for (offset, kind) in kinds.into_iter().enumerate() {
             assert_eq!(kind, 0x010D + offset as u16);
         }
         let envelope = Envelope {
-            kind: 0x0116,
+            kind: 0x0117,
             flags: 0,
             body: Vec::new(),
         };
         assert_eq!(
             decode_control_message(&envelope),
             Ok(DecodedControl::Unknown {
-                kind: 0x0116,
+                kind: 0x0117,
                 flags: 0,
             })
+        );
+    }
+
+    #[test]
+    fn a_request_rejection_carries_its_request_id_and_reason() {
+        let rejected = ControlMessage::ControlRejected {
+            window: 9,
+            request_id: 0x0102_0304_0506_0708,
+            reason: CONTROL_REJECT_DRAG_HELD,
+        };
+        assert_eq!(rejected.kind(), KIND_CONTROL_REJECTED);
+        assert_eq!(KIND_CONTROL_REJECTED, 0x0116);
+        assert_eq!(round_trip(&rejected), rejected);
+        assert_eq!(
+            value(&rejected, TAG_MESSAGE_WINDOW),
+            Some(9u64.to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            value(&rejected, TAG_REQUEST_ID),
+            Some(0x0102_0304_0506_0708u64.to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            value(&rejected, TAG_REQUEST_REJECT_REASON),
+            Some(CONTROL_REJECT_DRAG_HELD.to_le_bytes().to_vec())
+        );
+
+        // Window 0 names no window, on encode and on decode.
+        assert_eq!(
+            encode_control_message(&ControlMessage::ControlRejected {
+                window: 0,
+                request_id: 1,
+                reason: CONTROL_REJECT_BUSY,
+            }),
+            Err(WireError::ZeroWindowId)
+        );
+        let envelope = Envelope {
+            kind: KIND_CONTROL_REJECTED,
+            flags: 0,
+            body: body_of(&[
+                (TAG_MESSAGE_WINDOW, &0u64.to_le_bytes()),
+                (TAG_REQUEST_ID, &1u64.to_le_bytes()),
+                (
+                    TAG_REQUEST_REJECT_REASON,
+                    &CONTROL_REJECT_BUSY.to_le_bytes(),
+                ),
+            ]),
+        };
+        assert_eq!(
+            decode_control_message(&envelope),
+            Err(WireError::ZeroWindowId)
         );
     }
 
@@ -938,6 +1040,11 @@ mod tests {
             ControlMessage::InputRejected {
                 window: 7,
                 reason: INPUT_REJECT_NO_LEASE,
+            },
+            ControlMessage::ControlRejected {
+                window: 7,
+                request_id: 1,
+                reason: CONTROL_REJECT_TIMEOUT,
             },
         ];
 

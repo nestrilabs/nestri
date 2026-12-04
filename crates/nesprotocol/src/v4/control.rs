@@ -84,6 +84,7 @@
 //! 0x0294  ControlReleased::reason (u16)
 //! 0x0295  InputRejected::reason (u16)
 //! 0x0296  ControlDecision::accept (flag)
+//! 0x0297  ControlRejected::reason (u16)
 //! ```
 //!
 //! [`ClientProfile`] is **fixed-layout**: the value of `0x0264` / `0x027B` is
@@ -183,6 +184,8 @@ pub const KIND_KEY_INPUT: u16 = 0x0113;
 pub const KIND_POINTER_INPUT: u16 = 0x0114;
 /// `InputRejected`: the host refused input and names why.
 pub const KIND_INPUT_REJECTED: u16 = 0x0115;
+/// `ControlRejected`: the host refused a lease request and names why.
+pub const KIND_CONTROL_REJECTED: u16 = 0x0116;
 
 // ── General control fields, 0x0262..=0x7FFF ─────────────────────
 
@@ -304,6 +307,8 @@ pub const TAG_RELEASE_REASON: u16 = 0x0294;
 pub const TAG_REJECT_REASON: u16 = 0x0295;
 /// Tag for a control decision's verdict (flag: 1 accept, 0 decline).
 pub const TAG_DECISION_ACCEPT: u16 = 0x0296;
+/// Tag for a control rejection's reason (`u16`).
+pub const TAG_REQUEST_REJECT_REASON: u16 = 0x0297;
 
 // ── Audio layout capabilities ───────────────────────────────────
 
@@ -682,6 +687,21 @@ pub enum ControlMessage {
         /// and its siblings.
         reason: u16,
     },
+    /// The host refused a viewer's request for a window's lease.
+    ///
+    /// A request is answered even when the answer is no: silence would leave
+    /// the viewer unable to tell a busy window from a lost connection. The
+    /// `request_id` is the host-assigned id from the `ControlRequested` or the
+    /// request's own id, echoed so the viewer can correlate it.
+    ControlRejected {
+        /// The window the refused request was for.
+        window: WindowId,
+        /// The id the host assigned to the request.
+        request_id: u64,
+        /// Why: one of [`CONTROL_REJECT_BUSY`](super::input::CONTROL_REJECT_BUSY)
+        /// and its siblings.
+        reason: u16,
+    },
 }
 
 impl ControlMessage {
@@ -710,6 +730,7 @@ impl ControlMessage {
             Self::KeyInput(_) => KIND_KEY_INPUT,
             Self::PointerInput(_) => KIND_POINTER_INPUT,
             Self::InputRejected { .. } => KIND_INPUT_REJECTED,
+            Self::ControlRejected { .. } => KIND_CONTROL_REJECTED,
         }
     }
 
@@ -895,6 +916,11 @@ pub fn decode_control_message(envelope: &Envelope) -> Result<DecodedControl, Wir
             window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
             reason: u16_field(&tlvs, TAG_REJECT_REASON, "reason")?,
         },
+        KIND_CONTROL_REJECTED => ControlMessage::ControlRejected {
+            window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
+            request_id: u64_field(&tlvs, TAG_REQUEST_ID, "request_id")?,
+            reason: u16_field(&tlvs, TAG_REQUEST_REJECT_REASON, "reason")?,
+        },
         kind => {
             return Ok(DecodedControl::Unknown {
                 kind,
@@ -1061,6 +1087,16 @@ fn message_body(message: &ControlMessage) -> Result<Vec<u8>, WireError> {
             check_window_id(*window)?;
             put_tlv(&mut body, TAG_MESSAGE_WINDOW, &window.to_le_bytes());
             put_tlv(&mut body, TAG_REJECT_REASON, &reason.to_le_bytes());
+        }
+        ControlMessage::ControlRejected {
+            window,
+            request_id,
+            reason,
+        } => {
+            check_window_id(*window)?;
+            put_tlv(&mut body, TAG_MESSAGE_WINDOW, &window.to_le_bytes());
+            put_tlv(&mut body, TAG_REQUEST_ID, &request_id.to_le_bytes());
+            put_tlv(&mut body, TAG_REQUEST_REJECT_REASON, &reason.to_le_bytes());
         }
     }
     Ok(body)
@@ -1512,8 +1548,8 @@ mod tests {
     use crate::v4::fec::{FEC_SCHEME_RS, FecParams};
     use crate::v4::ids::{StreamId, WIRE_VERSION, WindowId};
     use crate::v4::input::{
-        CONTROL_RELEASE_DISCONNECT, INPUT_REJECT_STALE_LEASE, InputMode, KeyAction, KeyInput,
-        PointerInput, PointerKind,
+        CONTROL_REJECT_BUSY, CONTROL_RELEASE_DISCONNECT, INPUT_REJECT_STALE_LEASE, InputMode,
+        KeyAction, KeyInput, PointerInput, PointerKind,
     };
     use crate::v4::media::{StreamDescriptor, VideoStreamDescriptor};
     use crate::v4::report::{PathKind, ReceiverReport, StreamSample};
@@ -1755,6 +1791,11 @@ mod tests {
                 window: 7,
                 reason: INPUT_REJECT_STALE_LEASE,
             },
+            ControlMessage::ControlRejected {
+                window: 7,
+                request_id: 1,
+                reason: CONTROL_REJECT_BUSY,
+            },
         ]
     }
 
@@ -1791,7 +1832,7 @@ mod tests {
     #[test]
     fn every_control_message_round_trips() {
         let messages = every_message();
-        assert_eq!(messages.len(), 24, "one of every variant and branch");
+        assert_eq!(messages.len(), 25, "one of every variant and branch");
 
         for message in &messages {
             let envelope = encoded(message);

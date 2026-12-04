@@ -689,6 +689,7 @@ impl ClientSession {
             // statement, on the ordered control stream, that the lease ended.
             message @ (ControlMessage::ControlRequested { .. }
             | ControlMessage::ControlGranted { .. }
+            | ControlMessage::ControlRejected { .. }
             | ControlMessage::InputRejected { .. }) => control = Some(message),
             message @ ControlMessage::ControlReleased { window, .. } => {
                 self.input_leases.remove(&window);
