@@ -1019,8 +1019,71 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         client: ClientId,
         message: &ControlMessage,
     ) -> Option<Vec<V4Output>> {
+        let lease_message = matches!(
+            message,
+            ControlMessage::ControlRequest { .. }
+                | ControlMessage::ControlDecision { .. }
+                | ControlMessage::ControlReleased { .. }
+        );
+        let input_message = matches!(
+            message,
+            ControlMessage::KeyInput(_) | ControlMessage::PointerInput(_)
+        );
+        if !lease_message && !input_message {
+            return None;
+        }
+        // A lease is a statement about a session, and input is only meaningful
+        // under one. Before Hello the host has no profile to hold a session to,
+        // so a lease is refused and input is dropped without touching the
+        // table. The session layer's `HANDSHAKE_REQUIRED` has the same meaning
+        // for a subscription.
+        if !self.host.handshake_accepted(client) {
+            if input_message {
+                tracing::debug!(
+                    %client,
+                    "dropping input from a connection that has not completed its handshake"
+                );
+                return Some(Vec::new());
+            }
+            tracing::debug!(%client, "refusing a lease message before the handshake");
+            return Some(
+                encode_output(HostOutput::Control {
+                    client,
+                    message: ControlMessage::Error {
+                        code: errors::HANDSHAKE_REQUIRED,
+                        message: "a lease requires a completed handshake".to_owned(),
+                    },
+                })
+                .into_iter()
+                .collect(),
+            );
+        }
         match message {
             ControlMessage::ControlRequest { window } => {
+                // A lease on an id the catalog does not hold can never route
+                // input: nescope has no surface to focus. Answer with the same
+                // code a subscription uses, and create no per-window state so a
+                // client retrying a bad id cannot grow the table.
+                if self.host.window(*window).is_none() {
+                    tracing::warn!(
+                        %client,
+                        window,
+                        "refusing a lease request for a window the catalog does not hold"
+                    );
+                    return Some(
+                        encode_output(HostOutput::Control {
+                            client,
+                            message: ControlMessage::Error {
+                                code: errors::UNKNOWN_WINDOW,
+                                message: format!(
+                                    "control request names window {window}, which the catalog does not hold"
+                                ),
+                            },
+                        })
+                        .into_iter()
+                        .collect(),
+                    );
+                }
                 let request_id = self.next_request_id();
                 let outcomes = self.input_leases.apply(LeaseEvent::Request {
                     window: *window,
@@ -1038,6 +1101,18 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 Some(self.apply_lease_outcomes(Some(client), None, *request_id, outcomes))
             }
             ControlMessage::ControlReleased { window, .. } => {
+                // Only the window's controller may release it. A viewer's
+                // release is not a request refusal: there is no request id to
+                // name, and answering with one would invent a message the
+                // client cannot correlate.
+                if !self.input_leases.may_input(client, *window) {
+                    tracing::debug!(
+                        %client,
+                        window,
+                        "ignoring a release from a connection that does not control the window"
+                    );
+                    return Some(Vec::new());
+                }
                 // A client's reason byte describes what it believes happened;
                 // the table knows what it did, so the host sends its own
                 // reason in the `ControlReleased` outcome.
@@ -1800,6 +1875,19 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             return Vec::new();
         }
 
+        // A closed window has no surface left to focus, so its lease ends and
+        // every key/button the controller held on it is released. The table is
+        // cleared before the catalog record is removed below: the synthetic ups
+        // name their window and must be emitted while that window is still the
+        // subject of this event.
+        let closed_input = match &message {
+            WindowIpc::Closed(window) => {
+                let outcomes = self.input_leases.forget_window(*window);
+                self.apply_lease_outcomes(None, None, 0, outcomes)
+            }
+            _ => Vec::new(),
+        };
+
         let outputs: Vec<HostOutput> = match message {
             WindowIpc::Opened(mut info) => {
                 // The source choice before this record. A repeated `Opened`
@@ -1994,6 +2082,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             }
         };
         let mut outputs: Vec<V4Output> = outputs.into_iter().filter_map(encode_output).collect();
+        outputs.extend(closed_input);
         outputs.extend(self.reconcile_requests());
         outputs
     }
@@ -2041,6 +2130,11 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             // The factory's layer entry belongs to the same id space; a new
             // compositor's id 1 must not inherit it.
             self.host.unregister_layer(window);
+            // The window is gone from the catalog, so a lease on it has no
+            // surface left to focus. Releasing it here also keeps a restarted
+            // compositor's reused id from inheriting the old controller.
+            let forgotten = self.input_leases.forget_window(window);
+            outputs.extend(self.apply_lease_outcomes(None, None, 0, forgotten));
             outputs.extend(
                 self.host
                     .window_closed(window)
@@ -3200,9 +3294,9 @@ mod tests {
     use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile, ControlMessage};
     use nesprotocol::v4::ids::WIRE_VERSION;
     use nesprotocol::v4::input::{
-        CONTROL_RELEASE_DISCONNECT, CONTROL_RELEASE_RELEASED, INPUT_MODIFIER_CTRL,
-        INPUT_REJECT_NO_LEASE, INPUT_REJECT_NOT_CONTROLLER, InputMode, KeyAction, KeyInput,
-        PointerInput, PointerKind,
+        CONTROL_RELEASE_DISCONNECT, CONTROL_RELEASE_RELEASED, CONTROL_RELEASE_REVOKED,
+        INPUT_MODIFIER_CTRL, INPUT_REJECT_NO_LEASE, INPUT_REJECT_NOT_CONTROLLER, InputMode,
+        KeyAction, KeyInput, PointerInput, PointerKind,
     };
     use nesprotocol::v4::media::{
         MediaKind, StreamDescriptor, VideoStreamDescriptor, decode_media_datagram,
@@ -3508,6 +3602,30 @@ mod tests {
             received,
             seen,
         )
+    }
+
+    /// Complete `client`'s handshake, which every lease and input message now
+    /// requires. The resulting catalog replay is not part of these tests.
+    fn accepted(host: &mut V4Host, client: ClientId) {
+        let _ = host.handle(control_as(client, &hello()));
+    }
+
+    /// Put `window` in the catalog so a lease request may name it. The window
+    /// has no subscriber; only its existence matters here.
+    fn open_window(host: &mut V4Host, window: WindowId) {
+        let _ = host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+            id: window,
+            title: "input window".to_owned(),
+            app_id: None,
+            role: WindowRole::Regular,
+            width: 1280,
+            height: 720,
+            focused: false,
+            fullscreen: false,
+            primary: false,
+            sources: CaptureSources::COMPOSITOR,
+            has_overlays: false,
+        })));
     }
 
     /// The control messages one event addressed to `client`, in order.
@@ -7901,9 +8019,9 @@ mod tests {
 
     // ── Input routing (Plan 3B Task 4) ────────────────────────────
 
-    /// One window these tests grant a lease on, and another to target by
-    /// mistake. Neither has to be in the catalog: input is routed by the lease
-    /// table, not by the compositor.
+    /// One window these tests lease, and another to target by mistake. Input is
+    /// routed by the lease table, so a window only has to be catalogued when a
+    /// `ControlRequest` must name it; `grant_next` seeds a lease directly.
     const INPUT_WINDOW: WindowId = 11;
     const OTHER_WINDOW: WindowId = 12;
     const VIEWER: ClientId = 2;
@@ -7912,6 +8030,8 @@ mod tests {
     #[test]
     fn a_viewers_key_is_rejected_with_not_controller() {
         let (mut host, mut input, _seen) = host_with_input_sink();
+        accepted(&mut host, CLIENT);
+        accepted(&mut host, VIEWER);
         host.input_leases_mut().grant_next(INPUT_WINDOW, CLIENT);
 
         let outputs = host.handle(control_as(
@@ -7942,6 +8062,7 @@ mod tests {
     #[test]
     fn a_controllers_key_is_forwarded_with_its_window_id() {
         let (mut host, mut input, _seen) = host_with_input_sink();
+        accepted(&mut host, CLIENT);
         host.input_leases_mut().grant_next(INPUT_WINDOW, CLIENT);
         let key = key_at(INPUT_WINDOW, KeyAction::Down);
 
@@ -7985,6 +8106,7 @@ mod tests {
     #[test]
     fn a_pointer_motion_for_another_window_is_rejected() {
         let (mut host, mut input, _seen) = host_with_input_sink();
+        accepted(&mut host, CLIENT);
         host.input_leases_mut().grant_next(INPUT_WINDOW, CLIENT);
 
         let outputs = host.handle(control_as(
@@ -8011,6 +8133,7 @@ mod tests {
     #[test]
     fn a_disconnect_emits_releases_for_that_connections_keys() {
         let (mut host, mut input, _seen) = host_with_input_sink();
+        accepted(&mut host, CLIENT);
         host.input_leases_mut().grant_next(INPUT_WINDOW, CLIENT);
         host.handle(control_as(
             CLIENT,
@@ -8056,6 +8179,9 @@ mod tests {
     #[test]
     fn a_grant_is_sent_only_to_the_requester_and_controller() {
         let (mut host, _input, _seen) = host_with_input_sink();
+        open_window(&mut host, INPUT_WINDOW);
+        accepted(&mut host, CLIENT);
+        accepted(&mut host, VIEWER);
         host.input_leases_mut().grant_next(INPUT_WINDOW, CLIENT);
 
         // A viewer asks; only the controller is asked to decide.
@@ -8117,6 +8243,8 @@ mod tests {
     #[test]
     fn a_tick_grants_a_request_after_its_grace() {
         let (mut host, _input, _seen) = host_with_input_sink();
+        open_window(&mut host, INPUT_WINDOW);
+        accepted(&mut host, VIEWER);
 
         let outputs = host.handle(control_as(
             VIEWER,
@@ -8146,8 +8274,153 @@ mod tests {
     }
 
     #[test]
+    fn a_lease_request_before_hello_is_refused() {
+        let (mut host, _input, _seen) = host_with_input_sink();
+
+        let outputs = host.handle(control_as(
+            CLIENT,
+            &ControlMessage::ControlRequest { window: WINDOW },
+        ));
+
+        let controls = controls_for(&outputs, CLIENT);
+        assert_eq!(controls.len(), 1, "one answer to the premature request");
+        let ControlMessage::Error { code, .. } = &controls[0] else {
+            panic!(
+                "a lease before the handshake is a typed refusal, got {:?}",
+                controls[0]
+            );
+        };
+        assert_eq!(*code, errors::HANDSHAKE_REQUIRED);
+        assert_eq!(
+            host.input_leases(),
+            &InputLeases::new(),
+            "a refused request creates no lease state"
+        );
+    }
+
+    #[test]
+    fn a_lease_request_for_a_window_the_catalog_does_not_hold_is_refused() {
+        let (mut host, _input, _seen) = host_with_input_sink();
+        accepted(&mut host, CLIENT);
+
+        for _ in 0..3 {
+            let outputs = host.handle(control_as(
+                CLIENT,
+                &ControlMessage::ControlRequest { window: 999 },
+            ));
+            let controls = controls_for(&outputs, CLIENT);
+            let ControlMessage::Error { code, .. } = &controls[0] else {
+                panic!(
+                    "an unknown window is a typed refusal, got {:?}",
+                    controls[0]
+                );
+            };
+            assert_eq!(
+                *code,
+                errors::UNKNOWN_WINDOW,
+                "a request for a never-advertised id uses the subscribe code"
+            );
+        }
+
+        assert_eq!(
+            host.input_leases(),
+            &InputLeases::new(),
+            "a repeated bad id does not grow the lease table"
+        );
+    }
+
+    #[test]
+    fn a_viewers_release_is_a_logged_no_op() {
+        let (mut host, _input, _seen) = host_with_input_sink();
+        accepted(&mut host, CLIENT);
+        accepted(&mut host, VIEWER);
+        host.input_leases_mut().grant_next(INPUT_WINDOW, CLIENT);
+
+        let outputs = host.handle(control_as(
+            VIEWER,
+            &ControlMessage::ControlReleased {
+                window: INPUT_WINDOW,
+                reason: CONTROL_RELEASE_RELEASED,
+            },
+        ));
+
+        assert!(
+            outputs.is_empty(),
+            "a viewer's release is not a request rejection: {outputs:?}"
+        );
+        assert!(
+            host.input_leases().may_input(CLIENT, INPUT_WINDOW),
+            "the real controller still holds the lease"
+        );
+    }
+
+    #[test]
+    fn a_closed_window_releases_its_controllers_held_key_and_button() {
+        let (mut host, mut input, _seen) = host_with_input_sink();
+        open_window(&mut host, INPUT_WINDOW);
+        accepted(&mut host, CLIENT);
+        host.input_leases_mut().grant_next(INPUT_WINDOW, CLIENT);
+        let key = key_at(INPUT_WINDOW, KeyAction::Down);
+        let button = pointer_at_window(INPUT_WINDOW, PointerKind::ButtonDown);
+        host.handle(control_as(CLIENT, &ControlMessage::KeyInput(key.clone())));
+        host.handle(control_as(CLIENT, &ControlMessage::PointerInput(button)));
+        while input.try_recv().is_ok() {}
+
+        let outputs = host.handle(V4Event::Window(WindowIpc::Closed(INPUT_WINDOW)));
+
+        assert!(
+            controls_for(&outputs, CLIENT).contains(&ControlMessage::ControlReleased {
+                window: INPUT_WINDOW,
+                reason: CONTROL_RELEASE_REVOKED,
+            }),
+            "the closed window's controller is released"
+        );
+        let released: Vec<&TargetedInput> = outputs
+            .iter()
+            .filter_map(|output| match output {
+                V4Output::Input(targeted) => Some(targeted),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            released
+                .iter()
+                .map(|targeted| targeted.event.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                InputMessage::Key(KeyInput {
+                    action: KeyAction::Up,
+                    text: None,
+                    ..key
+                }),
+                InputMessage::Pointer(PointerInput {
+                    kind: PointerKind::ButtonUp,
+                    ..button
+                }),
+            ],
+            "a key and a button held on the closed window both come up"
+        );
+        assert_eq!(released.len(), 2, "one release frame per held input");
+        for (n, targeted) in released.iter().enumerate() {
+            assert_eq!(
+                input.try_recv().expect("the release reached the input IPC"),
+                targeted.encode(),
+                "release {n} is the frame nescope receives"
+            );
+        }
+        assert_eq!(host.input_leases().controller(INPUT_WINDOW), None);
+        assert_eq!(host.input_leases().held(CLIENT).count(), 0);
+    }
+
+    #[test]
     fn one_host_counter_allocates_request_ids() {
         let (mut host, _input, _seen) = host_with_input_sink();
+        open_window(&mut host, INPUT_WINDOW);
+        open_window(&mut host, OTHER_WINDOW);
+        open_window(&mut host, 13);
+        accepted(&mut host, VIEWER);
+        accepted(&mut host, THIRD);
+        accepted(&mut host, CLIENT);
 
         host.handle(control_as(
             VIEWER,

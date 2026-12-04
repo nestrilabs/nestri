@@ -687,6 +687,46 @@ impl InputLeases {
         self.held.remove(&connection);
     }
 
+    /// Drop a window the host catalog no longer holds.
+    ///
+    /// The window id is gone, so its controller cannot keep inputting into it
+    /// and a pending request can never be decided. The controller is released
+    /// with [`ReleaseReason::Revoked`] and every key and button it held **on
+    /// that window** becomes a synthetic up event, in the same deterministic
+    /// order as a disconnect. Held input on another window, and another
+    /// connection's lease, are untouched.
+    ///
+    /// The window's entry is removed, so a repeated close emits nothing and a
+    /// later request starts from no state. Outcomes already queued by
+    /// [`Self::grant_next`] for the window are dropped with it: there is no
+    /// lease left for them to describe.
+    pub fn forget_window(&mut self, window: WindowId) -> Vec<LeaseOutcome> {
+        self.deferred
+            .retain(|outcome| outcome_window(outcome) != Some(window));
+
+        let Some(state) = self.windows.remove(&window) else {
+            return Vec::new();
+        };
+        let Some(controller) = state.controller else {
+            // A pending request, if any, is dropped with the entry: it names a
+            // window that no longer exists.
+            return Vec::new();
+        };
+
+        let mut outcomes = vec![LeaseOutcome::Released {
+            window,
+            connection: controller.connection,
+            reason: ReleaseReason::Revoked,
+        }];
+        for input in self.take_held_window(controller.connection, window) {
+            outcomes.push(LeaseOutcome::Input {
+                connection: controller.connection,
+                input,
+            });
+        }
+        outcomes
+    }
+
     /// The synthetic up events that would release everything `connection` holds.
     ///
     /// The state is not changed; the caller can use this to inspect what a
@@ -1092,6 +1132,25 @@ impl InputLeases {
             released.push(pointer_up(&pointer));
         }
         released
+    }
+}
+
+/// The window an outcome concerns, when it names one.
+///
+/// Used to drop a closed window's already-queued [`InputLeases::grant_next`]
+/// outcomes. A host-internal refusal names no window, and no window is what the
+/// caller of this asks about either.
+fn outcome_window(outcome: &LeaseOutcome) -> Option<WindowId> {
+    match outcome {
+        LeaseOutcome::Granted { window, .. }
+        | LeaseOutcome::RequestRejected { window, .. }
+        | LeaseOutcome::Released { window, .. } => Some(*window),
+        LeaseOutcome::Relayed { event, .. } => match event {
+            LeaseEvent::Request { window, .. } => Some(*window),
+            _ => None,
+        },
+        LeaseOutcome::Input { input, .. } => Some(input.window()),
+        LeaseOutcome::Rejected(_) | LeaseOutcome::None => None,
     }
 }
 
@@ -1712,6 +1771,87 @@ mod tests {
             InputMessage::Key(key(OTHER, 0x62, KeyAction::Down)),
         );
         assert_eq!(leases.held(A).count(), 0);
+    }
+
+    #[test]
+    fn forgetting_a_window_releases_its_controller_and_pending_request() {
+        let mut leases = InputLeases::new();
+        seed(&mut leases, W, A, 1);
+        leases.remember_input(A, W, InputMessage::Key(key(W, 0x61, KeyAction::Down)));
+        leases.remember_input(
+            A,
+            W,
+            InputMessage::Pointer(pointer_at(W, 1, PointerKind::ButtonDown, 10, 20)),
+        );
+        assert_eq!(
+            leases.apply(request(W, B, 9)),
+            vec![LeaseOutcome::Relayed {
+                to: A,
+                event: request(W, B, 9),
+            }]
+        );
+
+        assert_eq!(
+            leases.forget_window(W),
+            vec![
+                LeaseOutcome::Released {
+                    window: W,
+                    connection: A,
+                    reason: ReleaseReason::Revoked,
+                },
+                LeaseOutcome::Input {
+                    connection: A,
+                    input: key_up(W, 0x61),
+                },
+                LeaseOutcome::Input {
+                    connection: A,
+                    input: button_up(W, 1, 10, 20),
+                },
+            ]
+        );
+        assert_eq!(leases.controller(W), None);
+        assert_eq!(
+            leases.pending(W),
+            None,
+            "a closed window cannot keep a request busy"
+        );
+        assert_eq!(leases.held(A).count(), 0);
+
+        // The entry is gone, so a repeated close has nothing to emit.
+        assert_eq!(leases.forget_window(W), Vec::new());
+    }
+
+    #[test]
+    fn forgetting_a_window_keeps_its_connections_input_on_another_window() {
+        let mut leases = InputLeases::new();
+        seed(&mut leases, W, A, 1);
+        seed(&mut leases, OTHER, A, 2);
+        leases.remember_input(A, W, InputMessage::Key(key(W, 0x61, KeyAction::Down)));
+        leases.remember_input(
+            A,
+            OTHER,
+            InputMessage::Key(key(OTHER, 0x62, KeyAction::Down)),
+        );
+
+        assert_eq!(
+            leases.forget_window(W),
+            vec![
+                LeaseOutcome::Released {
+                    window: W,
+                    connection: A,
+                    reason: ReleaseReason::Revoked,
+                },
+                LeaseOutcome::Input {
+                    connection: A,
+                    input: key_up(W, 0x61),
+                },
+            ]
+        );
+        assert!(leases.may_input(A, OTHER));
+        assert_eq!(
+            leases.held(A).collect::<Vec<_>>(),
+            vec![key_up(OTHER, 0x62)]
+        );
     }
 
     #[test]
