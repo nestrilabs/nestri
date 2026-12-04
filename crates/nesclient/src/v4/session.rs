@@ -350,7 +350,8 @@ struct Feedback {
 ///
 /// `control` is a host control message the caller must act on: a relayed
 /// `ControlRequested`, a `ControlGranted` that may or may not answer this
-/// client's request, a `ControlReleased`, or an `InputRejected`. The session
+/// client's request, a `ControlReleased`, a `ControlRejected`, or an
+/// `InputRejected`. The session
 /// does not auto-apply a grant: only the caller knows whether the grant answers
 /// its own request. The transport turns this value into
 /// [`V4Event::Control`](crate::v4::V4Event::Control).
@@ -1166,8 +1167,9 @@ mod tests {
     };
     use nesprotocol::v4::fec::{FEC_SCHEME_RS, FecParams};
     use nesprotocol::v4::input::{
-        CONTROL_RELEASE_RELEASED, CONTROL_RELEASE_TIMEOUT, INPUT_CAP_SCROLL, INPUT_CAP_TEXT,
-        INPUT_REJECT_NOT_CONTROLLER, InputMode, KeyAction, KeyInput, PointerInput, PointerKind,
+        CONTROL_REJECT_DECLINED, CONTROL_RELEASE_RELEASED, CONTROL_RELEASE_TIMEOUT,
+        INPUT_CAP_SCROLL, INPUT_CAP_TEXT, INPUT_REJECT_NOT_CONTROLLER, InputMode, KeyAction,
+        KeyInput, PointerInput, PointerKind,
     };
     use nesprotocol::v4::media::{
         FEC_EXT_TAG, FLAG_FEC_REPAIR, FLAG_KEYFRAME, MEDIA_VERSION, VideoStreamDescriptor,
@@ -2550,6 +2552,27 @@ mod tests {
         );
         assert_eq!(outcome.catalog, None);
         assert!(outcome.outputs.is_empty());
+    }
+
+    #[test]
+    fn a_control_rejection_reaches_the_caller() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+
+        let refused = ControlMessage::ControlRejected {
+            window: 7,
+            request_id: 42,
+            reason: CONTROL_REJECT_DECLINED,
+        };
+        let outcome = control_outcome(&mut session, refused.clone());
+        assert_eq!(
+            outcome.control,
+            Some(refused),
+            "a refused lease request reaches the caller with its id and reason"
+        );
+        assert_eq!(outcome.catalog, None);
+        assert!(outcome.outputs.is_empty());
+        assert_eq!(session.input_lease(7), None, "a rejection grants nothing");
     }
 
     #[test]

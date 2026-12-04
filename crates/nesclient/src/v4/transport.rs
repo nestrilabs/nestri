@@ -145,8 +145,9 @@ pub enum V4Event {
     Catalog(ControlMessage),
     /// A host control message the caller must act on.
     ///
-    /// Exactly the four lease and input messages: `ControlRequested`,
-    /// `ControlGranted`, `ControlReleased` and `InputRejected`. The session has
+    /// Exactly the five lease and input messages: `ControlRequested`,
+    /// `ControlGranted`, `ControlReleased`, `ControlRejected` and
+    /// `InputRejected`. The session has
     /// not auto-applied a grant: only the caller knows whether the grant answers
     /// its own request, so it calls
     /// [`ClientSession::apply_input_grant`](super::session::ClientSession::apply_input_grant)
@@ -728,6 +729,7 @@ mod tests {
     use nesprotocol::v4::errors::INVALID_PROFILE;
     use nesprotocol::v4::fec::{FEC_SCHEME_RS, FecParams};
     use nesprotocol::v4::ids::WIRE_VERSION;
+    use nesprotocol::v4::input::CONTROL_REJECT_TIMEOUT;
     use nesprotocol::v4::media::{
         FLAG_EXTENSION_PRESENT, FLAG_KEYFRAME, MEDIA_VERSION, MediaKind, StreamDescriptor,
         VideoStreamDescriptor, encode_media_header,
@@ -952,8 +954,13 @@ mod tests {
             controller_label: None,
             lease: 21,
         };
+        let refused = ControlMessage::ControlRejected {
+            window: 7,
+            request_id: 42,
+            reason: CONTROL_REJECT_TIMEOUT,
+        };
 
-        for message in [requested.clone(), granted.clone()] {
+        for message in [requested.clone(), granted.clone(), refused.clone()] {
             let frame = frame_for(&message).expect("the control message frames");
             assert_eq!(
                 step_control(&mut session, &tx, &mut pending, ControlItem::Frame(frame))
@@ -967,8 +974,12 @@ mod tests {
         let events: Vec<V4Event> = std::iter::from_fn(|| pending.pop_front()).collect();
         assert_eq!(
             events,
-            vec![V4Event::Control(requested), V4Event::Control(granted),],
-            "the request id and the grant both reach the caller in wire order"
+            vec![
+                V4Event::Control(requested),
+                V4Event::Control(granted),
+                V4Event::Control(refused),
+            ],
+            "the request id, grant and refusal all reach the caller in wire order"
         );
         assert_eq!(
             session.input_lease(7),
