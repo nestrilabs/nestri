@@ -38,11 +38,14 @@ use super::host::{CONTROL_STREAM_TIMEOUT, ClientOutput, V4Event, read_control, w
 
 /// How many control outputs one client's connection may have queued.
 ///
-/// Control is small and rare compared to media; the depth only has to absorb a
-/// catalog burst. A full control queue is not recoverable by dropping the
+/// One catalog burst is one `WindowOpened` per catalogued window, emitted in a
+/// single await-free pass. This is sized for a burst of up to 256 windows; a
+/// larger catalog is a host configuration error, not a per-client overflow, and
+/// a client that outruns even this closes with [`CLOSE_OVERLOADED`] rather than
+/// blocking the owner. A full control queue is not recoverable by dropping the
 /// message — the client would wait for a frame that never comes — so it closes
-/// that client instead (see [`CLOSE_OVERLOADED`]).
-pub const CLIENT_CONTROL_QUEUE: usize = 16;
+/// that client instead.
+pub const CLIENT_CONTROL_QUEUE: usize = 256;
 
 /// How many whole media frames one client's connection may have queued.
 ///
@@ -196,9 +199,13 @@ impl ClientTable {
 
     /// Record the code `client`'s connection task closes with once the owner
     /// has taken its queues away. Zero (the default) is a normal close.
+    ///
+    /// Released so the code is visible to the connection task through the queue
+    /// drop that follows: the task reads it with `Acquire` when both queues
+    /// close, and the drop is the signal that the write happened.
     pub fn set_close_code(&mut self, client: ClientId, code: u32) {
         if let Some(handle) = self.clients.get(&client) {
-            handle.close_code.store(code, Ordering::Relaxed);
+            handle.close_code.store(code, Ordering::Release);
         }
     }
 }
@@ -362,7 +369,7 @@ pub async fn serve_client(
     let _ = events.send(V4Event::ClientGone(client)).await;
     match end {
         End::Unreadable { code, reason } => connection.close(code.into(), reason.as_bytes()),
-        End::Normal => match close_code.load(Ordering::Relaxed) {
+        End::Normal => match close_code.load(Ordering::Acquire) {
             0 => connection.close(0u32.into(), b"v4 session ended"),
             code => connection.close(code.into(), b"client output overloaded"),
         },
@@ -516,7 +523,7 @@ mod tests {
             "an overflowing client is closed, not left queueing"
         );
         assert_eq!(
-            one_code.load(Ordering::Relaxed),
+            one_code.load(Ordering::Acquire),
             CLOSE_OVERLOADED,
             "the peer learns why instead of seeing a clean close"
         );
@@ -529,6 +536,60 @@ mod tests {
         assert!(table.route(two_id, ClientOutput::Control(vec![3])));
         assert!(table.route_media(two_id, vec![vec![9]]));
         assert!(two_media.try_recv().is_ok());
+    }
+
+    /// A catalog replay is one `WindowOpened` per catalogued window, queued in a
+    /// single await-free pass. A supported catalog must not overflow the control
+    /// queue and close the client it is describing: at the old 16-slot depth the
+    /// seventeenth window did exactly that.
+    #[test]
+    fn a_catalog_burst_of_250_windows_fits_the_control_queue() {
+        let mut table = ClientTable::new();
+        let (one, mut one_control, _one_media) =
+            channels(CLIENT_CONTROL_QUEUE, CLIENT_MEDIA_FRAMES);
+        let (two, _two_control, _two_media) = channels(CLIENT_CONTROL_QUEUE, CLIENT_MEDIA_FRAMES);
+        let one_id = table.insert(one);
+        let two_id = table.insert(two);
+
+        // The replay run: every window's `WindowOpened`, with no await between.
+        for n in 0..250 {
+            assert!(
+                table.route(one_id, ClientOutput::Control(vec![n as u8])),
+                "window {n} was not queued"
+            );
+        }
+        assert!(
+            table.contains(one_id),
+            "a supported catalog burst does not close the client it describes"
+        );
+
+        // Filling the queue to capacity is still fine; only the output past it
+        // is a client that stopped reading.
+        for _ in 250..CLIENT_CONTROL_QUEUE {
+            assert!(table.route(one_id, ClientOutput::Control(vec![0])));
+        }
+        assert!(
+            table.contains(one_id),
+            "a full queue is not yet an overflow"
+        );
+        assert!(!table.route(one_id, ClientOutput::Control(vec![0])));
+        assert!(!table.contains(one_id), "the overflowing client is closed");
+        assert!(table.contains(two_id), "no other client is touched");
+
+        // Every one of the 256 outputs is still there, in order.
+        for n in 0..250u8 {
+            assert_eq!(
+                one_control.try_recv().expect("a queued catalog entry"),
+                ClientOutput::Control(vec![n])
+            );
+        }
+        for _ in 250..CLIENT_CONTROL_QUEUE {
+            assert_eq!(
+                one_control.try_recv().expect("a queued filler"),
+                ClientOutput::Control(vec![0])
+            );
+        }
+        assert!(one_control.try_recv().is_err());
     }
 
     /// A connection task that exits drops its receivers; the table must not keep
