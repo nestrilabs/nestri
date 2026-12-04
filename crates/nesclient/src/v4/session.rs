@@ -16,7 +16,7 @@ use nesprotocol::v4::errors::{
     INVALID_PROFILE, PROFILE_LOCKED, UNKNOWN_WINDOW, UNSUPPORTED_WIRE_VERSION,
 };
 use nesprotocol::v4::ids::{StreamId, WIRE_VERSION, WindowId};
-use nesprotocol::v4::input::{CONTROL_RELEASE_RELEASED, KeyInput, PointerInput};
+use nesprotocol::v4::input::{CONTROL_RELEASE_RELEASED, InputMode, KeyInput, PointerInput};
 use nesprotocol::v4::media::{
     FEC_EXT_TAG, MediaHeader, MediaKind, StreamDescriptor, decode_fec_extension,
     decode_media_datagram,
@@ -186,12 +186,15 @@ pub enum ClientOutput {
     ///
     /// The core has no clock: the caller supplies the timestamp.
     ClockProbe(ClockProbe),
-    /// A control message passed through unchanged.
+    /// A caller-owned control message passed through unchanged.
     ///
-    /// Input events and lease decisions are messages the session itself
-    /// decides; the transport writes this as one control envelope on the same
-    /// reliable control stream as every other control variant. It is never a
-    /// media carrier.
+    /// The intended constructors are [`ClientSession::send_input`],
+    /// [`ClientSession::request_control`], [`ClientSession::decide_control`],
+    /// [`ClientSession::release_control`] and [`ClientSession::input_hello`];
+    /// a caller that already holds a `ControlMessage` may also build the
+    /// variant directly. The transport writes it as one control envelope on the
+    /// same reliable control stream as every other control variant. It is never
+    /// a media carrier.
     Control(ControlMessage),
 }
 
@@ -345,6 +348,13 @@ struct Feedback {
 /// [`V4Event::Catalog`] without decoding the frame a second time, so the event
 /// can never disagree with the state change.
 ///
+/// `control` is a host control message the caller must act on: a relayed
+/// `ControlRequested`, a `ControlGranted` that may or may not answer this
+/// client's request, a `ControlReleased`, or an `InputRejected`. The session
+/// does not auto-apply a grant: only the caller knows whether the grant answers
+/// its own request. The transport turns this value into
+/// [`V4Event::Control`](crate::v4::V4Event::Control).
+///
 /// [`V4Event::Catalog`]: crate::v4::V4Event::Catalog
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionOutcome {
@@ -352,6 +362,8 @@ pub struct SessionOutcome {
     pub outputs: Vec<ClientOutput>,
     /// The catalog message this input applied, if any.
     pub catalog: Option<ControlMessage>,
+    /// The host control message the caller must act on, if any.
+    pub control: Option<ControlMessage>,
 }
 
 /// The v4 client state machine.
@@ -423,6 +435,7 @@ impl ClientSession {
             ClientInput::MediaDatagram(bytes) => Ok(SessionOutcome {
                 outputs: self.handle_media(&bytes)?,
                 catalog: None,
+                control: None,
             }),
         }
     }
@@ -446,6 +459,25 @@ impl ClientSession {
         }]
     }
 
+    /// Build the connection's input hello.
+    ///
+    /// The host expects this once per connection before it can route input at
+    /// all. This is a pure builder: the caller owns the mode and capability
+    /// mask, and the layout tag is diagnostics the host never parses. It grants
+    /// nothing; input still needs a lease.
+    pub fn input_hello(
+        &self,
+        mode: InputMode,
+        capabilities: u16,
+        client_layout: Option<String>,
+    ) -> Vec<ClientOutput> {
+        vec![ClientOutput::Control(ControlMessage::InputHello {
+            mode,
+            capabilities,
+            client_layout,
+        })]
+    }
+
     /// Select a window and ask the host for it.
     ///
     /// Catalog messages are metadata only; they never subscribe by themselves.
@@ -464,12 +496,15 @@ impl ClientSession {
 
     /// Stop asking for a window.
     ///
-    /// Removes the selection and, if the window has an active subscription,
+    /// Remove the selection and, if the window has an active subscription,
     /// emits exactly one [`ClientOutput::Unsubscribe`] and retires its video
     /// route. A window that is not selected and has no subscription emits
     /// nothing. The session audio mix is not a window route and is untouched.
+    /// Any local input lease on the window is forgotten: a resubscribed window
+    /// starts as a viewer and needs a new grant.
     pub fn deselect(&mut self, window: WindowId) -> Vec<ClientOutput> {
         self.selected.remove(&window);
+        self.input_leases.remove(&window);
         let was_subscribed = self.subscriptions.remove(&window).is_some();
         self.streams.retain(|_, state| state.window != Some(window));
         if was_subscribed {
@@ -566,6 +601,7 @@ impl ClientSession {
     /// Subscribe; only [`Self::select`] and [`Self::resubscribe`] do that.
     fn apply(&mut self, message: ControlMessage) -> SessionOutcome {
         let mut catalog = None;
+        let mut control = None;
 
         match message {
             ControlMessage::WindowOpened(info) => {
@@ -593,6 +629,7 @@ impl ClientSession {
                 // again by the `WindowOpened` branch above.
                 self.subscriptions.remove(&window);
                 self.streams.retain(|_, state| state.window != Some(window));
+                self.input_leases.remove(&window);
             }
             ControlMessage::PrimaryChanged(primary) => {
                 self.catalog.set_primary(primary);
@@ -644,28 +681,30 @@ impl ClientSession {
             | ControlMessage::Unsubscribe { .. }
             | ControlMessage::BitrateUpdate { .. }
             | ControlMessage::RequestKeyframe { .. } => {}
-            // Input and control-lease messages belong to the client's input
-            // layer (Plan 3B Task 2). A grant or a release moves only the
-            // local lease record; a key is not a catalog event and a relayed
-            // request is answered by the caller through `decide_control`.
-            ControlMessage::ControlGranted { window, lease, .. } => {
-                self.apply_input_grant(window, lease);
-            }
-            ControlMessage::ControlReleased { window, .. } => {
+            // Host control messages belong to the client's input layer
+            // (Plan 3B Task 2). They are surfaced to the caller rather than
+            // applied here: only the caller knows whether a grant answers its
+            // own request, and a relayed request needs its id to be decided.
+            // A release still clears the local lease because it is the host's
+            // statement, on the ordered control stream, that the lease ended.
+            message @ (ControlMessage::ControlRequested { .. }
+            | ControlMessage::ControlGranted { .. }
+            | ControlMessage::InputRejected { .. }) => control = Some(message),
+            message @ ControlMessage::ControlReleased { window, .. } => {
                 self.input_leases.remove(&window);
+                control = Some(message);
             }
             ControlMessage::InputHello { .. }
             | ControlMessage::ControlRequest { .. }
-            | ControlMessage::ControlRequested { .. }
             | ControlMessage::ControlDecision { .. }
             | ControlMessage::KeyInput(_)
-            | ControlMessage::PointerInput(_)
-            | ControlMessage::InputRejected { .. } => {}
+            | ControlMessage::PointerInput(_) => {}
         }
 
         SessionOutcome {
             outputs: Vec::new(),
             catalog,
+            control,
         }
     }
 
@@ -931,7 +970,9 @@ impl ClientSession {
     ///
     /// Emits one `ControlReleased` when this client holds a lease on the
     /// window, then forgets it. A window with no recorded lease emits nothing,
-    /// so a second release cannot tell the host to release twice.
+    /// so a second release cannot tell the host to release twice. Control
+    /// frames are an ordered stream, so a release always follows the grant it
+    /// ends; a peer cannot see the release before the grant.
     pub fn release_control(&mut self, window: WindowId) -> Vec<ClientOutput> {
         if self.input_leases.remove(&window).is_none() {
             return Vec::new();
@@ -946,10 +987,16 @@ impl ClientSession {
     ///
     /// The lease is local bookkeeping only: no subscription, stream or catalog
     /// state changes. A grant for a window this client has not selected is
-    /// ignored and returns `false`, so a misdirected grant cannot make an
-    /// unselected window look controllable.
+    /// ignored and returns `false`, and so is a lease that is not newer than
+    /// the one already recorded: control messages travel in order, so an older
+    /// lease is stale and must not replace a newer grant.
     pub fn apply_input_grant(&mut self, window: WindowId, lease: u64) -> bool {
         if !self.selected.contains(&window) {
+            return false;
+        }
+        if let Some(recorded) = self.input_leases.get(&window)
+            && lease <= *recorded
+        {
             return false;
         }
         self.input_leases.insert(window, lease);
@@ -1118,8 +1165,8 @@ mod tests {
     };
     use nesprotocol::v4::fec::{FEC_SCHEME_RS, FecParams};
     use nesprotocol::v4::input::{
-        CONTROL_RELEASE_RELEASED, CONTROL_RELEASE_TIMEOUT, InputMode, KeyAction, KeyInput,
-        PointerInput, PointerKind,
+        CONTROL_RELEASE_RELEASED, CONTROL_RELEASE_TIMEOUT, INPUT_CAP_SCROLL, INPUT_CAP_TEXT,
+        INPUT_REJECT_NOT_CONTROLLER, InputMode, KeyAction, KeyInput, PointerInput, PointerKind,
     };
     use nesprotocol::v4::media::{
         FEC_EXT_TAG, FLAG_FEC_REPAIR, FLAG_KEYFRAME, MEDIA_VERSION, VideoStreamDescriptor,
@@ -1277,10 +1324,13 @@ mod tests {
     }
 
     fn control(session: &mut ClientSession, message: ControlMessage) -> Vec<ClientOutput> {
+        control_outcome(session, message).outputs
+    }
+
+    fn control_outcome(session: &mut ClientSession, message: ControlMessage) -> SessionOutcome {
         session
             .handle(ClientInput::ControlBytes(control_bytes(&message)))
             .expect("control message is accepted")
-            .outputs
     }
 
     fn media(session: &mut ClientSession, bytes: Vec<u8>) -> Vec<ClientOutput> {
@@ -2306,6 +2356,24 @@ mod tests {
             "a selected window records its lease"
         );
         assert_eq!(session.input_lease(7), Some(11));
+        assert!(
+            !session.apply_input_grant(7, 11),
+            "the same lease is not newer than the recorded one"
+        );
+        assert!(
+            !session.apply_input_grant(7, 10),
+            "an older lease is ignored"
+        );
+        assert_eq!(
+            session.input_lease(7),
+            Some(11),
+            "a stale grant leaves the recorded lease alone"
+        );
+        assert!(
+            session.apply_input_grant(7, 12),
+            "a newer lease replaces the recorded one"
+        );
+        assert_eq!(session.input_lease(7), Some(12));
 
         assert!(
             !session.apply_input_grant(8, 12),
@@ -2314,7 +2382,7 @@ mod tests {
         assert_eq!(session.input_lease(8), None);
         assert_eq!(
             session.input_lease(7),
-            Some(11),
+            Some(12),
             "the other window's grant did not move this lease"
         );
 
@@ -2337,25 +2405,42 @@ mod tests {
         );
 
         assert!(session.apply_input_grant(7, 13));
-        control(
-            &mut session,
-            ControlMessage::ControlGranted {
-                window: 7,
-                controller_label: None,
-                lease: 21,
-            },
+        let granted = ControlMessage::ControlGranted {
+            window: 7,
+            controller_label: None,
+            lease: 21,
+        };
+        let outcome = control_outcome(&mut session, granted.clone());
+        assert_eq!(
+            outcome.control,
+            Some(granted),
+            "a host grant is surfaced to the caller"
+        );
+        assert_eq!(outcome.catalog, None);
+        assert!(
+            outcome.outputs.is_empty(),
+            "a grant is not echoed to the host"
         );
         assert_eq!(
             session.input_lease(7),
-            Some(21),
-            "a host grant updates the recorded lease"
+            Some(13),
+            "a grant is not auto-applied; the caller decides whether it is its own"
         );
-        control(
-            &mut session,
-            ControlMessage::ControlReleased {
-                window: 7,
-                reason: CONTROL_RELEASE_TIMEOUT,
-            },
+        assert!(
+            session.apply_input_grant(7, 21),
+            "the caller records the grant it owns"
+        );
+        assert_eq!(session.input_lease(7), Some(21));
+
+        let released = ControlMessage::ControlReleased {
+            window: 7,
+            reason: CONTROL_RELEASE_TIMEOUT,
+        };
+        let outcome = control_outcome(&mut session, released.clone());
+        assert_eq!(
+            outcome.control,
+            Some(released),
+            "a host release is surfaced too"
         );
         assert_eq!(
             session.input_lease(7),
@@ -2383,6 +2468,135 @@ mod tests {
                 accept: false,
             })],
             "the same request can be declined without inventing an id"
+        );
+    }
+
+    #[test]
+    fn a_grant_is_surfaced_and_not_auto_applied_to_every_viewer() {
+        let granted = ControlMessage::ControlGranted {
+            window: 7,
+            controller_label: Some("someone else".to_string()),
+            lease: 21,
+        };
+        let mut first = ClientSession::new(profile());
+        let mut second = ClientSession::new(profile());
+        select(&mut first, 7);
+        select(&mut second, 7);
+
+        for viewer in [&mut first, &mut second] {
+            let outcome = control_outcome(viewer, granted.clone());
+            assert_eq!(
+                outcome.control,
+                Some(granted.clone()),
+                "every viewer is told about the grant"
+            );
+            assert_eq!(outcome.catalog, None);
+            assert!(
+                outcome.outputs.is_empty(),
+                "a viewer answers nothing to a grant it did not request"
+            );
+            assert_eq!(
+                viewer.input_lease(7),
+                None,
+                "a grant is never auto-applied: the caller decides whether it answers its own request"
+            );
+        }
+
+        assert!(
+            first.apply_input_grant(7, 21),
+            "the caller that owns the grant records it explicitly"
+        );
+        assert_eq!(first.input_lease(7), Some(21));
+        assert_eq!(second.input_lease(7), None, "another viewer stays a viewer");
+    }
+
+    #[test]
+    fn a_requested_and_rejected_input_reach_the_caller() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+
+        let requested = ControlMessage::ControlRequested {
+            window: 7,
+            request_id: 42,
+            requester_label: Some("guest".to_string()),
+        };
+        let outcome = control_outcome(&mut session, requested.clone());
+        assert_eq!(
+            outcome.control,
+            Some(requested),
+            "the relayed request and its host-assigned id reach the caller"
+        );
+        assert_eq!(outcome.catalog, None);
+        assert!(outcome.outputs.is_empty());
+        assert_eq!(
+            session.decide_control(42, false),
+            vec![ClientOutput::Control(ControlMessage::ControlDecision {
+                request_id: 42,
+                accept: false,
+            })],
+            "the caller can decline the request it was shown"
+        );
+
+        let rejected = ControlMessage::InputRejected {
+            window: 7,
+            reason: INPUT_REJECT_NOT_CONTROLLER,
+        };
+        let outcome = control_outcome(&mut session, rejected.clone());
+        assert_eq!(
+            outcome.control,
+            Some(rejected),
+            "a rejected key reaches the caller with its reason"
+        );
+        assert_eq!(outcome.catalog, None);
+        assert!(outcome.outputs.is_empty());
+    }
+
+    #[test]
+    fn deselecting_or_closing_a_window_clears_its_lease() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assert!(session.apply_input_grant(7, 11));
+
+        assert_eq!(
+            session.deselect(7),
+            vec![ClientOutput::Unsubscribe { window: 7 }],
+            "deselect still emits exactly the unsubscribe"
+        );
+        assert_eq!(
+            session.input_lease(7),
+            None,
+            "a deselected window has no lease"
+        );
+
+        assert_eq!(session.select(7).len(), 1, "the window can be reselected");
+        assert!(
+            session.apply_input_grant(7, 12),
+            "a reselected window starts as a viewer and takes a new grant"
+        );
+        assert_eq!(session.input_lease(7), Some(12));
+
+        select(&mut session, 8);
+        assert!(session.apply_input_grant(8, 13));
+        control(&mut session, ControlMessage::WindowClosed(8));
+        assert_eq!(
+            session.input_lease(8),
+            None,
+            "a host-closed window has no lease"
+        );
+    }
+
+    #[test]
+    fn an_input_hello_is_built_as_a_control_message() {
+        let session = ClientSession::new(profile());
+        let capabilities = INPUT_CAP_TEXT | INPUT_CAP_SCROLL;
+
+        assert_eq!(
+            session.input_hello(InputMode::Physical, capabilities, Some("us".to_string())),
+            vec![ClientOutput::Control(ControlMessage::InputHello {
+                mode: InputMode::Physical,
+                capabilities,
+                client_layout: Some("us".to_string()),
+            })]
         );
     }
 }

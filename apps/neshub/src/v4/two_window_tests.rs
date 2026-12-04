@@ -451,6 +451,8 @@ async fn measure_window(ticket: &NestriTicket, info: &WindowInfo) -> Measured {
                 sequences.push(seq);
             }
             Ok(Ok(ClientEvent::Catalog(_))) => {}
+            // Plan 2B1 has no lease or input conversation.
+            Ok(Ok(ClientEvent::Control(_))) => {}
             Ok(Ok(ClientEvent::Refused(status))) => panic!(
                 "the v4 host refused the stream for window {}: {} {}",
                 info.id,

@@ -1769,6 +1769,9 @@ pub(crate) async fn run_session(
                     }
                     // 2B has no audio; a datagram for it is not this slice's.
                     Ok(V4Event::Audio { .. }) => {}
+                    // This slice has no control UI yet; the lease and input
+                    // events are for Task 7's presenter.
+                    Ok(V4Event::Control(_)) => {}
                     Ok(V4Event::Closed) => {
                         break 'session SessionEnd::Retryable {
                             assigned,

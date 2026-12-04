@@ -143,6 +143,17 @@ pub enum V4Event {
     /// follow the window it selected instead of the transport swallowing the
     /// close or resize it needed to act on.
     Catalog(ControlMessage),
+    /// A host control message the caller must act on.
+    ///
+    /// Exactly the four lease and input messages: `ControlRequested`,
+    /// `ControlGranted`, `ControlReleased` and `InputRejected`. The session has
+    /// not auto-applied a grant: only the caller knows whether the grant answers
+    /// its own request, so it calls
+    /// [`ClientSession::apply_input_grant`](super::session::ClientSession::apply_input_grant)
+    /// when it does. `ControlRequested` carries the host-assigned `request_id`
+    /// for `decide_control`, `InputRejected` carries the refusal reason, and a
+    /// `ControlReleased` has already cleared the session's local lease.
+    Control(ControlMessage),
     /// A typed host refusal.
     ///
     /// The host's `Error` control frame carries no catalog message: the session
@@ -550,6 +561,9 @@ async fn step_control(
             if let Some(message) = outcome.catalog {
                 pending.push_back(V4Event::Catalog(message));
             }
+            if let Some(message) = outcome.control {
+                pending.push_back(V4Event::Control(message));
+            }
             enqueue_control(control_tx, control).await?;
             Ok(None)
         }
@@ -616,6 +630,9 @@ async fn finish_clean_close(
                 pending.extend(media);
                 if let Some(message) = outcome.catalog {
                     pending.push_back(V4Event::Catalog(message));
+                }
+                if let Some(message) = outcome.control {
+                    pending.push_back(V4Event::Control(message));
                 }
             }
             Some(ControlItem::Eof) => {
@@ -914,6 +931,54 @@ mod tests {
             "catalog metadata subscribes to nothing"
         );
         assert!(!session.catalog().contains(7), "the close was applied");
+    }
+
+    /// Lease and input control is not one of the catalog kinds: it must reach
+    /// the caller as its own event, and the transport must not apply a grant on
+    /// the caller's behalf.
+    #[tokio::test]
+    async fn host_control_messages_are_returned_as_control_events() {
+        let mut session = ClientSession::new(profile());
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut pending = VecDeque::new();
+
+        let requested = ControlMessage::ControlRequested {
+            window: 7,
+            request_id: 42,
+            requester_label: Some("guest".to_owned()),
+        };
+        let granted = ControlMessage::ControlGranted {
+            window: 7,
+            controller_label: None,
+            lease: 21,
+        };
+
+        for message in [requested.clone(), granted.clone()] {
+            let frame = frame_for(&message).expect("the control message frames");
+            assert_eq!(
+                step_control(&mut session, &tx, &mut pending, ControlItem::Frame(frame))
+                    .await
+                    .expect("a control frame is accepted"),
+                None,
+                "a control message is an event, not the end of a wait"
+            );
+        }
+
+        let events: Vec<V4Event> = std::iter::from_fn(|| pending.pop_front()).collect();
+        assert_eq!(
+            events,
+            vec![V4Event::Control(requested), V4Event::Control(granted),],
+            "the request id and the grant both reach the caller in wire order"
+        );
+        assert_eq!(
+            session.input_lease(7),
+            None,
+            "the transport does not record a grant the caller has not claimed"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a surfaced control message is not echoed to the host"
+        );
     }
 
     /// A host refusal is a status, not one of the four catalog messages. The

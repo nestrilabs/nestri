@@ -121,6 +121,9 @@ fn read_event(event: V4Event) -> CatalogRead {
             None => CatalogRead::Ignore,
         },
         V4Event::Frame { .. } | V4Event::Audio { .. } => CatalogRead::Ignore,
+        // This connection only browses the catalog; it holds no lease and has
+        // no control UI, so a lease message is not a catalog change.
+        V4Event::Control(_) => CatalogRead::Ignore,
         V4Event::Closed => CatalogRead::End,
     }
 }
