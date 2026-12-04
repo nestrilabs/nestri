@@ -210,17 +210,37 @@ fn profile_at(config: &V4SessionConfig, width: u32, height: u32) -> anyhow::Resu
              the host catalog has not committed a buffer for it"
         );
     }
-    Ok(ClientProfile {
-        codec_id: v4_id_from_codec(config.codec),
+    Ok(profile_parts(
+        v4_id_from_codec(config.codec),
+        width,
+        height,
+        config.bitrate_kbps,
+    ))
+}
+
+/// The profile fields at a validated picture size, with no policy.
+///
+/// [`profile_at`] applies the v4 rules here (no PyroWave, no zero bitrate or
+/// picture) and the multi-window presenter's `presenter_profile` supplies a
+/// planned window's size; both build their profile from this one function, so
+/// the single-window and per-window paths cannot drift into different fields.
+pub(crate) fn profile_parts(
+    codec_id: u16,
+    width: u32,
+    height: u32,
+    bitrate_kbps: u32,
+) -> ClientProfile {
+    ClientProfile {
+        codec_id,
         bit_depth: 8,
         chroma: 0,
         width,
         height,
         fps: V4_FPS,
-        initial_bitrate_kbps: config.bitrate_kbps,
+        initial_bitrate_kbps: bitrate_kbps,
         // One mix per session; a stereo device is the smallest honest answer.
         audio_layouts: AUDIO_LAYOUT_STEREO,
-    })
+    }
 }
 
 /// Choose the window this run presents.
@@ -847,21 +867,36 @@ impl FrameAssembler {
     }
 }
 
-/// Start a v4 session in the app's open window.
+/// The decoder and session one presented window owns.
 ///
-/// The decoder is the same one the v2 path builds, fed from this module's
-/// reassembler. There is no second decode stack, no second surface and no
-/// second window: only the transport differs.
-pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow::Result<()> {
-    let Some(window) = app.window.clone() else {
-        bail!("--v4 needs an open window");
-    };
-    let Some(renderer) = app.renderer.as_mut() else {
-        bail!("--v4 needs the renderer to have been created");
-    };
+/// The window and its renderer stay with the caller -- `NestriApp`, or a
+/// multi-window presenter. A decoded frame wakes that window through the
+/// decoder's waker, and the caller keeps the renderer for overlay and resize;
+/// only the decode/session pair lives here, so there is no second decode stack.
+pub struct PresenterSession {
+    /// The decode thread fed by this session.
+    ///
+    /// Declared before `session` so dropping the pair joins the decoder before
+    /// it aborts the driver that feeds it.
+    pub decode: nesrecon::VideoDecodeHandle,
+    /// The v4 transport task.
+    pub session: V4SessionHandle,
+}
+
+/// Build the decoder and v4 session for one window.
+///
+/// The caller keeps the window and renderer; this returns only the pair that
+/// drives them. The profile is validated before the decode thread exists, so a
+/// refused profile leaves nothing behind, and a decoded frame only ever asks
+/// the caller's window for a redraw.
+pub fn start_presenter_session(
+    config: V4SessionConfig,
+    window: Arc<Window>,
+    decode_device: Option<nesrecon::SharedVulkanDevice>,
+    runtime: &tokio::runtime::Handle,
+    stop: Arc<AtomicBool>,
+) -> anyhow::Result<PresenterSession> {
     let profile = profile_for(&config)?;
-    let selected = config.window;
-    let ticket = config.ticket.clone();
 
     // The decoder's input is whole access units, exactly as the v2 receiver's
     // reassembler produces them. Depth 64 is the v2 path's depth against a
@@ -869,10 +904,10 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
     let (encoded_video_tx, encoded_video_rx) = mpsc::channel::<(Vec<u8>, VideoCodec)>(64);
     let (idr_tx, idr_rx) = mpsc::channel::<()>(1);
 
-    let video_decode_handle = nesrecon::spawn_video_decode(
+    let decode = nesrecon::spawn_video_decode(
         encoded_video_rx,
         idr_tx,
-        renderer.shared_decode_device(),
+        decode_device,
         // A live session keeps newest-wins: a dropped frame is the right answer
         // under load, and this is not a measurement run.
         nesrecon::Delivery::Newest,
@@ -881,26 +916,56 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
     // A decoded frame landing is what asks for a redraw, as in the v2 path.
     {
         let window = window.clone();
-        let _ = video_decode_handle
+        let _ = decode
             .frame_rx
             .waker()
             .set(Box::new(move || window.request_redraw()));
     }
 
-    let stop = app.stop_signal.clone();
     // The decoder's own counters, so the session loop can report decoded frames
     // per second rather than inferring them from what it submitted.
-    let decode_counts = video_decode_handle.frame_counts.clone();
-    let task = app._runtime.spawn(run_session(
-        ticket,
+    let decode_counts = decode.frame_counts.clone();
+    let task = runtime.spawn(run_session(
+        config.ticket.clone(),
         profile,
-        config.clone(),
+        config,
         encoded_video_tx,
         idr_rx,
         stop,
         window,
         decode_counts,
     ));
+
+    Ok(PresenterSession {
+        decode,
+        session: V4SessionHandle { task },
+    })
+}
+
+/// Start a v4 session in the app's open window.
+///
+/// The decoder is the same one the v2 path builds, fed from this module's
+/// reassembler. There is no second decode stack, no second surface and no
+/// second window: only the transport differs. The wiring lives in
+/// [`start_presenter_session`], which a multi-window presenter calls with its
+/// own window and renderer.
+pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow::Result<()> {
+    let Some(window) = app.window.clone() else {
+        bail!("--v4 needs an open window");
+    };
+    let Some(renderer) = app.renderer.as_ref() else {
+        bail!("--v4 needs the renderer to have been created");
+    };
+    let decode_device = renderer.shared_decode_device();
+    let selected = config.window;
+
+    let PresenterSession { decode, session } = start_presenter_session(
+        config.clone(),
+        window,
+        decode_device,
+        &app._runtime,
+        app.stop_signal.clone(),
+    )?;
 
     *app.stream_codec.blocking_lock() = Some(match selected {
         Some(window) => format!("{} (v4 window {window})", codec_name(config.codec)),
@@ -909,8 +974,8 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
     if let Some(previous) = app.video_decode_handle.take() {
         previous.stop();
     }
-    app.video_decode_handle = Some(video_decode_handle);
-    app.v4_handle = Some(V4SessionHandle { task });
+    app.video_decode_handle = Some(decode);
+    app.v4_handle = Some(session);
     tracing::info!(
         codec = codec_name(config.codec),
         kbps = config.bitrate_kbps,

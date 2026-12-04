@@ -5,5 +5,7 @@
 //! picture size; later modules own a presenter per window.
 
 pub mod plan;
+pub mod presenter;
 
 pub use plan::{PlanError, WindowPlan, WindowSpec, plan_windows};
+pub use presenter::{PresenterSession, presenter_profile, start_presenter_session};
