@@ -15,11 +15,29 @@ cargo run -p nesvideo
 DISABLE_NESCAPTURE=1 cargo run -p nesvideo -- --v4 --codec h264 --bitrate-kbps 10000
 ```
 
-It needs a ticket from `neshub --v4`. It has no audio, input, overlay, lobby or
-multi-window UI, and it refuses v2-only flags (`--depth`, `--chroma`,
-`--dump-frames`). The client must not run its own capture layer on a machine
-that also hosts the stream; `DISABLE_NESCAPTURE=1` prevents the self-capture and
-the layer's global command-socket collision.
+It needs a ticket from `neshub --v4`. It has no audio, input, overlay or lobby,
+and it refuses v2-only flags (`--depth`, `--chroma`, `--dump-frames`). The
+client must not run its own capture layer on a machine that also hosts the
+stream; `DISABLE_NESCAPTURE=1` prevents the self-capture and the layer's global
+command-socket collision.
+
+### Multi-window
+
+`--all` presents every window in the settled catalog; `--windows 2,3` presents
+exactly those ids. Each window gets its own native winit window, presenter and
+v4 streaming connection, so one window closing or reconnecting does not stop
+its siblings. One `CatalogConnection` follows later open/change/close messages;
+a catalog loss stops discovery, not the existing streams.
+
+```bash
+nesvideo --v4 --ticket "$TICKET" --all
+nesvideo --v4 --ticket "$TICKET" --windows 2,3 --codec h264 --bitrate-kbps 4000
+```
+
+Without `--all`/`--windows`, `--window` and the no-flag path keep the original
+single-window `NestriApp`. Wayland compositors may ignore the requested cascade
+position; X11 applies it.
+
 
 ### Choosing a window
 
