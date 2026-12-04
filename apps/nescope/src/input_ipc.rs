@@ -16,6 +16,9 @@ pub fn dispatch_frame(payload: &[u8], state: &mut NescopeState) {
     match decode_ipc_frame(payload) {
         Some(IpcFrame::Targeted(targeted)) => process_targeted_input(targeted, state),
         Some(IpcFrame::Legacy(event)) => process_input(event, state),
+        Some(IpcFrame::Ignored) => {
+            tracing::trace!("a targeted frame was a text tap's release; nothing to inject")
+        }
         None => tracing::trace!(
             len = payload.len(),
             "dropping an input IPC frame this build cannot decode"

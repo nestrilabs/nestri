@@ -25,9 +25,12 @@
 //! reads the versioned targeted frame and [`process_targeted_input`] refuses an
 //! unmapped window before focusing or injecting, then resolves the window and
 //! injects a keysym, committed text, or a window-normalized pointer position.
-//! A key's XKB keysym is mapped onto the host keymap; a physical key's USB HID
-//! usage is translated to its evdev keycode; a pointer's millionths are scaled
-//! into that window's own geometry.
+//! A key's XKB keysym is mapped onto the host keymap together with the shift
+//! level that produces it, and the client's explicit modifier mask is
+//! authoritative: the seat's Shift/Ctrl/Alt/Logo state is reconciled to the mask
+//! before the key is injected. A physical key's USB HID usage is translated to
+//! its evdev keycode; a pointer's millionths are scaled into that window's own
+//! geometry.
 
 #![allow(dead_code)]
 use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState};
@@ -83,9 +86,12 @@ pub enum InputEvent {
     /// An XKB keysym resolved by the client's own layout.
     ///
     /// `keysym` is the symbolic name's numeric value; the compositor maps it
-    /// onto a keycode of the host keymap. `modifiers` is the client's explicit
-    /// shift/ctrl/alt/logo/caps/num mask; the modifier key events themselves
-    /// arrive as keysyms, so the seat state follows those presses.
+    /// onto a keycode of the host keymap and holds the keysym's shift level for
+    /// the tap. `modifiers` is the client's explicit shift/ctrl/alt/logo mask
+    /// and is authoritative: the seat is reconciled to it before injection, and
+    /// the level modifier is released again afterwards. A mask-only client
+    /// therefore works, and a stale modifier cannot outlive the mask that
+    /// describes it.
     KeySym {
         keysym: u32,
         pressed: bool,
@@ -207,14 +213,19 @@ pub fn process_input(event: InputEvent, state: &mut NescopeState) {
         InputEvent::KeySym {
             keysym,
             pressed,
-            modifiers: _,
+            modifiers,
         } => {
             if let Some(kb) = state.seat.get_keyboard() {
                 if kb.current_focus().is_none() {
                     state.determine_and_apply_focus();
                 }
             }
-            inject_keysym(state, Keysym::new(keysym), pressed);
+            inject_keysym(
+                state,
+                Keysym::new(keysym),
+                pressed,
+                Modifiers::from_wire(modifiers),
+            );
         }
 
         InputEvent::KeyCode { keycode, pressed } => {
@@ -222,19 +233,8 @@ pub fn process_input(event: InputEvent, state: &mut NescopeState) {
                 if kb.current_focus().is_none() {
                     state.determine_and_apply_focus();
                 }
-                kb.input::<(), _>(
-                    state,
-                    Keycode::from(keycode + 8),
-                    if pressed {
-                        KeyState::Pressed
-                    } else {
-                        KeyState::Released
-                    },
-                    serial,
-                    time,
-                    |_, _, _| FilterResult::Forward,
-                );
             }
+            inject_keycode(state, Keycode::from(keycode + 8), pressed);
         }
 
         InputEvent::TextCommit(text) => {
@@ -244,10 +244,13 @@ pub fn process_input(event: InputEvent, state: &mut NescopeState) {
                 }
             }
             // No text-input manager is present, so a commit is one Unicode
-            // keysym per character, tapped on the focused surface.
+            // keysym per character, tapped on the focused surface at the level
+            // that produces it. The modifiers held before the commit are the
+            // ones restored after it: a commit has no explicit mask of its own.
+            let restore = current_modifiers(state);
             for keysym in text_keysyms(&text) {
-                inject_keysym(state, Keysym::new(keysym), true);
-                inject_keysym(state, Keysym::new(keysym), false);
+                inject_keysym(state, Keysym::new(keysym), true, restore);
+                inject_keysym(state, Keysym::new(keysym), false, restore);
             }
         }
 
@@ -554,6 +557,11 @@ pub enum IpcFrame {
     Legacy(InputEvent),
     /// A v4 frame carrying the window it belongs to.
     Targeted(TargetedInput),
+    /// A well-formed target frame that needs no injection.
+    ///
+    /// The release of a key whose press was committed as text has nothing to
+    /// release: the text tap already pressed and released its keysyms.
+    Ignored,
 }
 
 /// One input event addressed to the host window it belongs to.
@@ -574,7 +582,9 @@ pub struct TargetedInput {
 /// be at least the six-byte header; a v2 frame is at most five bytes.
 ///
 /// Returns `None` for a frame this build cannot read, including a window id of
-/// zero (never a catalog id) and an out-of-range pointer coordinate.
+/// zero (never a catalog id) and an out-of-range pointer coordinate. A
+/// well-formed release whose press was committed as text decodes to
+/// [`IpcFrame::Ignored`]: the text tap already pressed and released its keys.
 pub fn decode_ipc_frame(data: &[u8]) -> Option<IpcFrame> {
     if data.first() == Some(&TARGETED_FRAME_VERSION) && data.len() >= 6 {
         let window = u32::from_le_bytes(data[1..5].try_into().ok()?) as WindowId;
@@ -583,7 +593,10 @@ pub fn decode_ipc_frame(data: &[u8]) -> Option<IpcFrame> {
         }
         let payload = &data[6..];
         let event = match data[5] {
-            TARGETED_KIND_KEY => decode_targeted_key(payload)?,
+            TARGETED_KIND_KEY => match decode_targeted_key(payload)? {
+                DecodedKey::Event(event) => event,
+                DecodedKey::Nothing => return Some(IpcFrame::Ignored),
+            },
             TARGETED_KIND_POINTER => decode_targeted_pointer(payload, window)?,
             _ => return None,
         };
@@ -593,16 +606,25 @@ pub fn decode_ipc_frame(data: &[u8]) -> Option<IpcFrame> {
     decode_wire_event(data).map(IpcFrame::Legacy)
 }
 
+/// A targeted key payload either injects an event or is a release with
+/// nothing left to release.
+enum DecodedKey {
+    Event(InputEvent),
+    Nothing,
+}
+
 /// Decode a targeted key payload.
 ///
 /// `[mode u8][action u8][symbol u32 LE][usage u16 LE][modifiers u16 LE]`
 /// followed by `[text_present u8]` and, when present, `[len u16 LE][utf8]`.
 ///
-/// A logical key that commits text becomes a [`InputEvent::TextCommit`] on
-/// down/repeat: the committed text is the event, not a key press. A physical
-/// key's USB HID usage is translated to an evdev keycode so injection never
-/// depends on the host layout.
-fn decode_targeted_key(payload: &[u8]) -> Option<InputEvent> {
+/// A key that commits text is a text tap in either mode: its down/repeat
+/// becomes [`InputEvent::TextCommit`] and its release is ignored, because the
+/// tap already pressed and released its keysyms. Otherwise a logical key's XKB
+/// keysym becomes [`InputEvent::KeySym`] and a physical key's USB HID usage is
+/// translated to an evdev keycode so injection never depends on the host
+/// layout.
+fn decode_targeted_key(payload: &[u8]) -> Option<DecodedKey> {
     if payload.len() < 11 {
         return None;
     }
@@ -627,26 +649,30 @@ fn decode_targeted_key(payload: &[u8]) -> Option<InputEvent> {
         _ => return None,
     };
 
+    // A commit is the event, not a key press, in either mode.
+    if let Some(text) = text.filter(|text| !text.is_empty()) {
+        return Some(if action == KeyAction::Up {
+            DecodedKey::Nothing
+        } else {
+            DecodedKey::Event(InputEvent::TextCommit(text))
+        });
+    }
+
     let pressed = action != KeyAction::Up;
     match mode {
         InputMode::Logical => {
-            if let Some(text) = text.filter(|text| !text.is_empty())
-                && pressed
-            {
-                return Some(InputEvent::TextCommit(text));
-            }
             if symbol == 0 {
                 return None;
             }
-            Some(InputEvent::KeySym {
+            Some(DecodedKey::Event(InputEvent::KeySym {
                 keysym: symbol,
                 pressed,
                 modifiers,
-            })
+            }))
         }
         InputMode::Physical => {
             let keycode = hid_usage_to_keycode(usage)?;
-            Some(InputEvent::KeyCode { keycode, pressed })
+            Some(DecodedKey::Event(InputEvent::KeyCode { keycode, pressed }))
         }
     }
 }
@@ -687,6 +713,8 @@ pub fn focus_window(state: &mut NescopeState, window: WindowId) -> bool {
     let Some(target) = state.window_by_id(window) else {
         return false;
     };
+    #[cfg(test)]
+    probe::record(probe::Event::Focused(target.clone()));
     state.set_keyboard_focus_to_window(&target);
     true
 }
@@ -698,13 +726,13 @@ pub fn focus_window(state: &mut NescopeState, window: WindowId) -> bool {
 /// window, a button press focuses it, and motion or scroll only moves the
 /// pointer inside it.
 pub fn process_targeted_input(targeted: TargetedInput, state: &mut NescopeState) {
-    let Some(target) = state.window_by_id(targeted.window) else {
+    if state.window_by_id(targeted.window).is_none() {
         tracing::debug!(
             window = targeted.window,
             "refusing targeted input for a window that is not mapped"
         );
         return;
-    };
+    }
 
     let focus_first = matches!(
         &targeted.event,
@@ -716,20 +744,96 @@ pub fn process_targeted_input(targeted: TargetedInput, state: &mut NescopeState)
                 ..
             }
     );
-    if focus_first {
-        state.set_keyboard_focus_to_window(&target);
+    if focus_first && !focus_window(state, targeted.window) {
+        // The window vanished between the refusal check and the focus. Do not
+        // inject into whatever happens to hold focus.
+        return;
     }
 
     process_input(targeted.event, state);
 }
 
-/// Map an XKB keysym onto a keycode of `keymap`.
+/// The modifiers a key event needs.
 ///
-/// Every layout and shift level is searched, so `A` finds the same key as `a`
-/// on a US layout; the caller injects the keycode and the modifier state the
-/// client sent decides the character. A keysym the layout cannot produce has
-/// no keycode and is refused.
-pub fn keycode_for_keysym(keymap: &xkb::Keymap, keysym: Keysym) -> Option<Keycode> {
+/// Used both for the shift level a keysym was found at and for the client's
+/// explicit wire mask. Caps and Num are locks, not held modifiers, and are not
+/// reconciled here: they follow their own key events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    /// Shift is held.
+    pub shift: bool,
+    /// Control is held.
+    pub ctrl: bool,
+    /// Alt (the left Alt key) is held.
+    pub alt: bool,
+    /// ISO level 3 shift (AltGr, the right Alt key) is held.
+    pub altgr: bool,
+    /// The logo (Super/Command/Windows) key is held.
+    pub logo: bool,
+}
+
+impl Modifiers {
+    /// Read the client's explicit wire mask.
+    ///
+    /// The mask is authoritative for shift/ctrl/alt/logo; caps and num are
+    /// locks and are not part of the held state this reconciles.
+    pub fn from_wire(mask: u16) -> Self {
+        use nesprotocol::v4::input::{
+            INPUT_MODIFIER_ALT, INPUT_MODIFIER_CTRL, INPUT_MODIFIER_LOGO, INPUT_MODIFIER_SHIFT,
+        };
+        Self {
+            shift: mask & INPUT_MODIFIER_SHIFT != 0,
+            ctrl: mask & INPUT_MODIFIER_CTRL != 0,
+            alt: mask & INPUT_MODIFIER_ALT != 0,
+            altgr: false,
+            logo: mask & INPUT_MODIFIER_LOGO != 0,
+        }
+    }
+
+    /// The level a keysym was found at needs, in addition to any explicit mask.
+    ///
+    /// XKB's common four-level key types put base on level 0, Shift on level 1,
+    /// AltGr on level 2 and Shift+AltGr on level 3.
+    fn for_level(level: u32) -> Option<Self> {
+        match level {
+            0 => Some(Self::default()),
+            1 => Some(Self {
+                shift: true,
+                ..Self::default()
+            }),
+            2 => Some(Self {
+                altgr: true,
+                ..Self::default()
+            }),
+            3 => Some(Self {
+                shift: true,
+                altgr: true,
+                ..Self::default()
+            }),
+            _ => None,
+        }
+    }
+
+    /// Both sets held at once.
+    fn union(self, other: Self) -> Self {
+        Self {
+            shift: self.shift || other.shift,
+            ctrl: self.ctrl || other.ctrl,
+            alt: self.alt || other.alt,
+            altgr: self.altgr || other.altgr,
+            logo: self.logo || other.logo,
+        }
+    }
+}
+
+/// Map an XKB keysym onto a keycode and the modifier level that produces it.
+///
+/// Every layout and shift level is searched, so `A` and `!` find the keycodes
+/// they are engraved on and report the Shift level they need; the caller holds
+/// that modifier for the tap and then restores the client's explicit state. A
+/// keysym the layout cannot produce has no keycode and is refused, as is a
+/// keysym only reachable at a level this compositor cannot synthesize.
+pub fn keycode_for_keysym(keymap: &xkb::Keymap, keysym: Keysym) -> Option<(Keycode, Modifiers)> {
     for raw in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
         let keycode = Keycode::new(raw);
         for layout in 0..keymap.num_layouts_for_key(keycode) {
@@ -738,7 +842,10 @@ pub fn keycode_for_keysym(keymap: &xkb::Keymap, keysym: Keysym) -> Option<Keycod
                     .key_get_syms_by_level(keycode, layout, level)
                     .contains(&keysym)
                 {
-                    return Some(keycode);
+                    let Some(level_modifiers) = Modifiers::for_level(level) else {
+                        continue;
+                    };
+                    return Some((keycode, level_modifiers));
                 }
             }
         }
@@ -784,20 +891,31 @@ pub fn pointer_in_window(
 // Injection primitives
 // ---------------------------------------------------------------------------
 
-/// Press or release the keycode that produces `keysym` on the host keymap.
-fn inject_keysym(state: &mut NescopeState, keysym: Keysym, pressed: bool) {
-    let Some(keyboard) = state.seat.get_keyboard() else {
-        return;
-    };
-    let keycode = keyboard.with_xkb_state(state, |context| {
-        let xkb = context.xkb().lock().unwrap();
-        // SAFETY: the keymap belongs to the locked `Xkb` state and the borrow
-        // is used only inside this closure.
-        let keymap = unsafe { xkb.keymap() };
-        keycode_for_keysym(keymap, keysym)
+// The canonical modifier keys, as evdev codes. A press uses the left key; a
+// release releases whichever side is actually down.
+const EVDEV_LEFTSHIFT: u32 = 42;
+const EVDEV_RIGHTSHIFT: u32 = 54;
+const EVDEV_LEFTCTRL: u32 = 29;
+const EVDEV_RIGHTCTRL: u32 = 97;
+const EVDEV_LEFTALT: u32 = 56;
+const EVDEV_RIGHTALT: u32 = 100;
+const EVDEV_LEFTMETA: u32 = 125;
+const EVDEV_RIGHTMETA: u32 = 126;
+
+const SHIFT_FAMILY: &[u32] = &[EVDEV_LEFTSHIFT, EVDEV_RIGHTSHIFT];
+const CTRL_FAMILY: &[u32] = &[EVDEV_LEFTCTRL, EVDEV_RIGHTCTRL];
+const ALT_FAMILY: &[u32] = &[EVDEV_LEFTALT, EVDEV_RIGHTALT];
+const META_FAMILY: &[u32] = &[EVDEV_LEFTMETA, EVDEV_RIGHTMETA];
+const ALTGR_FAMILY: &[u32] = &[EVDEV_RIGHTALT];
+
+/// Press or release one XKB keycode and tell the test probe about it.
+fn inject_keycode(state: &mut NescopeState, keycode: Keycode, pressed: bool) {
+    #[cfg(test)]
+    probe::record(probe::Event::Key {
+        keycode: keycode.raw().saturating_sub(8),
+        pressed,
     });
-    let Some(keycode) = keycode else {
-        tracing::trace!(?keysym, "the host keymap produces no keycode for a keysym");
+    let Some(keyboard) = state.seat.get_keyboard() else {
         return;
     };
     keyboard.input::<(), _>(
@@ -812,6 +930,97 @@ fn inject_keysym(state: &mut NescopeState, keysym: Keysym, pressed: bool) {
         state.clock.now().as_millis(),
         |_, _, _| FilterResult::Forward,
     );
+}
+
+/// The modifiers the seat currently holds.
+fn current_modifiers(state: &NescopeState) -> Modifiers {
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return Modifiers::default();
+    };
+    let state = keyboard.modifier_state();
+    Modifiers {
+        shift: state.shift,
+        ctrl: state.ctrl,
+        alt: state.alt,
+        altgr: state.iso_level3_shift,
+        logo: state.logo,
+    }
+}
+
+/// Hold or release a modifier family so the seat matches `desired`.
+///
+/// Smithay has no way to set the xkb mask directly, so the reconciler uses the
+/// real modifier keys: it presses the left key when the modifier should be
+/// held and releases whichever side is down when it should not. This keeps
+/// clients' `wl_keyboard.modifiers` in step with the state the keys are
+/// injected under.
+fn reconcile_modifiers(state: &mut NescopeState, desired: Modifiers) {
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return;
+    };
+    let current = keyboard.modifier_state();
+
+    let families = [
+        (current.shift, desired.shift, EVDEV_LEFTSHIFT, SHIFT_FAMILY),
+        (current.ctrl, desired.ctrl, EVDEV_LEFTCTRL, CTRL_FAMILY),
+        (current.alt, desired.alt, EVDEV_LEFTALT, ALT_FAMILY),
+        (current.logo, desired.logo, EVDEV_LEFTMETA, META_FAMILY),
+        (
+            current.iso_level3_shift,
+            desired.altgr,
+            EVDEV_RIGHTALT,
+            ALTGR_FAMILY,
+        ),
+    ];
+
+    for (held, wanted, press_code, family) in families {
+        if held == wanted {
+            continue;
+        }
+        let down = keyboard.pressed_keys();
+        if wanted {
+            let code = Keycode::from(press_code + 8);
+            if !down.contains(&code) {
+                inject_keycode(state, code, true);
+            }
+        } else {
+            for evdev in family {
+                let code = Keycode::from(evdev + 8);
+                if down.contains(&code) {
+                    inject_keycode(state, code, false);
+                }
+            }
+        }
+    }
+}
+
+/// Press or release the keycode that produces `keysym`, at its shift level.
+///
+/// `explicit` is the client's authoritative modifier mask. The level's
+/// modifier (Shift or AltGr) is held only for the injection and the seat is
+/// returned to `explicit` afterwards, so an uppercase tap does not leave Shift
+/// down and a mask-only client still gets the character it asked for.
+fn inject_keysym(state: &mut NescopeState, keysym: Keysym, pressed: bool, explicit: Modifiers) {
+    let Some(keyboard) = state.seat.get_keyboard() else {
+        return;
+    };
+    let found = keyboard.with_xkb_state(state, |context| {
+        let xkb = context.xkb().lock().unwrap();
+        // SAFETY: the keymap belongs to the locked `Xkb` state and the borrow
+        // is used only inside this closure.
+        let keymap = unsafe { xkb.keymap() };
+        keycode_for_keysym(keymap, keysym)
+    });
+    let Some((keycode, level)) = found else {
+        tracing::trace!(?keysym, "the host keymap produces no keycode for a keysym");
+        return;
+    };
+
+    reconcile_modifiers(state, explicit.union(level));
+    inject_keycode(state, keycode, pressed);
+    // The level modifiers were ours for this tap; the client's mask is what
+    // remains held.
+    reconcile_modifiers(state, explicit);
 }
 
 /// The evdev button a wire button index names: 0 left, 1 middle, 2 right.
@@ -972,16 +1181,57 @@ pub fn surface_under(state: &NescopeState) -> Option<(KeyboardFocusTarget, Point
 // Targeted input
 // ---------------------------------------------------------------------------
 
+/// Test-only observer for the production focus and injection path.
+///
+/// Records the `Window` a focus request resolved to and every keycode
+/// injection, so a test can prove the target was focused *before* its keys and
+/// that shifted taps held their level modifier. Nothing here exists in a
+/// release build.
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::cell::RefCell;
+
+    use smithay::desktop::Window;
+
+    /// One observed step of the production path.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Event {
+        /// `focus_window` resolved and focused this window.
+        Focused(Window),
+        /// One keycode was injected, in evdev numbering.
+        Key { keycode: u32, pressed: bool },
+    }
+
+    thread_local! {
+        static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Append one observed step.
+    pub fn record(event: Event) {
+        EVENTS.with(|events| events.borrow_mut().push(event));
+    }
+
+    /// Take everything recorded so far.
+    pub fn take() -> Vec<Event> {
+        EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::CalloopData;
+    use crate::state::{CalloopData, ClientState};
     use crate::window_ipc::CatalogPublisher;
     use calloop::EventLoop;
     use nesprotocol::v4::input::POINTER_COORDINATE_MAX;
     use smithay::input::keyboard::{Keysym, xkb};
     use smithay::reexports::wayland_server::Display;
     use smithay::utils::{Rectangle, Size};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use wayland_client::protocol::{wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_surface};
+    use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
     /// Build a targeted key frame exactly as `TargetedInput::encode` lays it out:
     /// `[version][window u32][kind=0][mode][action][symbol u32][usage u16]
@@ -1050,6 +1300,275 @@ mod tests {
         let context = xkb::Context::new(0);
         xkb::Keymap::new_from_names(&context, "", "", "us", "", None, 0)
             .expect("the us keymap compiles")
+    }
+
+    // ── A real Wayland client for the one window ─────────────────────────
+    //
+    // A `Window` cannot be fabricated: Smithay builds one from a live
+    // `xdg_toplevel`. This harness drives the smallest real client over a
+    // socketpair (compositor + xdg-shell + seat + keyboard) so the production
+    // focus and injection path runs against an actual mapped window and the
+    // keyboard events can be observed on the client side. It is not a display
+    // of the test's invention: the same globals and handlers nescope serves.
+
+    /// What the client saw on its keyboard.
+    #[derive(Debug, Clone, PartialEq)]
+    enum ClientEvent {
+        /// The seat entered the surface.
+        Entered,
+        /// A key event, with whether Shift was held when it arrived.
+        Key {
+            key: u32,
+            pressed: bool,
+            shift: bool,
+        },
+    }
+
+    struct TestClient {
+        globals: Vec<(u32, String, u32)>,
+        events: Vec<ClientEvent>,
+        shift_down: bool,
+        keyboard: Option<wl_keyboard::WlKeyboard>,
+    }
+
+    impl TestClient {
+        fn new() -> Self {
+            Self {
+                globals: Vec::new(),
+                events: Vec::new(),
+                shift_down: false,
+                keyboard: None,
+            }
+        }
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            _: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                state.globals.push((name, interface, version));
+            }
+        }
+    }
+
+    impl Dispatch<wl_compositor::WlCompositor, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: <wl_compositor::WlCompositor as Proxy>::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_surface::WlSurface, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: <wl_surface::WlSurface as Proxy>::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<wl_seat::WlSeat, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            seat: &wl_seat::WlSeat,
+            event: wl_seat::Event,
+            _: &(),
+            _: &Connection,
+            qhandle: &QueueHandle<Self>,
+        ) {
+            if let wl_seat::Event::Capabilities { capabilities } = event
+                && let WEnum::Value(capabilities) = capabilities
+                && capabilities.contains(wl_seat::Capability::Keyboard)
+                && state.keyboard.is_none()
+            {
+                state.keyboard = Some(seat.get_keyboard(qhandle, ()));
+            }
+        }
+    }
+
+    impl Dispatch<wl_keyboard::WlKeyboard, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            _: &wl_keyboard::WlKeyboard,
+            event: wl_keyboard::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                wl_keyboard::Event::Enter { .. } => state.events.push(ClientEvent::Entered),
+                wl_keyboard::Event::Key {
+                    key,
+                    state: key_state,
+                    ..
+                } => {
+                    let pressed = matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed));
+                    if key == EVDEV_LEFTSHIFT || key == EVDEV_RIGHTSHIFT {
+                        state.shift_down = pressed;
+                    }
+                    state.events.push(ClientEvent::Key {
+                        key,
+                        pressed,
+                        shift: state.shift_down,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            wm_base: &xdg_wm_base::XdgWmBase,
+            event: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                surface.ack_configure(serial);
+            }
+        }
+    }
+
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: <xdg_toplevel::XdgToplevel as Proxy>::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    /// The client end of a socketpair plus its pending protocol state.
+    struct Harness {
+        connection: Connection,
+        queue: EventQueue<TestClient>,
+        client: TestClient,
+    }
+
+    impl Harness {
+        /// Flush the client's requests, let the compositor answer, then read
+        /// whatever came back. Every socket is non-blocking, so this never
+        /// waits for an event that is not there.
+        fn exchange(&mut self, display: &mut Display<NescopeState>, state: &mut NescopeState) {
+            self.connection.flush().expect("client requests flush");
+            display.dispatch_clients(state).expect("server dispatch");
+            display.flush_clients().expect("server reply flush");
+            self.read_events();
+        }
+
+        fn read_events(&mut self) {
+            if let Some(guard) = self.connection.prepare_read() {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(error))
+                        if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(error) => panic!("client read failed: {error}"),
+                }
+            }
+            self.queue
+                .dispatch_pending(&mut self.client)
+                .expect("client events dispatch");
+        }
+
+        fn global(&self, interface: &str) -> (u32, u32) {
+            self.client
+                .globals
+                .iter()
+                .find(|(_, name, _)| name == interface)
+                .map(|(name, _, version)| (*name, *version))
+                .unwrap_or_else(|| panic!("the compositor advertises {interface}"))
+        }
+    }
+
+    /// Map one real xdg-toplevel window through a live client.
+    fn mapped_window(display: &mut Display<NescopeState>, state: &mut NescopeState) -> Harness {
+        let (server_socket, client_socket) = UnixStream::pair().expect("a socketpair");
+        client_socket
+            .set_nonblocking(true)
+            .expect("a non-blocking client socket");
+        display
+            .handle()
+            .insert_client(
+                server_socket,
+                Arc::new(ClientState {
+                    compositor_state: smithay::wayland::compositor::CompositorClientState::default(
+                    ),
+                }),
+            )
+            .expect("a client");
+
+        let connection = Connection::from_socket(client_socket).expect("a client connection");
+        let queue = connection.new_event_queue::<TestClient>();
+        let qhandle = queue.handle();
+        let mut harness = Harness {
+            connection,
+            queue,
+            client: TestClient::new(),
+        };
+
+        let registry = harness.connection.display().get_registry(&qhandle, ());
+        harness.exchange(display, state);
+
+        let (compositor_name, compositor_version) = harness.global("wl_compositor");
+        let compositor: wl_compositor::WlCompositor =
+            registry.bind(compositor_name, compositor_version.min(4), &qhandle, ());
+        let (wm_base_name, wm_base_version) = harness.global("xdg_wm_base");
+        let wm_base: xdg_wm_base::XdgWmBase =
+            registry.bind(wm_base_name, wm_base_version, &qhandle, ());
+        let (seat_name, seat_version) = harness.global("wl_seat");
+        let _seat: wl_seat::WlSeat = registry.bind(seat_name, seat_version.min(9), &qhandle, ());
+        harness.exchange(display, state); // capabilities, then get_keyboard
+
+        harness.exchange(display, state); // keymap for the new keyboard
+
+        let surface = compositor.create_surface(&qhandle, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qhandle, ());
+        let _toplevel = xdg_surface.get_toplevel(&qhandle, ());
+        surface.commit();
+        harness.exchange(display, state); // new_toplevel: map + focus
+        harness.exchange(display, state); // configure ack, keymap, enter
+
+        harness
     }
 
     #[test]
@@ -1159,11 +1678,14 @@ mod tests {
     #[test]
     fn a_keysym_is_mapped_to_the_host_layout() {
         let keymap = us_keymap();
-        let a = keycode_for_keysym(&keymap, Keysym::new(0x61)).expect("a is on the us layout");
+        let (a, level) =
+            keycode_for_keysym(&keymap, Keysym::new(0x61)).expect("a is on the us layout");
         assert_eq!(a.raw(), 38, "evdev KEY_A is X11 keycode 38");
-        let shift =
+        assert!(!level.shift, "the base level needs no modifier");
+        let (shift, level) =
             keycode_for_keysym(&keymap, Keysym::new(0xffe1)).expect("shift is on the us layout");
         assert_eq!(shift.raw(), 50, "evdev KEY_LEFTSHIFT is X11 keycode 50");
+        assert!(!level.shift, "Shift itself is the base level of its key");
         assert!(
             keycode_for_keysym(&keymap, Keysym::new(0x1008ff00)).is_none(),
             "a symbol the layout does not produce has no keycode"
@@ -1171,11 +1693,220 @@ mod tests {
     }
 
     #[test]
+    fn a_shifted_keysym_selects_its_shift_level() {
+        let keymap = us_keymap();
+        let (code, level) =
+            keycode_for_keysym(&keymap, Keysym::new(0x41)).expect("A is on the us layout");
+        assert_eq!(code.raw(), 38, "A is the shifted level of the a key");
+        assert!(level.shift, "A needs Shift held");
+        assert!(!level.altgr);
+
+        let (code, level) =
+            keycode_for_keysym(&keymap, Keysym::new(0x21)).expect("! is on the us layout");
+        assert_eq!(code.raw(), 10, "! is the shifted level of the 1 key");
+        assert!(level.shift, "! needs Shift held");
+    }
+
+    #[test]
+    fn the_explicit_modifier_mask_is_applied() {
+        let (_display, mut state) = headless();
+        probe::take();
+
+        // A mask-only client holds Shift in the mask but sends no Shift key.
+        process_input(
+            InputEvent::KeySym {
+                keysym: 0x61,
+                pressed: true,
+                modifiers: nesprotocol::v4::input::INPUT_MODIFIER_SHIFT,
+            },
+            &mut state,
+        );
+
+        let observed = probe::take();
+        let shift_at = observed
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    probe::Event::Key {
+                        keycode: 42,
+                        pressed: true
+                    }
+                )
+            })
+            .expect("the mask synthesized a Shift press");
+        let key_at = observed
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    probe::Event::Key {
+                        keycode: 30,
+                        pressed: true
+                    }
+                )
+            })
+            .expect("the a key was injected");
+        assert!(
+            shift_at < key_at,
+            "Shift is held before the key it modifies is injected"
+        );
+        assert!(
+            state
+                .seat
+                .get_keyboard()
+                .expect("the headless seat has a keyboard")
+                .modifier_state()
+                .shift,
+            "the explicit mask is what remains held"
+        );
+
+        // A later mask without Shift is authoritative too: Shift is released.
+        process_input(
+            InputEvent::KeySym {
+                keysym: 0x61,
+                pressed: false,
+                modifiers: 0,
+            },
+            &mut state,
+        );
+        assert!(
+            !state
+                .seat
+                .get_keyboard()
+                .expect("the headless seat has a keyboard")
+                .modifier_state()
+                .shift,
+            "a mask that omits Shift releases the stale one"
+        );
+    }
+
+    #[test]
     fn a_text_commit_reaches_the_focused_surface() {
-        // Text is committed one Unicode keysym at a time; each becomes a press
-        // and a release on whatever surface has keyboard focus.
-        assert_eq!(text_keysyms("Aé!"), vec![0x41, 0xe9, 0x21]);
-        assert!(text_keysyms("").is_empty());
+        let (mut display, mut state) = headless();
+        let mut harness = mapped_window(&mut display, &mut state);
+
+        let window = state
+            .space
+            .elements()
+            .next()
+            .cloned()
+            .expect("the client's window is mapped");
+        assert_eq!(
+            state.window_by_id(1),
+            Some(window.clone()),
+            "the catalog named the window 1"
+        );
+        assert!(
+            harness.client.events.contains(&ClientEvent::Entered),
+            "the seat entered the window while mapping it"
+        );
+
+        harness.client.events.clear();
+        probe::take();
+
+        process_targeted_input(
+            TargetedInput {
+                window: 1,
+                event: InputEvent::TextCommit("A!".into()),
+            },
+            &mut state,
+        );
+        harness.exchange(&mut display, &mut state);
+        harness.read_events();
+
+        // The production path focused the target before it injected anything.
+        let observed = probe::take();
+        let focus_at = observed
+            .iter()
+            .position(|event| matches!(event, probe::Event::Focused(focused) if *focused == window))
+            .expect("focus_window ran for the target");
+        let first_key = observed
+            .iter()
+            .position(|event| matches!(event, probe::Event::Key { .. }))
+            .expect("the commit injected keys");
+        assert!(
+            focus_at < first_key,
+            "the window was focused before the first key"
+        );
+
+        // The client saw Shift held for both uppercase/shifted characters.
+        let key_shift = |wanted: u32| {
+            harness.client.events.iter().find_map(|event| match event {
+                ClientEvent::Key {
+                    key,
+                    pressed: true,
+                    shift,
+                } if *key == wanted => Some(*shift),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            key_shift(30),
+            Some(true),
+            "A (KEY_A) reached the surface with Shift held"
+        );
+        assert_eq!(
+            key_shift(2),
+            Some(true),
+            "! (KEY_1) reached the surface with Shift held"
+        );
+
+        if let Some(enter_at) = harness
+            .client
+            .events
+            .iter()
+            .position(|event| *event == ClientEvent::Entered)
+            && let Some(a_at) = harness.client.events.iter().position(|event| {
+                matches!(
+                    event,
+                    ClientEvent::Key {
+                        key: 30,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        {
+            assert!(
+                enter_at < a_at,
+                "the surface got focus before it got the key"
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_tap_release_is_skipped() {
+        // The press was committed as text; the release has no key to release.
+        let frame = key_frame(7, 0, 1, 0xe9, 0, 0, Some("é"));
+        assert!(
+            matches!(decode_ipc_frame(&frame), Some(IpcFrame::Ignored)),
+            "a text tap's release is a well-formed frame with nothing to inject"
+        );
+    }
+
+    #[test]
+    fn a_physical_commit_is_text_too() {
+        // A physical key that carries a commit is an IME event, not a position.
+        let frame = key_frame(7, 1, 0, 0, 0x04, 0, Some("é"));
+        let Some(IpcFrame::Targeted(targeted)) = decode_ipc_frame(&frame) else {
+            panic!("a physical commit decodes as targeted");
+        };
+        assert!(matches!(targeted.event, InputEvent::TextCommit(text) if text == "é"));
+    }
+
+    #[test]
+    fn a_v2_mouse_move_stays_legacy() {
+        // Five bytes starting with 1 is a v2 mouse move, not a targeted header.
+        let mut frame = vec![1u8];
+        frame.extend_from_slice(&10i16.to_le_bytes());
+        frame.extend_from_slice(&(-1i16).to_le_bytes());
+        let Some(IpcFrame::Legacy(InputEvent::MouseMoveRelative { dx, dy })) =
+            decode_ipc_frame(&frame)
+        else {
+            panic!("a five-byte move keeps its v2 meaning");
+        };
+        assert_eq!((dx, dy), (10.0, -1.0));
     }
 
     #[test]
@@ -1215,9 +1946,16 @@ mod tests {
 
     #[test]
     fn a_targeted_key_focuses_its_window_before_injection() {
-        let (_display, mut state) = headless();
-        // With no window mapped there is nothing to focus; the refusal happens
-        // before any seat event, so the keyboard focus stays empty.
+        let (mut display, mut state) = headless();
+        let _harness = mapped_window(&mut display, &mut state);
+        let window = state
+            .space
+            .elements()
+            .next()
+            .cloned()
+            .expect("the client's window is mapped");
+
+        probe::take();
         process_targeted_input(
             TargetedInput {
                 window: 1,
@@ -1229,13 +1967,27 @@ mod tests {
             },
             &mut state,
         );
+
+        let observed = probe::take();
+        let focus_at = observed
+            .iter()
+            .position(|event| matches!(event, probe::Event::Focused(focused) if *focused == window))
+            .expect("the production path focused the target");
+        let key_at = observed
+            .iter()
+            .position(|event| {
+                matches!(
+                    event,
+                    probe::Event::Key {
+                        keycode: 30,
+                        pressed: true
+                    }
+                )
+            })
+            .expect("the key was injected");
         assert!(
-            state
-                .seat
-                .get_keyboard()
-                .expect("the headless seat has a keyboard")
-                .current_focus()
-                .is_none()
+            focus_at < key_at,
+            "focus_window ran before the key, not the other way round"
         );
     }
 }
