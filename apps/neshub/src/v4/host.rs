@@ -277,6 +277,8 @@ pub enum V4Output {
     /// normal close so a client can tell a protocol refusal from a session that
     /// finished.
     Close {
+        /// Whose connection to close: the peer that sent the unreadable frame.
+        client: ClientId,
         /// The application close code; never zero.
         code: u32,
         /// Why, for the peer's log and ours.
@@ -288,6 +290,47 @@ pub enum V4Output {
     /// subscription for a window ends, and `BufferAck` after the sessions have
     /// finished with an exported frame.
     WindowIpc(WindowIpc),
+}
+
+/// One host output as the connection it addresses sees it.
+///
+/// The address is gone because the connection already knows whose it is: a
+/// connection task writes only the outputs [`client_output`] returned for its
+/// own [`ClientId`]. Splitting here keeps the host's output list flat — one
+/// `Vec<V4Output>` per event, as before — while a connection never has to
+/// inspect a `client` field or guess whether a message is its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientOutput {
+    /// One complete control envelope, without the stream's length prefix.
+    Control(Vec<u8>),
+    /// One complete media datagram, header included.
+    Video(Vec<u8>),
+    /// Close this client's connection with a non-zero application code.
+    Close {
+        /// The application close code; never zero.
+        code: u32,
+        /// Why, for the peer's log and ours.
+        reason: &'static str,
+    },
+}
+
+/// Split one host output into the client it addresses and what that client's
+/// connection should handle.
+///
+/// `None` only for [`V4Output::WindowIpc`], which belongs to the compositor.
+/// Every client-addressed output is returned, so a router that uses this
+/// cannot silently drop a client's control, media or close.
+pub fn client_output(output: V4Output) -> Option<(ClientId, ClientOutput)> {
+    match output {
+        V4Output::Control { client, bytes } => Some((client, ClientOutput::Control(bytes))),
+        V4Output::Video { client, datagram } => Some((client, ClientOutput::Video(datagram))),
+        V4Output::Close {
+            client,
+            code,
+            reason,
+        } => Some((client, ClientOutput::Close { code, reason })),
+        V4Output::WindowIpc(_) => None,
+    }
 }
 
 /// Which producer a window's next session would use.
@@ -2099,6 +2142,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                     "closing the connection: a control frame is not an envelope: {error}"
                 );
                 return vec![V4Output::Close {
+                    client,
                     code: CLOSE_UNREADABLE_CONTROL,
                     reason: "control frame is not an envelope",
                 }];
@@ -2502,7 +2546,10 @@ async fn write_outputs<F: StoredFrame + 'static>(
             }
             // The host already logged the reason. Closing is the loop's job, so
             // the peer learns why instead of seeing a stream that went quiet.
-            V4Output::Close { code, reason } => {
+            // The session serves one connection and that connection sent the
+            // frame, so the address is the same for all of them here; a
+            // multi-client loop matches it against its own client id.
+            V4Output::Close { code, reason, .. } => {
                 return Some(SessionEnd::Unreadable { code, reason });
             }
             // A request or cancel for the compositor. It is not client traffic
@@ -2844,6 +2891,47 @@ mod tests {
     const WINDOW: WindowId = 1;
     const CLIENT: ClientId = V4_CLIENT;
     const SEQ: u32 = 9;
+
+    #[test]
+    fn a_close_names_the_client_it_closes() {
+        let output = V4Output::Close {
+            client: 7,
+            code: 0x20,
+            reason: "bad control",
+        };
+        assert_eq!(
+            client_output(output),
+            Some((
+                7,
+                ClientOutput::Close {
+                    code: 0x20,
+                    reason: "bad control"
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn client_and_window_outputs_are_separated() {
+        assert_eq!(
+            client_output(V4Output::Control {
+                client: 3,
+                bytes: vec![1]
+            }),
+            Some((3, ClientOutput::Control(vec![1])))
+        );
+        assert_eq!(
+            client_output(V4Output::Video {
+                client: 4,
+                datagram: vec![2]
+            }),
+            Some((4, ClientOutput::Video(vec![2])))
+        );
+        assert_eq!(
+            client_output(V4Output::WindowIpc(WindowIpc::BufferCancel(9))),
+            None
+        );
+    }
 
     /// One call the host made on the layer's command sink.
     #[derive(Debug, PartialEq, Eq)]
