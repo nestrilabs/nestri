@@ -244,6 +244,17 @@ ignored tests.
 
 ## Blocked steps
 
+- **Full IME text input** — BLOCKED / partial. The client now enables IME on the
+  v4 window, routes `WindowEvent::Ime(Commit(_))` through `ControlUi::ime_text`
+  as a text-carrying key event, and nescope turns that into text taps. But
+  nescope has no text-input manager: `InputEvent::TextCommit` maps each character
+  to a Unicode keysym and looks for that keysym on the **host** keymap
+  (`keycode_for_keysym`). A character the host keymap cannot produce is refused
+  and traced as `the host keymap produces no keycode for a keysym`; it is not
+  delivered by another path. So the wiring is live for characters the host
+  layout covers, but this is not full IME text support and no CJK/live IME pass
+  is claimed. A future fix needs a text-input protocol or virtual-keyboard path
+  on the host, not a keysym search.
 - **Live `DragHeld` refusal through the UI** — BLOCKED for the reason above:
   the client releases the drag before sending the decision, so the host grants.
   The host refusal itself is unit-tested; it is not claimed as a live pass.

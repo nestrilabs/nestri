@@ -794,6 +794,8 @@ impl MultiWindowApp {
                 .create_window(attrs)
                 .with_context(|| format!("opening the native window for {}", spec.id))?,
         );
+        // Input-method commits are routed to this presenter as text.
+        window.set_ime_allowed(true);
 
         let surface: Arc<dyn PresentSurface> = Arc::new(WinitSurface(window.clone()));
         // A cursor of its own until a session hands over the host's.
@@ -1074,6 +1076,16 @@ impl MultiWindowApp {
                         }
                         InputRoute::Menu(action) => menu_action = Some(action),
                         InputRoute::Dropped => {}
+                    }
+                }
+                WindowEvent::Ime(ime) => {
+                    if let Some(text) = crate::input::map_ime(ime)
+                        && let InputRoute::Send(input) = presenter.control.ime_text(&text)
+                    {
+                        presenter
+                            .session
+                            .session
+                            .send_command(SessionCommand::Input(input));
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {

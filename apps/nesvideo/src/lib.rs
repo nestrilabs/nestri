@@ -781,6 +781,11 @@ impl NestriApp {
             let Source::V4(config) = source else {
                 unreachable!("checked just above")
             };
+            // IME commits are input for the presented window. Without this the
+            // window never receives an `Ime` event at all.
+            if let Some(window) = &self.window {
+                window.set_ime_allowed(true);
+            }
             // The selected window is the presenter's remote id; input and the
             // lease are addressed to it. A session with no window has nothing
             // to address, so it stays a picture with no input state. The
@@ -1245,6 +1250,15 @@ impl NestriApp {
                             );
                         }
                         InputRoute::Dropped => {}
+                    }
+                }
+                WindowEvent::Ime(ime) => {
+                    // Only a commit is text. A preedit is the composition still
+                    // being edited and would type characters not yet accepted.
+                    if let Some(text) = crate::input::map_ime(ime)
+                        && let InputRoute::Send(input) = control.ime_text(&text)
+                    {
+                        commands.push(v4::SessionCommand::Input(input));
                     }
                 }
                 WindowEvent::CursorMoved { position, .. } => {

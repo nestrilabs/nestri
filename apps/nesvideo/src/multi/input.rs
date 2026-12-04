@@ -459,6 +459,29 @@ impl ControlUi {
         InputRoute::Send(InputMessage::Key(key_input(self.window, &mapped)))
     }
 
+    /// Route one IME commit as text for this window.
+    ///
+    /// The host has no text-input manager, so a commit is sent as a key event
+    /// carrying the text and no position; nescope turns it into a text tap. Only
+    /// a controller's commit is sent. A preedit never reaches here: it is the
+    /// composition still being edited.
+    pub fn ime_text(&mut self, text: &str) -> InputRoute {
+        if !self.is_controller() || text.is_empty() {
+            return InputRoute::Dropped;
+        }
+        let Some(mapped) = map_parts(
+            self.mode,
+            None,
+            None,
+            Some(text),
+            KeyAction::Down,
+            &mut self.modifiers,
+        ) else {
+            return InputRoute::Dropped;
+        };
+        InputRoute::Send(InputMessage::Key(key_input(self.window, &mapped)))
+    }
+
     /// Route pointer motion, in millionths of the window's width and height.
     ///
     /// The position is recorded even for a viewer: it is that presenter's own
@@ -969,6 +992,27 @@ mod tests {
             (500_000, 500_000),
             "a viewer still tracks its pointer: that is the presence it sends"
         );
+    }
+
+    #[test]
+    fn an_ime_commit_is_text_and_only_for_the_controller() {
+        let mut ui = ui(7);
+        assert_eq!(
+            ui.ime_text("日本"),
+            InputRoute::Dropped,
+            "a viewer's commit is not sent"
+        );
+        ui.request_control().expect("a viewer may ask");
+        ui.granted(1);
+
+        let InputRoute::Send(InputMessage::Key(key)) = ui.ime_text("日本") else {
+            panic!("a controller's commit is sent as text");
+        };
+        assert_eq!(key.window, 7);
+        assert_eq!(key.action, KeyAction::Down);
+        assert_eq!(key.text.as_deref(), Some("日本"));
+        assert_eq!((key.symbol, key.usage), (0, 0), "a commit has no position");
+        assert_eq!(ui.ime_text(""), InputRoute::Dropped);
     }
 
     #[test]
