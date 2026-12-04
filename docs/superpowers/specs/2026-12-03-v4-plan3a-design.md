@@ -1,11 +1,9 @@
 # v4 Plan 3A — Multi-window presentation and multi-client isolation
 
-> **Status:** design proposal for review. No implementation task starts until
-> the two transport/presentation decisions below are accepted.
->
-> This document is a planning artifact, not an executable task plan. Once the
-> decisions are settled, the task sketch becomes a normal
-> `docs/superpowers/plans/YYYY-MM-DD-*.md` plan with TDD steps.
+> **Status:** accepted and implemented as Plan 3A. The task plan is
+> `docs/superpowers/plans/2026-12-03-v4-plan3a.md`; the architecture record and
+> carried limits are `docs/v4-plan3a.md`, and the recorded live run is
+> `docs/v4-plan3a-acceptance.md`.
 
 **Goal:** one client process presents several remote windows from one host, and
 one host serves several client connections without one client's session,
