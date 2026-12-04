@@ -35,11 +35,15 @@ XDG_RUNTIME_DIR="$BASE/run" ./target/debug/neshub --v4 --relay none \
   >"$BASE/neshub.log" 2>&1 &
 TICKET=$(grep -o 'nestri:[^ ]*' "$BASE/neshub.log" | head -1)
 
+# neshub's input listener serves one peer; the acceptance tee sits between.
+python3 /tmp/task3b-10/proxy.py "$BASE/input.sock" "$BASE/input-proxy.sock" &
+sleep 0.3
+
 # Display A: the acceptance compositor and alacritty.
 XDG_RUNTIME_DIR="$BASE/run" ./target/debug/nescope \
   --socket task3b10-wayland --width 1920 --height 1080 \
   --render-device /dev/dri/renderD128 \
-  --input-ipc "$BASE/input.sock" \
+  --input-ipc "$BASE/input-proxy.sock" \
   --window-ipc "$BASE/window.sock" --xwayland --x-display 9 \
   >"$BASE/nescope.log" 2>&1 &
 XDG_RUNTIME_DIR="$BASE/run" WAYLAND_DISPLAY=task3b10-wayland \
@@ -82,8 +86,10 @@ Input was driven with two throwaway tools outside the repository:
   `[version=1][window u32][kind][mode/action/symbol/usage/mods/text]`.
 
 Raw evidence is in `/tmp/task3b-10/`: `frames.jsonl`, `clientA.log`,
-`clientB.log`, `neshub.log`, `nescope.log`, `cursor_*.png`. Frame numbers below
-are 1-based lines of `frames.jsonl`.
+`clientB.log`, `neshub.log`, `nescope.log`, `cursor_*.png`, `typed.log`,
+`viewer_rejection.txt`, `killA.time`, `workspace-test.log`,
+`nesvideo-test.log`, `workspace-check.log`. Frame numbers below are 1-based
+lines of `frames.jsonl`.
 
 ## Recorded run
 
@@ -241,6 +247,12 @@ ignored tests.
 - **Live `DragHeld` refusal through the UI** — BLOCKED for the reason above:
   the client releases the drag before sending the decision, so the host grants.
   The host refusal itself is unit-tested; it is not claimed as a live pass.
+- **Live second-client drag during the first drag** — BLOCKED: the run did not
+  save a `frames_added` measurement for the concurrent attempt. The viewer
+  drop is code-enforced and unit-tested, not claimed live here.
+- **Controller idle timeout** — unit-tested by
+  `an_idle_controller_loses_its_lease_and_held_inputs`; the live run exercised
+  disconnect, not the 15-minute idle path.
 - **Two controllers on one window** — not applicable: the protocol allows one
   controller per window. Held-input isolation between connections is covered
   by `input_lease`'s disconnect tests and by the live disconnect release.
