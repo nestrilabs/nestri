@@ -26,6 +26,8 @@ tracing-subscriber.workspace = true
 
 # Windowing
 winit.workspace = true
+# Logical key mode: winit's logical key resolved to an XKB keysym.
+xkbcommon.workspace = true
 
 # Debug overlay: our renderer (0069), not a toolkit
 nespaint = { path = "../../crates/nespaint" }

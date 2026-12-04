@@ -2,6 +2,7 @@ mod cadence;
 mod debug_overlay;
 mod dump;
 mod file_src;
+pub mod input;
 mod lobby;
 pub mod metrics;
 pub mod multi;
