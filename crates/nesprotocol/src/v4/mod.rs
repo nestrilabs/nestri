@@ -23,6 +23,7 @@ pub mod control;
 pub mod errors;
 pub mod fec;
 pub mod ids;
+pub mod input;
 pub mod layer_ipc;
 pub mod media;
 pub mod report;

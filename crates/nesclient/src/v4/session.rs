@@ -609,6 +609,19 @@ impl ClientSession {
             | ControlMessage::Unsubscribe { .. }
             | ControlMessage::BitrateUpdate { .. }
             | ControlMessage::RequestKeyframe { .. } => {}
+            // Input and control-lease messages belong to the client's input
+            // layer (Plan 3B Task 2). They decode here so the wire is complete,
+            // but this core has no route for them yet: a lease grant changes no
+            // subscription, and a key is not a catalog event.
+            ControlMessage::InputHello { .. }
+            | ControlMessage::ControlRequest { .. }
+            | ControlMessage::ControlRequested { .. }
+            | ControlMessage::ControlDecision { .. }
+            | ControlMessage::ControlGranted { .. }
+            | ControlMessage::ControlReleased { .. }
+            | ControlMessage::KeyInput(_)
+            | ControlMessage::PointerInput(_)
+            | ControlMessage::InputRejected { .. } => {}
         }
 
         SessionOutcome {

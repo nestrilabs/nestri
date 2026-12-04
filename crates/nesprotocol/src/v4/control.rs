@@ -3,8 +3,9 @@
 //! Everything that is not media travels here: the handshake's `Hello`, catalog
 //! updates (`WindowOpened`, `WindowChanged`, `WindowClosed`, `PrimaryChanged`),
 //! subscriptions, stream assignments, receiver reports, bitrate requests,
-//! keyframe requests, clock probes and typed errors. It is the reliable side of
-//! the session; no media payload belongs in any of it.
+//! keyframe requests, clock probes, typed errors, and the Plan 3B input and
+//! control-lease messages. It is the reliable side of the session; no media
+//! payload belongs in any of it.
 //!
 //! # Envelope
 //!
@@ -63,6 +64,26 @@
 //! 0x0280  Error::message (UTF-8)
 //! 0x0281  ReceiverReport (nested body from `v4::report`)
 //! 0x0282  ClockProbe (fixed 40-byte value from `v4::clock`)
+//! 0x0283  InputHello/KeyInput::mode (u8, an `InputMode`)
+//! 0x0284  InputHello::capabilities (u16 bitmask)
+//! 0x0285  InputHello::client_layout (UTF-8, absent for none)
+//! 0x0286  KeyInput::action (u8, a `KeyAction`)
+//! 0x0287  KeyInput::symbol (u32, XKB keysym)
+//! 0x0288  KeyInput::usage (u16, USB HID usage)
+//! 0x0289  KeyInput::modifiers (u16 bitmask)
+//! 0x028A  KeyInput::text (UTF-8, absent when nothing is committed)
+//! 0x028B  PointerInput::x (u32, millionths)
+//! 0x028C  PointerInput::y (u32, millionths)
+//! 0x028D  PointerInput::kind (u8, a `PointerKind`)
+//! 0x028E  PointerInput::button (u8)
+//! 0x028F  PointerInput::amount (i32, thousandths of a scroll step)
+//! 0x0290  ControlRequested::request_id (u64)
+//! 0x0291  ControlRequested::requester_label (UTF-8, absent for none)
+//! 0x0292  ControlGranted::controller_label (UTF-8, absent for none)
+//! 0x0293  ControlGranted::lease (u64)
+//! 0x0294  ControlReleased::reason (u16)
+//! 0x0295  InputRejected::reason (u16)
+//! 0x0296  ControlDecision::accept (flag)
 //! ```
 //!
 //! [`ClientProfile`] is **fixed-layout**: the value of `0x0264` / `0x027B` is
@@ -93,8 +114,12 @@
 //! is refused. A stream assignment whose
 //! descriptor names a different stream, or a video descriptor whose window is
 //! not the message's window, is contradictory and refused. Flags are 0 or 1
-//! only. The reserved bit 0 of `audio_layouts` is masked off rather than
-//! refused.
+//! only. A pointer coordinate above
+//! [`POINTER_COORDINATE_MAX`] is outside
+//! the window and refused rather than clamped. An input mode, key action or
+//! pointer kind byte this build does not name is refused rather than read as
+//! the first variant, since the fields mean different things per mode. The
+//! reserved bit 0 of `audio_layouts` is masked off rather than refused.
 //!
 //! Unknown *tags* are still skipped: a later peer's field is not a reason to
 //! refuse a message whose known fields are all present.
@@ -105,6 +130,9 @@ use super::audio::{
 };
 use super::clock::{CLOCK_PROBE_LEN, ClockProbe, decode_clock_probe, encode_clock_probe};
 use super::ids::{StreamId, WindowId};
+use super::input::{
+    InputMode, KeyAction, KeyInput, POINTER_COORDINATE_MAX, PointerInput, PointerKind,
+};
 use super::media::{StreamDescriptor, decode_stream_descriptor, encode_stream_descriptor};
 use super::report::{ReceiverReport, decode_receiver_report, encode_receiver_report};
 use super::wire::{Envelope, MAX_CONTROL_BODY, Tlv, find_tlv, put_tlv, read_tlvs};
@@ -137,6 +165,24 @@ pub const KIND_CLOCK_PROBE: u16 = 0x010A;
 pub const KIND_ERROR: u16 = 0x010B;
 /// `RequestKeyframe`: a client asks for a keyframe on one assigned stream.
 pub const KIND_REQUEST_KEYFRAME: u16 = 0x010C;
+/// `InputHello`: a client's key mode, capabilities and layout tag.
+pub const KIND_INPUT_HELLO: u16 = 0x010D;
+/// `ControlRequest`: a viewer asks for a window's input lease.
+pub const KIND_CONTROL_REQUEST: u16 = 0x010E;
+/// `ControlRequested`: the host relays a request to the current controller.
+pub const KIND_CONTROL_REQUESTED: u16 = 0x010F;
+/// `ControlDecision`: the controller accepts or declines a relayed request.
+pub const KIND_CONTROL_DECISION: u16 = 0x0110;
+/// `ControlGranted`: a window's lease now belongs to one client.
+pub const KIND_CONTROL_GRANTED: u16 = 0x0111;
+/// `ControlReleased`: a lease ended, with its reason.
+pub const KIND_CONTROL_RELEASED: u16 = 0x0112;
+/// `KeyInput`: one keyboard event for a window.
+pub const KIND_KEY_INPUT: u16 = 0x0113;
+/// `PointerInput`: one pointer event for a window.
+pub const KIND_POINTER_INPUT: u16 = 0x0114;
+/// `InputRejected`: the host refused input and names why.
+pub const KIND_INPUT_REJECTED: u16 = 0x0115;
 
 // ── General control fields, 0x0262..=0x7FFF ─────────────────────
 
@@ -211,6 +257,53 @@ pub const TAG_ERROR_MESSAGE: u16 = 0x0280;
 pub const TAG_RECEIVER_REPORT: u16 = 0x0281;
 /// Tag carrying a [`ClockProbe`]'s fixed 40-byte value.
 pub const TAG_CLOCK_PROBE: u16 = 0x0282;
+
+/// Tag for an input message's [`InputMode`] (`u8`).
+pub const TAG_INPUT_MODE: u16 = 0x0283;
+/// Tag for `InputHello`'s capability bitmask (`u16`).
+pub const TAG_INPUT_CAPABILITIES: u16 = 0x0284;
+/// Tag for `InputHello`'s diagnostic layout tag (UTF-8, absent for none).
+///
+/// Free-form and for diagnostics only: the host routes by keysym or HID usage,
+/// never by trusting this string.
+pub const TAG_INPUT_CLIENT_LAYOUT: u16 = 0x0285;
+/// Tag for a key's [`KeyAction`] (`u8`).
+pub const TAG_INPUT_ACTION: u16 = 0x0286;
+/// Tag for [`KeyInput::symbol`] (`u32`, XKB
+/// keysym).
+pub const TAG_KEY_SYMBOL: u16 = 0x0287;
+/// Tag for [`KeyInput::usage`] (`u16`, USB HID
+/// usage).
+pub const TAG_KEY_USAGE: u16 = 0x0288;
+/// Tag for a key's modifier bitmask (`u16`).
+pub const TAG_INPUT_MODIFIERS: u16 = 0x0289;
+/// Tag for [`KeyInput::text`] (UTF-8; absent
+/// when the key commits nothing).
+pub const TAG_KEY_TEXT: u16 = 0x028A;
+/// Tag for a pointer's horizontal position (`u32`, millionths).
+pub const TAG_POINTER_X: u16 = 0x028B;
+/// Tag for a pointer's vertical position (`u32`, millionths).
+pub const TAG_POINTER_Y: u16 = 0x028C;
+/// Tag for a pointer's [`PointerKind`] (`u8`).
+pub const TAG_POINTER_KIND: u16 = 0x028D;
+/// Tag for a pointer's button number (`u8`).
+pub const TAG_POINTER_BUTTON: u16 = 0x028E;
+/// Tag for a pointer's scroll amount (`i32`, thousandths of a step).
+pub const TAG_POINTER_AMOUNT: u16 = 0x028F;
+/// Tag for a control request's id (`u64`), chosen by the requester.
+pub const TAG_REQUEST_ID: u16 = 0x0290;
+/// Tag for the requester's display label (UTF-8, absent for none).
+pub const TAG_REQUESTER_LABEL: u16 = 0x0291;
+/// Tag for the controller's display label (UTF-8, absent for none).
+pub const TAG_CONTROLLER_LABEL: u16 = 0x0292;
+/// Tag for a grant's lease number (`u64`).
+pub const TAG_CONTROL_LEASE: u16 = 0x0293;
+/// Tag for a release's reason (`u16`).
+pub const TAG_RELEASE_REASON: u16 = 0x0294;
+/// Tag for an input rejection's reason (`u16`).
+pub const TAG_REJECT_REASON: u16 = 0x0295;
+/// Tag for a control decision's verdict (flag: 1 accept, 0 decline).
+pub const TAG_DECISION_ACCEPT: u16 = 0x0296;
 
 // ── Audio layout capabilities ───────────────────────────────────
 
@@ -514,6 +607,81 @@ pub enum ControlMessage {
         /// The assigned stream id the request is about. Never zero.
         stream: StreamId,
     },
+    /// How this connection will send keys, and what it can do.
+    ///
+    /// Sent once per connection. It grants nothing: a client is still a viewer
+    /// until a `ControlGranted` names it. The layout tag is diagnostics — the
+    /// host routes by keysym or HID usage, never by parsing it.
+    InputHello {
+        /// Logical keysyms or physical HID usages.
+        mode: InputMode,
+        /// A bitmask of [`INPUT_CAP_TEXT`](super::input::INPUT_CAP_TEXT) and
+        /// its siblings.
+        capabilities: u16,
+        /// The client's own layout tag, for a human reading a log. Absent when
+        /// the client has none.
+        client_layout: Option<String>,
+    },
+    /// A viewer asks for one window's input lease.
+    ControlRequest {
+        /// The window the requester wants to drive.
+        window: WindowId,
+    },
+    /// The host relays a request to the window's current controller.
+    ///
+    /// This is the only message that tells a controller somebody else is
+    /// asking; the requester never addresses the controller directly.
+    ControlRequested {
+        /// The window the request is about.
+        window: WindowId,
+        /// The requester's id for this request, echoed in the decision.
+        request_id: u64,
+        /// A display label for the requester, when it has one.
+        requester_label: Option<String>,
+    },
+    /// The current controller accepts or declines a relayed request.
+    ControlDecision {
+        /// The `request_id` from the `ControlRequested` this answers.
+        request_id: u64,
+        /// True to hand the lease over, false to keep it.
+        accept: bool,
+    },
+    /// A window's lease now belongs to one client.
+    ///
+    /// The lease number is monotonic per grant, so a late message naming an
+    /// older lease is recognizably stale rather than applied to the window
+    /// whoever holds it now.
+    ControlGranted {
+        /// The window the lease is for.
+        window: WindowId,
+        /// A display label for the new controller, when it has one.
+        controller_label: Option<String>,
+        /// The lease number this grant creates.
+        lease: u64,
+    },
+    /// A lease ended.
+    ControlReleased {
+        /// The window whose lease ended.
+        window: WindowId,
+        /// Why: one of [`CONTROL_RELEASE_RELEASED`](super::input::CONTROL_RELEASE_RELEASED)
+        /// and its siblings.
+        reason: u16,
+    },
+    /// One keyboard event, for exactly one window.
+    KeyInput(super::input::KeyInput),
+    /// One pointer event, for exactly one window.
+    PointerInput(super::input::PointerInput),
+    /// The host refused input and names why.
+    ///
+    /// Refusing is a message, not silence: a viewer's key that vanishes leaves
+    /// it unable to tell a lost lease from a lost connection.
+    InputRejected {
+        /// The window the refused input was for.
+        window: WindowId,
+        /// Why: one of [`INPUT_REJECT_NOT_CONTROLLER`](super::input::INPUT_REJECT_NOT_CONTROLLER)
+        /// and its siblings.
+        reason: u16,
+    },
 }
 
 impl ControlMessage {
@@ -533,6 +701,15 @@ impl ControlMessage {
             Self::ClockProbe(_) => KIND_CLOCK_PROBE,
             Self::Error { .. } => KIND_ERROR,
             Self::RequestKeyframe { .. } => KIND_REQUEST_KEYFRAME,
+            Self::InputHello { .. } => KIND_INPUT_HELLO,
+            Self::ControlRequest { .. } => KIND_CONTROL_REQUEST,
+            Self::ControlRequested { .. } => KIND_CONTROL_REQUESTED,
+            Self::ControlDecision { .. } => KIND_CONTROL_DECISION,
+            Self::ControlGranted { .. } => KIND_CONTROL_GRANTED,
+            Self::ControlReleased { .. } => KIND_CONTROL_RELEASED,
+            Self::KeyInput(_) => KIND_KEY_INPUT,
+            Self::PointerInput(_) => KIND_POINTER_INPUT,
+            Self::InputRejected { .. } => KIND_INPUT_REJECTED,
         }
     }
 
@@ -610,88 +787,121 @@ pub fn encode_control_message(message: &ControlMessage) -> Result<Envelope, Wire
 /// assignment, and the nested descriptor/report/probe codecs' refusals.
 pub fn decode_control_message(envelope: &Envelope) -> Result<DecodedControl, WireError> {
     let tlvs = read_tlvs(&envelope.body)?;
-    let message =
-        match envelope.kind {
-            KIND_HELLO => ControlMessage::Hello {
-                version: u16_field(&tlvs, TAG_HELLO_VERSION, "version")?,
-                features: u64_field(&tlvs, TAG_HELLO_FEATURES, "features")?,
-                profile: decode_profile(nested(&tlvs, TAG_HELLO_PROFILE, "profile")?)?,
-            },
-            KIND_WINDOW_OPENED => ControlMessage::WindowOpened(decode_window_info(nested(
+    let message = match envelope.kind {
+        KIND_HELLO => ControlMessage::Hello {
+            version: u16_field(&tlvs, TAG_HELLO_VERSION, "version")?,
+            features: u64_field(&tlvs, TAG_HELLO_FEATURES, "features")?,
+            profile: decode_profile(nested(&tlvs, TAG_HELLO_PROFILE, "profile")?)?,
+        },
+        KIND_WINDOW_OPENED => ControlMessage::WindowOpened(decode_window_info(nested(
+            &tlvs,
+            TAG_WINDOW_INFO,
+            "window info",
+        )?)?),
+        KIND_WINDOW_CHANGED => ControlMessage::WindowChanged(decode_window_info(nested(
+            &tlvs,
+            TAG_WINDOW_INFO,
+            "window info",
+        )?)?),
+        KIND_WINDOW_CLOSED => {
+            ControlMessage::WindowClosed(window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?)
+        }
+        KIND_PRIMARY_CHANGED => match find_tlv(&tlvs, TAG_PRIMARY_WINDOW) {
+            None => ControlMessage::PrimaryChanged(None),
+            Some(_) => ControlMessage::PrimaryChanged(Some(window_field(
                 &tlvs,
-                TAG_WINDOW_INFO,
-                "window info",
-            )?)?),
-            KIND_WINDOW_CHANGED => ControlMessage::WindowChanged(decode_window_info(nested(
-                &tlvs,
-                TAG_WINDOW_INFO,
-                "window info",
-            )?)?),
-            KIND_WINDOW_CLOSED => {
-                ControlMessage::WindowClosed(window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?)
+                TAG_PRIMARY_WINDOW,
+                "primary window",
+            )?)),
+        },
+        KIND_SUBSCRIBE => ControlMessage::Subscribe {
+            window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
+            profile: decode_profile(nested(&tlvs, TAG_SUBSCRIBE_PROFILE, "profile")?)?,
+        },
+        KIND_UNSUBSCRIBE => ControlMessage::Unsubscribe {
+            window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
+        },
+        KIND_STREAM_ASSIGNED => {
+            let window = window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?;
+            let stream = u16_field(&tlvs, TAG_MESSAGE_STREAM, "stream")?;
+            if stream == 0 {
+                return Err(WireError::ZeroStreamId);
             }
-            KIND_PRIMARY_CHANGED => match find_tlv(&tlvs, TAG_PRIMARY_WINDOW) {
-                None => ControlMessage::PrimaryChanged(None),
-                Some(_) => ControlMessage::PrimaryChanged(Some(window_field(
-                    &tlvs,
-                    TAG_PRIMARY_WINDOW,
-                    "primary window",
-                )?)),
-            },
-            KIND_SUBSCRIBE => ControlMessage::Subscribe {
-                window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
-                profile: decode_profile(nested(&tlvs, TAG_SUBSCRIBE_PROFILE, "profile")?)?,
-            },
-            KIND_UNSUBSCRIBE => ControlMessage::Unsubscribe {
-                window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
-            },
-            KIND_STREAM_ASSIGNED => {
-                let window = window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?;
-                let stream = u16_field(&tlvs, TAG_MESSAGE_STREAM, "stream")?;
-                if stream == 0 {
-                    return Err(WireError::ZeroStreamId);
-                }
-                let descriptor =
-                    decode_stream_descriptor(nested(&tlvs, TAG_STREAM_DESCRIPTOR, "descriptor")?)?;
-                check_stream_match(stream, &descriptor)?;
-                check_stream_window(window, &descriptor)?;
-                ControlMessage::StreamAssigned {
-                    window,
-                    stream,
-                    descriptor,
-                }
+            let descriptor =
+                decode_stream_descriptor(nested(&tlvs, TAG_STREAM_DESCRIPTOR, "descriptor")?)?;
+            check_stream_match(stream, &descriptor)?;
+            check_stream_window(window, &descriptor)?;
+            ControlMessage::StreamAssigned {
+                window,
+                stream,
+                descriptor,
             }
-            KIND_RECEIVER_REPORT => ControlMessage::ReceiverReport(decode_receiver_report(
-                nested(&tlvs, TAG_RECEIVER_REPORT, "receiver report")?,
-            )?),
-            KIND_BITRATE_UPDATE => ControlMessage::BitrateUpdate {
-                window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
-                bitrate_kbps: u32_field(&tlvs, TAG_BITRATE_KBPS, "bitrate_kbps")?,
-            },
-            KIND_CLOCK_PROBE => ControlMessage::ClockProbe(decode_clock_probe(nested(
-                &tlvs,
-                TAG_CLOCK_PROBE,
-                "clock probe",
-            )?)?),
-            KIND_ERROR => ControlMessage::Error {
-                code: u16_field(&tlvs, TAG_ERROR_CODE, "code")?,
-                message: text_field(&tlvs, TAG_ERROR_MESSAGE, "message")?,
-            },
-            KIND_REQUEST_KEYFRAME => {
-                let window = window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?;
-                let stream = u16_field(&tlvs, TAG_MESSAGE_STREAM, "stream")?;
-                if stream == 0 {
-                    return Err(WireError::ZeroStreamId);
-                }
-                ControlMessage::RequestKeyframe { window, stream }
+        }
+        KIND_RECEIVER_REPORT => ControlMessage::ReceiverReport(decode_receiver_report(nested(
+            &tlvs,
+            TAG_RECEIVER_REPORT,
+            "receiver report",
+        )?)?),
+        KIND_BITRATE_UPDATE => ControlMessage::BitrateUpdate {
+            window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
+            bitrate_kbps: u32_field(&tlvs, TAG_BITRATE_KBPS, "bitrate_kbps")?,
+        },
+        KIND_CLOCK_PROBE => ControlMessage::ClockProbe(decode_clock_probe(nested(
+            &tlvs,
+            TAG_CLOCK_PROBE,
+            "clock probe",
+        )?)?),
+        KIND_ERROR => ControlMessage::Error {
+            code: u16_field(&tlvs, TAG_ERROR_CODE, "code")?,
+            message: text_field(&tlvs, TAG_ERROR_MESSAGE, "message")?,
+        },
+        KIND_REQUEST_KEYFRAME => {
+            let window = window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?;
+            let stream = u16_field(&tlvs, TAG_MESSAGE_STREAM, "stream")?;
+            if stream == 0 {
+                return Err(WireError::ZeroStreamId);
             }
-            kind => {
-                return Ok(DecodedControl::Unknown {
-                    kind,
-                    flags: envelope.flags,
-                });
-            }
-        };
+            ControlMessage::RequestKeyframe { window, stream }
+        }
+        KIND_INPUT_HELLO => ControlMessage::InputHello {
+            mode: input_mode_field(&tlvs, "mode")?,
+            capabilities: u16_field(&tlvs, TAG_INPUT_CAPABILITIES, "capabilities")?,
+            client_layout: optional_text_field(&tlvs, TAG_INPUT_CLIENT_LAYOUT, "client_layout")?,
+        },
+        KIND_CONTROL_REQUEST => ControlMessage::ControlRequest {
+            window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
+        },
+        KIND_CONTROL_REQUESTED => ControlMessage::ControlRequested {
+            window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
+            request_id: u64_field(&tlvs, TAG_REQUEST_ID, "request_id")?,
+            requester_label: optional_text_field(&tlvs, TAG_REQUESTER_LABEL, "requester_label")?,
+        },
+        KIND_CONTROL_DECISION => ControlMessage::ControlDecision {
+            request_id: u64_field(&tlvs, TAG_REQUEST_ID, "request_id")?,
+            accept: flag_field(&tlvs, TAG_DECISION_ACCEPT, "accept")?,
+        },
+        KIND_CONTROL_GRANTED => ControlMessage::ControlGranted {
+            window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
+            controller_label: optional_text_field(&tlvs, TAG_CONTROLLER_LABEL, "controller_label")?,
+            lease: u64_field(&tlvs, TAG_CONTROL_LEASE, "lease")?,
+        },
+        KIND_CONTROL_RELEASED => ControlMessage::ControlReleased {
+            window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
+            reason: u16_field(&tlvs, TAG_RELEASE_REASON, "reason")?,
+        },
+        KIND_KEY_INPUT => ControlMessage::KeyInput(decode_key_input(&tlvs)?),
+        KIND_POINTER_INPUT => ControlMessage::PointerInput(decode_pointer_input(&tlvs)?),
+        KIND_INPUT_REJECTED => ControlMessage::InputRejected {
+            window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
+            reason: u16_field(&tlvs, TAG_REJECT_REASON, "reason")?,
+        },
+        kind => {
+            return Ok(DecodedControl::Unknown {
+                kind,
+                flags: envelope.flags,
+            });
+        }
+    };
     Ok(DecodedControl::Message(message))
 }
 
@@ -780,8 +990,202 @@ fn message_body(message: &ControlMessage) -> Result<Vec<u8>, WireError> {
             put_tlv(&mut body, TAG_MESSAGE_WINDOW, &window.to_le_bytes());
             put_tlv(&mut body, TAG_MESSAGE_STREAM, &stream.to_le_bytes());
         }
+        ControlMessage::InputHello {
+            mode,
+            capabilities,
+            client_layout,
+        } => {
+            put_tlv(&mut body, TAG_INPUT_MODE, &[mode.to_byte()]);
+            put_tlv(
+                &mut body,
+                TAG_INPUT_CAPABILITIES,
+                &capabilities.to_le_bytes(),
+            );
+            if let Some(client_layout) = client_layout {
+                check_text_len("client_layout", client_layout)?;
+                put_tlv(&mut body, TAG_INPUT_CLIENT_LAYOUT, client_layout.as_bytes());
+            }
+        }
+        ControlMessage::ControlRequest { window } => {
+            check_window_id(*window)?;
+            put_tlv(&mut body, TAG_MESSAGE_WINDOW, &window.to_le_bytes());
+        }
+        ControlMessage::ControlRequested {
+            window,
+            request_id,
+            requester_label,
+        } => {
+            check_window_id(*window)?;
+            if let Some(label) = requester_label {
+                check_text_len("requester_label", label)?;
+            }
+            put_tlv(&mut body, TAG_MESSAGE_WINDOW, &window.to_le_bytes());
+            put_tlv(&mut body, TAG_REQUEST_ID, &request_id.to_le_bytes());
+            if let Some(label) = requester_label {
+                put_tlv(&mut body, TAG_REQUESTER_LABEL, label.as_bytes());
+            }
+        }
+        ControlMessage::ControlDecision { request_id, accept } => {
+            put_tlv(&mut body, TAG_REQUEST_ID, &request_id.to_le_bytes());
+            put_tlv(&mut body, TAG_DECISION_ACCEPT, &[u8::from(*accept)]);
+        }
+        ControlMessage::ControlGranted {
+            window,
+            controller_label,
+            lease,
+        } => {
+            check_window_id(*window)?;
+            if let Some(label) = controller_label {
+                check_text_len("controller_label", label)?;
+            }
+            put_tlv(&mut body, TAG_MESSAGE_WINDOW, &window.to_le_bytes());
+            if let Some(label) = controller_label {
+                put_tlv(&mut body, TAG_CONTROLLER_LABEL, label.as_bytes());
+            }
+            put_tlv(&mut body, TAG_CONTROL_LEASE, &lease.to_le_bytes());
+        }
+        ControlMessage::ControlReleased { window, reason } => {
+            check_window_id(*window)?;
+            put_tlv(&mut body, TAG_MESSAGE_WINDOW, &window.to_le_bytes());
+            put_tlv(&mut body, TAG_RELEASE_REASON, &reason.to_le_bytes());
+        }
+        ControlMessage::KeyInput(input) => {
+            let value = key_input_value(input)?;
+            body.extend_from_slice(&value);
+        }
+        ControlMessage::PointerInput(input) => {
+            let value = pointer_input_value(input)?;
+            body.extend_from_slice(&value);
+        }
+        ControlMessage::InputRejected { window, reason } => {
+            check_window_id(*window)?;
+            put_tlv(&mut body, TAG_MESSAGE_WINDOW, &window.to_le_bytes());
+            put_tlv(&mut body, TAG_REJECT_REASON, &reason.to_le_bytes());
+        }
     }
     Ok(body)
+}
+
+/// Build one key event's fields.
+///
+/// Both the logical symbol and the physical usage travel in either mode so the
+/// message round-trips field for field; the field the mode does not use is
+/// zero. The text tag is absent when nothing was committed.
+fn key_input_value(input: &KeyInput) -> Result<Vec<u8>, WireError> {
+    check_window_id(input.window)?;
+    if let Some(text) = &input.text {
+        check_text_len("text", text)?;
+    }
+
+    let mut value = Vec::new();
+    put_tlv(&mut value, TAG_MESSAGE_WINDOW, &input.window.to_le_bytes());
+    put_tlv(&mut value, TAG_INPUT_MODE, &[input.mode.to_byte()]);
+    put_tlv(&mut value, TAG_INPUT_ACTION, &[input.action.to_byte()]);
+    put_tlv(&mut value, TAG_KEY_SYMBOL, &input.symbol.to_le_bytes());
+    put_tlv(&mut value, TAG_KEY_USAGE, &input.usage.to_le_bytes());
+    put_tlv(
+        &mut value,
+        TAG_INPUT_MODIFIERS,
+        &input.modifiers.to_le_bytes(),
+    );
+    if let Some(text) = &input.text {
+        put_tlv(&mut value, TAG_KEY_TEXT, text.as_bytes());
+    }
+    Ok(value)
+}
+
+/// Build one pointer event's fields.
+fn pointer_input_value(input: &PointerInput) -> Result<Vec<u8>, WireError> {
+    check_window_id(input.window)?;
+    check_pointer_coordinate("x", input.x)?;
+    check_pointer_coordinate("y", input.y)?;
+
+    let mut value = Vec::new();
+    put_tlv(&mut value, TAG_MESSAGE_WINDOW, &input.window.to_le_bytes());
+    put_tlv(&mut value, TAG_POINTER_X, &input.x.to_le_bytes());
+    put_tlv(&mut value, TAG_POINTER_Y, &input.y.to_le_bytes());
+    put_tlv(&mut value, TAG_POINTER_KIND, &[input.kind.to_byte()]);
+    put_tlv(&mut value, TAG_POINTER_BUTTON, &[input.button]);
+    put_tlv(&mut value, TAG_POINTER_AMOUNT, &input.amount.to_le_bytes());
+    Ok(value)
+}
+
+/// Read one key event's fields.
+fn decode_key_input(tlvs: &[Tlv<'_>]) -> Result<KeyInput, WireError> {
+    Ok(KeyInput {
+        window: window_field(tlvs, TAG_MESSAGE_WINDOW, "window")?,
+        mode: input_mode_field(tlvs, "mode")?,
+        action: key_action_field(tlvs, "action")?,
+        symbol: u32_field(tlvs, TAG_KEY_SYMBOL, "symbol")?,
+        usage: u16_field(tlvs, TAG_KEY_USAGE, "usage")?,
+        modifiers: u16_field(tlvs, TAG_INPUT_MODIFIERS, "modifiers")?,
+        text: optional_text_field(tlvs, TAG_KEY_TEXT, "text")?,
+    })
+}
+
+/// Read one pointer event's fields.
+fn decode_pointer_input(tlvs: &[Tlv<'_>]) -> Result<PointerInput, WireError> {
+    Ok(PointerInput {
+        window: window_field(tlvs, TAG_MESSAGE_WINDOW, "window")?,
+        x: pointer_coordinate_field(tlvs, TAG_POINTER_X, "x")?,
+        y: pointer_coordinate_field(tlvs, TAG_POINTER_Y, "y")?,
+        kind: pointer_kind_field(tlvs, "pointer kind")?,
+        button: u8_field(tlvs, TAG_POINTER_BUTTON, "button")?,
+        amount: i32_field(tlvs, TAG_POINTER_AMOUNT, "amount")?,
+    })
+}
+
+/// A required [`InputMode`], refusing a byte with no meaning.
+fn input_mode_field(tlvs: &[Tlv<'_>], field: &'static str) -> Result<InputMode, WireError> {
+    let value = u8_field(tlvs, TAG_INPUT_MODE, field)?;
+    InputMode::from_byte(value).ok_or(WireError::BadControlField {
+        field,
+        value: u64::from(value),
+    })
+}
+
+/// A required [`KeyAction`], refusing a byte with no meaning.
+fn key_action_field(tlvs: &[Tlv<'_>], field: &'static str) -> Result<KeyAction, WireError> {
+    let value = u8_field(tlvs, TAG_INPUT_ACTION, field)?;
+    KeyAction::from_byte(value).ok_or(WireError::BadControlField {
+        field,
+        value: u64::from(value),
+    })
+}
+
+/// A required [`PointerKind`], refusing a byte with no meaning.
+fn pointer_kind_field(tlvs: &[Tlv<'_>], field: &'static str) -> Result<PointerKind, WireError> {
+    let value = u8_field(tlvs, TAG_POINTER_KIND, field)?;
+    PointerKind::from_byte(value).ok_or(WireError::BadControlField {
+        field,
+        value: u64::from(value),
+    })
+}
+
+/// A coordinate must be inside the window's normalized range.
+///
+/// Out of range is refused on encode and decode rather than clamped: a
+/// position past the window is a sender bug, and clamping would make it look
+/// like a deliberate move to the edge.
+fn check_pointer_coordinate(field: &'static str, value: u32) -> Result<(), WireError> {
+    if value > POINTER_COORDINATE_MAX {
+        return Err(WireError::BadControlField {
+            field,
+            value: u64::from(value),
+        });
+    }
+    Ok(())
+}
+
+/// A required pointer coordinate, refused when it is outside the window.
+fn pointer_coordinate_field(
+    tlvs: &[Tlv<'_>],
+    tag: u16,
+    field: &'static str,
+) -> Result<u32, WireError> {
+    let value = u32_field(tlvs, tag, field)?;
+    check_pointer_coordinate(field, value)?;
+    Ok(value)
 }
 
 /// Build one [`WindowInfo`]'s nested value.
@@ -1037,6 +1441,11 @@ fn u32_field(tlvs: &[Tlv<'_>], tag: u16, field: &'static str) -> Result<u32, Wir
     Ok(u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
 }
 
+fn i32_field(tlvs: &[Tlv<'_>], tag: u16, field: &'static str) -> Result<i32, WireError> {
+    let value = fixed(tlvs, tag, field, 4)?;
+    Ok(i32::from_le_bytes([value[0], value[1], value[2], value[3]]))
+}
+
 fn u64_field(tlvs: &[Tlv<'_>], tag: u16, field: &'static str) -> Result<u64, WireError> {
     let value = fixed(tlvs, tag, field, 8)?;
     Ok(u64::from_le_bytes([
@@ -1080,6 +1489,18 @@ fn text(field: &'static str, value: &[u8]) -> Result<String, WireError> {
         .map_err(|_| WireError::BadControlText { field })
 }
 
+/// An optional UTF-8 text field: an absent tag is `None`, not an empty string.
+fn optional_text_field(
+    tlvs: &[Tlv<'_>],
+    tag: u16,
+    field: &'static str,
+) -> Result<Option<String>, WireError> {
+    match find_tlv(tlvs, tag) {
+        Some(value) => Ok(Some(text(field, value)?)),
+        None => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1090,6 +1511,10 @@ mod tests {
     use crate::v4::clock::ClockProbe;
     use crate::v4::fec::{FEC_SCHEME_RS, FecParams};
     use crate::v4::ids::{StreamId, WIRE_VERSION, WindowId};
+    use crate::v4::input::{
+        CONTROL_RELEASE_DISCONNECT, INPUT_REJECT_STALE_LEASE, InputMode, KeyAction, KeyInput,
+        PointerInput, PointerKind,
+    };
     use crate::v4::media::{StreamDescriptor, VideoStreamDescriptor};
     use crate::v4::report::{PathKind, ReceiverReport, StreamSample};
     use crate::v4::wire::{Envelope, FLAG_REQUEST, read_tlvs};
@@ -1285,6 +1710,51 @@ mod tests {
                 window: 7,
                 stream: 9,
             },
+            ControlMessage::InputHello {
+                mode: InputMode::Logical,
+                capabilities: 0,
+                client_layout: Some("us".to_string()),
+            },
+            ControlMessage::ControlRequest { window: 7 },
+            ControlMessage::ControlRequested {
+                window: 7,
+                request_id: 1,
+                requester_label: Some("viewer".to_string()),
+            },
+            ControlMessage::ControlDecision {
+                request_id: 1,
+                accept: true,
+            },
+            ControlMessage::ControlGranted {
+                window: 7,
+                controller_label: None,
+                lease: 1,
+            },
+            ControlMessage::ControlReleased {
+                window: 7,
+                reason: CONTROL_RELEASE_DISCONNECT,
+            },
+            ControlMessage::KeyInput(KeyInput {
+                window: 7,
+                mode: InputMode::Logical,
+                action: KeyAction::Down,
+                symbol: 0x61,
+                usage: 0,
+                modifiers: 0,
+                text: Some("a".to_string()),
+            }),
+            ControlMessage::PointerInput(PointerInput {
+                window: 7,
+                x: 500_000,
+                y: 500_000,
+                kind: PointerKind::ButtonDown,
+                button: 1,
+                amount: 0,
+            }),
+            ControlMessage::InputRejected {
+                window: 7,
+                reason: INPUT_REJECT_STALE_LEASE,
+            },
         ]
     }
 
@@ -1321,7 +1791,7 @@ mod tests {
     #[test]
     fn every_control_message_round_trips() {
         let messages = every_message();
-        assert_eq!(messages.len(), 15, "one of every variant and branch");
+        assert_eq!(messages.len(), 24, "one of every variant and branch");
 
         for message in &messages {
             let envelope = encoded(message);
