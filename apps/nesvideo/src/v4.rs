@@ -141,8 +141,9 @@ pub fn codec_from_v4_id(codec_id: u16) -> Option<VideoCodec> {
 ///
 /// The 2A host pins its layer to one codec (H.264 in the reference
 /// configuration) and refuses a profile that names another, so a mismatch here
-/// is answered by the host rather than silently downgraded.
-fn v4_id_from_codec(codec: VideoCodec) -> u16 {
+/// is answered by the host rather than silently downgraded. Crate-visible so a
+/// multi-window presenter can name its `presenter_profile` codec id.
+pub(crate) fn v4_id_from_codec(codec: VideoCodec) -> u16 {
     match codec {
         VideoCodec::H264 => CODEC_ID_H264,
         VideoCodec::H265 => CODEC_ID_H265,
@@ -195,13 +196,39 @@ fn profile_for(config: &V4SessionConfig) -> anyhow::Result<ClientProfile> {
 /// the host retires the old session and expects a subscribe at that size, so
 /// the profile is rebuilt rather than carried across the change.
 fn profile_at(config: &V4SessionConfig, width: u32, height: u32) -> anyhow::Result<ClientProfile> {
-    if config.codec == VideoCodec::PyroWave {
+    checked_profile(
+        v4_id_from_codec(config.codec),
+        width,
+        height,
+        config.bitrate_kbps,
+    )
+}
+
+/// The profile for a codec id at a picture size, after the v4 policy checks.
+///
+/// [`profile_at`] and the multi-window presenter's `presenter_profile` both
+/// come through here, so the single-window and per-window paths refuse the same
+/// profiles: PyroWave (the host cannot produce it yet), a zero bitrate target,
+/// and a window with no committed picture size. The last is an error rather
+/// than a default, because a negotiated size that disagrees with the window it
+/// presents would show the wrong picture. `profile_parts` then builds the
+/// fields, so neither path can drift into a different profile shape.
+pub(crate) fn checked_profile(
+    codec_id: u16,
+    width: u32,
+    height: u32,
+    bitrate_kbps: u32,
+) -> anyhow::Result<ClientProfile> {
+    let Some(codec) = codec_from_v4_id(codec_id) else {
+        bail!("v4 codec id {codec_id} is not one this build knows");
+    };
+    if codec == VideoCodec::PyroWave {
         bail!(
             "--v4 cannot select PyroWave: the v4 host refuses that profile until \
              v4 PyroWave framing exists"
         );
     }
-    if config.bitrate_kbps == 0 {
+    if bitrate_kbps == 0 {
         bail!("a v4 bitrate target of zero names no budget");
     }
     if width == 0 || height == 0 {
@@ -210,12 +237,7 @@ fn profile_at(config: &V4SessionConfig, width: u32, height: u32) -> anyhow::Resu
              the host catalog has not committed a buffer for it"
         );
     }
-    Ok(profile_parts(
-        v4_id_from_codec(config.codec),
-        width,
-        height,
-        config.bitrate_kbps,
-    ))
+    Ok(profile_parts(codec_id, width, height, bitrate_kbps))
 }
 
 /// The profile fields at a validated picture size, with no policy.
@@ -867,12 +889,44 @@ impl FrameAssembler {
     }
 }
 
+/// Refuse a presenter whose session config names a different picture size than
+/// the profile it dials.
+///
+/// [`start_presenter_session`] dials the passed `profile`; it never rebuilds
+/// one from `config.window_size`. A config that disagreed would still govern a
+/// later `WindowChanged` re-subscribe, silently moving the session to a size
+/// the presenter did not choose, so the mismatch is refused up front. `None` is
+/// the single-window default and is allowed: its profile was derived from that
+/// same default.
+pub(crate) fn check_presenter_picture(
+    window_size: Option<(u32, u32)>,
+    profile: &ClientProfile,
+) -> anyhow::Result<()> {
+    if let Some((width, height)) = window_size
+        && (width != profile.width || height != profile.height)
+    {
+        bail!(
+            "the presenter profile is {}x{} but its session config names {width}x{height}",
+            profile.width,
+            profile.height
+        );
+    }
+    Ok(())
+}
+
 /// The decoder and session one presented window owns.
 ///
 /// The window and its renderer stay with the caller -- `NestriApp`, or a
 /// multi-window presenter. A decoded frame wakes that window through the
 /// decoder's waker, and the caller keeps the renderer for overlay and resize;
 /// only the decode/session pair lives here, so there is no second decode stack.
+///
+/// Drop order is the owner's job. The decode thread and the session task share
+/// the renderer's Vulkan device, so the owner must release every decoded
+/// picture it still holds, then drop this pair before dropping the renderer
+/// that owns the device. `V4SessionHandle` has no `Drop`: dropping it detaches
+/// the task, and `session.stop()` is the explicit abort that closes the
+/// connection.
 pub struct PresenterSession {
     /// The decode thread fed by this session.
     ///
@@ -885,18 +939,21 @@ pub struct PresenterSession {
 
 /// Build the decoder and v4 session for one window.
 ///
-/// The caller keeps the window and renderer; this returns only the pair that
-/// drives them. The profile is validated before the decode thread exists, so a
-/// refused profile leaves nothing behind, and a decoded frame only ever asks
-/// the caller's window for a redraw.
+/// `profile` is the exact profile this presenter dials. The helper never
+/// derives a fallback size: a caller that planned a window must pass that
+/// window's `presenter_profile`, and a `config.window_size` that disagrees with
+/// it is refused rather than silently preferred. The caller keeps the window
+/// and renderer; this returns only the pair that drives them. A decoded frame
+/// only ever asks the caller's window for a redraw.
 pub fn start_presenter_session(
     config: V4SessionConfig,
+    profile: ClientProfile,
     window: Arc<Window>,
     decode_device: Option<nesrecon::SharedVulkanDevice>,
     runtime: &tokio::runtime::Handle,
     stop: Arc<AtomicBool>,
 ) -> anyhow::Result<PresenterSession> {
-    let profile = profile_for(&config)?;
+    check_presenter_picture(config.window_size, &profile)?;
 
     // The decoder's input is whole access units, exactly as the v2 receiver's
     // reassembler produces them. Depth 64 is the v2 path's depth against a
@@ -958,9 +1015,11 @@ pub fn spawn_v4_session(config: V4SessionConfig, app: &mut NestriApp) -> anyhow:
     };
     let decode_device = renderer.shared_decode_device();
     let selected = config.window;
+    let profile = profile_for(&config)?;
 
     let PresenterSession { decode, session } = start_presenter_session(
         config.clone(),
+        profile,
         window,
         decode_device,
         &app._runtime,
