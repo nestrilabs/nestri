@@ -527,48 +527,52 @@ async fn dial_streaming(
 async fn settle_catalog(client: &mut V4Client) -> CatalogSnapshot {
     let deadline = tokio::time::Instant::now() + CATALOG_WAIT;
     loop {
-        if client.session.last_status().is_some() {
-            return catalog_snapshot(client, CatalogSettle::Error);
-        }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            return catalog_snapshot(client, CatalogSettle::Deadline);
+            return catalog_snapshot(client, CatalogSettle::Deadline, None);
         }
         let wait = CATALOG_QUIET.min(deadline - now);
         match tokio::time::timeout(wait, client.next()).await {
-            Ok(Ok(V4Event::Catalog(_))) => {
-                if client.session.last_status().is_some() {
-                    return catalog_snapshot(client, CatalogSettle::Error);
-                }
+            Ok(Ok(V4Event::Catalog(_))) => {}
+            // The transport takes a host refusal from the session and delivers
+            // it as its own event. It is a typed error, not a catalog entry;
+            // carry its status into the snapshot so `catalog_entries` reports
+            // the host's own code and message.
+            Ok(Ok(V4Event::Refused(status))) => {
+                return catalog_snapshot(client, CatalogSettle::Error, Some(status));
             }
             Ok(Ok(V4Event::Closed)) => {
-                return catalog_snapshot(client, CatalogSettle::ClosedEarly);
+                return catalog_snapshot(client, CatalogSettle::ClosedEarly, None);
             }
-            Ok(Ok(_)) => {
-                if client.session.last_status().is_some() {
-                    return catalog_snapshot(client, CatalogSettle::Error);
-                }
-            }
+            Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 tracing::warn!(%error, "the v4 catalog control stream failed");
-                return catalog_snapshot(client, CatalogSettle::Error);
+                return catalog_snapshot(client, CatalogSettle::Error, None);
             }
             // A quiet connection is a settled one. With no catalog event that is
             // a genuinely empty catalog; after events it is the end of the
             // burst. Total `Deadline` covers the case where events keep arriving.
-            Err(_) => return catalog_snapshot(client, CatalogSettle::Complete),
+            Err(_) => return catalog_snapshot(client, CatalogSettle::Complete, None),
         }
     }
 }
 
-/// The catalog and refusal currently held by the session, in id order.
-fn catalog_snapshot(client: &V4Client, settle: CatalogSettle) -> CatalogSnapshot {
+/// The catalog currently held by the session, and how the read ended.
+///
+/// `last_status` is passed explicitly because the transport takes a refusal
+/// from the session when it delivers it; the status is no longer readable from
+/// `client.session` by the time the snapshot is built.
+fn catalog_snapshot(
+    client: &V4Client,
+    settle: CatalogSettle,
+    last_status: Option<HostRefusal>,
+) -> CatalogSnapshot {
     let mut entries: Vec<WindowInfo> = client.session.catalog().iter().cloned().collect();
     entries.sort_by_key(|info| info.id);
     CatalogSnapshot {
         settle,
         entries,
-        last_status: client.session.last_status().cloned(),
+        last_status,
     }
 }
 
@@ -692,19 +696,19 @@ fn refusal_close_message(
     refusal_closes_window(Some(status), selected).then(|| status.message.clone())
 }
 
-/// Notice the next refusal the session has not yet consumed.
+/// Apply a refusal the session or transport has already taken.
 ///
-/// Returns the message when the refusal ends the window, so the caller can log
-/// it as the reason; a refusal that leaves the route alone is logged here and
-/// `None` is returned. The status is taken, not read: a poll with no new
-/// refusal does nothing, so a sticky `CAPTURE_UNAVAILABLE` cannot suspend the
-/// subscription again after the source has returned.
-///
-/// `CAPTURE_UNAVAILABLE` is special: the host has already retired its session,
-/// so the local subscription is dropped while selection intent survives. The
-/// next `WindowChanged` or `WindowOpened` for that id asks for it again.
-fn notice_refusal(session: &mut ClientSession, selected: Option<WindowId>) -> Option<String> {
-    let status = session.take_status()?;
+/// This is the one place the client decides what a refusal does: a
+/// `CAPTURE_UNAVAILABLE` suspends the subscription and keeps the window, a
+/// fatal refusal returns its message for the caller to close with, and any
+/// other refusal is logged and leaves the route alone. `notice_refusal` and
+/// the `V4Event::Refused` arm both call it, so the transport's one-shot event
+/// and any status still read from the session follow the same rules.
+fn apply_refusal(
+    session: &mut ClientSession,
+    status: HostRefusal,
+    selected: Option<WindowId>,
+) -> Option<String> {
     if status.refusal.code() == CAPTURE_UNAVAILABLE {
         if let Some(window) = selected
             && session.suspend_subscription(window)
@@ -727,6 +731,23 @@ fn notice_refusal(session: &mut ClientSession, selected: Option<WindowId>) -> Op
         );
     }
     message
+}
+
+/// Notice the next refusal the session has not yet consumed.
+///
+/// Returns the message when the refusal ends the window, so the caller can log
+/// it as the reason; a refusal that leaves the route alone is logged here and
+/// `None` is returned. The status is taken, not read: a poll with no new
+/// refusal does nothing, so a sticky `CAPTURE_UNAVAILABLE` cannot suspend the
+/// subscription again after the source has returned.
+///
+/// With the transport delivering refusals as [`V4Event::Refused`], this is the
+/// fallback poll for a status not delivered as an event (and for the status
+/// tick). It never double-applies an event refusal: the transport has already
+/// taken that status, so this sees nothing.
+fn notice_refusal(session: &mut ClientSession, selected: Option<WindowId>) -> Option<String> {
+    let status = session.take_status()?;
+    apply_refusal(session, status, selected)
 }
 
 /// Whether a frame carries a FEC shape this 2A assembler cannot place.
@@ -1594,6 +1615,21 @@ async fn run_session(
                         }
                         other => tracing::debug!(?other, "v4 catalog event"),
                     },
+                    // A typed host refusal. The transport takes the session's
+                    // status when it delivers this event, so the
+                    // `notice_refusal` poll above sees nothing; applying it
+                    // here is the one application. A capture refusal suspends
+                    // the subscription and keeps the window, exactly as the
+                    // old status poll did; a fatal one closes it.
+                    Ok(V4Event::Refused(status)) => {
+                        if let Some(message) = apply_refusal(&mut client.session, status, selected) {
+                            tracing::error!(
+                                message = %message,
+                                "the v4 host refused the window; closing"
+                            );
+                            break 'session;
+                        }
+                    }
                     // 2B has no audio; a datagram for it is not this slice's.
                     Ok(V4Event::Audio { .. }) => {}
                     Ok(V4Event::Closed) => {

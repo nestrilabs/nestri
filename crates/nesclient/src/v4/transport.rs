@@ -29,7 +29,9 @@ use nesprotocol::v4::wire::{
 use nesprotocol::v4::{ALPN_V4, WireError};
 use tokio::sync::mpsc;
 
-use super::session::{ClientError, ClientInput, ClientOutput, ClientSession, SessionOutcome};
+use super::session::{
+    ClientError, ClientInput, ClientOutput, ClientSession, HostRefusal, SessionOutcome,
+};
 use crate::ticket::NestriTicket;
 
 /// How many whole control frames may wait for the writer before a caller's
@@ -141,6 +143,15 @@ pub enum V4Event {
     /// follow the window it selected instead of the transport swallowing the
     /// close or resize it needed to act on.
     Catalog(ControlMessage),
+    /// A typed host refusal.
+    ///
+    /// The host's `Error` control frame carries no catalog message: the session
+    /// records it as a status. The transport takes that status once, right
+    /// after applying the frame, and delivers it here so a caller sees the
+    /// refusal instead of waiting for a catalog event that will never come.
+    /// This is an internal client event, not a wire message; it is delivered
+    /// exactly once per refused frame.
+    Refused(HostRefusal),
     /// The connection ended: control EOF, or the datagram path is gone.
     Closed,
 }
@@ -506,6 +517,19 @@ async fn enqueue_control(
     Ok(())
 }
 
+/// Take a refusal the session recorded while applying one control frame.
+///
+/// A host `Error` is a status, not one of the four catalog messages, so
+/// `SessionOutcome::catalog` is `None` for it. Taking the status here turns it
+/// into a one-shot [`V4Event::Refused`]: no later poll can see the same
+/// refusal and apply it twice, and a caller waiting for an event is not left
+/// blocked on a message the session already consumed.
+fn queue_refusal(session: &mut ClientSession, pending: &mut VecDeque<V4Event>) {
+    if let Some(status) = session.take_status() {
+        pending.push_back(V4Event::Refused(status));
+    }
+}
+
 /// Apply one control item. `Some(event)` ends the wait, `None` means keep
 /// waiting; a failure is an error, and EOF is `Closed` (never an error).
 async fn step_control(
@@ -518,6 +542,9 @@ async fn step_control(
         ControlItem::Frame(frame) => {
             let outcome = accept_control_frame(session, &frame)?;
             let (control, media) = partition_outputs(outcome.outputs);
+            // A refusal is delivered before any media or catalog event from
+            // the same frame: it is the frame's outcome, not an increment.
+            queue_refusal(session, pending);
             pending.extend(media);
             if let Some(message) = outcome.catalog {
                 pending.push_back(V4Event::Catalog(message));
@@ -581,6 +608,10 @@ async fn finish_clean_close(
                         "dropping control produced after the host closed the connection"
                     );
                 }
+                // The close can race the frame that carried a refusal; take it
+                // before any catalog or media from the same frame so the
+                // caller sees the refusal rather than a silent end.
+                queue_refusal(session, pending);
                 pending.extend(media);
                 if let Some(message) = outcome.catalog {
                     pending.push_back(V4Event::Catalog(message));
@@ -668,6 +699,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::v4::session::Refusal;
     use bytes::Bytes;
     use iroh::endpoint::{ApplicationClose, VarInt};
     use nesprotocol::v4::clock::ClockProbe;
@@ -675,6 +707,7 @@ mod tests {
         AUDIO_LAYOUT_STEREO, CaptureSources, DecodedControl, WindowInfo, WindowRole,
         decode_control_message,
     };
+    use nesprotocol::v4::errors::INVALID_PROFILE;
     use nesprotocol::v4::fec::{FEC_SCHEME_RS, FecParams};
     use nesprotocol::v4::ids::WIRE_VERSION;
     use nesprotocol::v4::media::{
@@ -880,6 +913,87 @@ mod tests {
             "catalog metadata subscribes to nothing"
         );
         assert!(!session.catalog().contains(7), "the close was applied");
+    }
+
+    /// A host refusal is a status, not one of the four catalog messages. The
+    /// transport takes it after applying the frame and delivers it once as
+    /// `Refused`; no later poll can see and re-apply the same status.
+    #[tokio::test]
+    async fn a_host_refusal_is_returned_once_as_an_event() {
+        let mut session = ClientSession::new(profile());
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut pending = VecDeque::new();
+        let message = ControlMessage::Error {
+            code: INVALID_PROFILE,
+            message: "the profile is invalid".to_owned(),
+        };
+        let frame = frame_for(&message).expect("the refusal frames");
+
+        assert_eq!(
+            step_control(&mut session, &tx, &mut pending, ControlItem::Frame(frame))
+                .await
+                .expect("a refusal frame is accepted"),
+            None,
+            "the refusal is queued as an event, not returned from the step"
+        );
+
+        assert_eq!(
+            pending.pop_front(),
+            Some(V4Event::Refused(HostRefusal {
+                refusal: Refusal::InvalidProfile,
+                message: "the profile is invalid".to_owned(),
+                window: None,
+            })),
+            "the refusal is the frame's event"
+        );
+        assert!(pending.is_empty(), "the status is delivered exactly once");
+        assert!(
+            session.take_status().is_none(),
+            "the transport consumed the status"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a refusal is a status, not an echoed control message"
+        );
+    }
+
+    /// The close can race a refusal frame. The drained frame's refusal is
+    /// returned before the clean close, not lost.
+    #[tokio::test]
+    async fn a_refusal_queued_before_a_clean_close_is_returned_first() {
+        let mut session = ClientSession::new(profile());
+        let (tx, mut rx) = mpsc::channel(4);
+        let message = ControlMessage::Error {
+            code: INVALID_PROFILE,
+            message: "the profile is invalid".to_owned(),
+        };
+        tx.send(ControlItem::Frame(
+            frame_for(&message).expect("the refusal frames"),
+        ))
+        .await
+        .expect("queued");
+        tx.send(ControlItem::Eof).await.expect("queued");
+        drop(tx);
+        let mut pending = VecDeque::new();
+
+        let event = finish_clean_close(&mut session, &mut rx, &mut pending)
+            .await
+            .expect("a clean close is not an error");
+
+        assert!(
+            matches!(
+                event,
+                V4Event::Refused(ref status)
+                    if status.refusal == Refusal::InvalidProfile
+                        && status.message == "the profile is invalid"
+            ),
+            "the refusal is returned before Closed"
+        );
+        assert!(pending.is_empty(), "nothing else was queued");
+        assert!(
+            session.take_status().is_none(),
+            "the transport consumed the status"
+        );
     }
 
     /// A close for the selected window is reported to the presentation, and the

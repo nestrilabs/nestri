@@ -27,14 +27,13 @@
 //! connection that stays open for later window open, change, close and primary
 //! messages; it does not reimplement the settle.
 
+use crate::v4::{V4_DEFAULT_BITRATE_KBPS, profile_parts};
 use anyhow::{Context, bail};
 use nesclient::NestriTicket;
 use nesclient::v4::{V4Client, V4Event};
 use nesprotocol::v4::codec::CODEC_ID_H264;
 use nesprotocol::v4::control::{ClientProfile, ControlMessage, WindowInfo};
 use nesprotocol::v4::ids::WindowId;
-
-use crate::v4::{V4_DEFAULT_BITRATE_KBPS, profile_parts};
 
 /// The picture a catalog connection's handshake names.
 ///
@@ -107,15 +106,16 @@ enum CatalogRead {
 /// Decode one transport event for a catalog reader.
 ///
 /// Exhaustive on purpose: a new `V4Event` variant has to be classified here
-/// rather than silently falling into "ignore". A typed host refusal is
-/// classified before the catalog mapping so it can never be mistaken for an
-/// ordinary message and ignored, which would leave `next` waiting on a
-/// connection the host has already refused.
+/// rather than silently falling into "ignore". A host refusal is a status the
+/// transport has already taken from the session, not one of the four catalog
+/// messages; it is classified as a terminal refusal so `next` cannot wait on a
+/// connection the host has already rejected.
 fn read_event(event: V4Event) -> CatalogRead {
     match event {
-        V4Event::Catalog(ControlMessage::Error { code, message }) => {
-            CatalogRead::Refused { code, message }
-        }
+        V4Event::Refused(status) => CatalogRead::Refused {
+            code: status.refusal.code(),
+            message: status.message,
+        },
         V4Event::Catalog(message) => match catalog_update(message) {
             Some(update) => CatalogRead::Update(update),
             None => CatalogRead::Ignore,
@@ -228,7 +228,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use nesclient::v4::{ClientInput, ClientOutput, ClientSession};
+    use nesclient::v4::{ClientInput, ClientOutput, ClientSession, HostRefusal, Refusal};
     use nesprotocol::v4::codec::CODEC_ID_H264;
     use nesprotocol::v4::control::{CaptureSources, WindowRole};
     use nesprotocol::v4::errors::INVALID_PROFILE;
@@ -469,16 +469,18 @@ mod tests {
     }
 
     /// A typed host refusal (for example a refused hello) is not an ordinary
-    /// message to skip: `next` returns the refusal instead of polling a
-    /// connection the host has already rejected.
+    /// message to skip: the transport delivers it as `V4Event::Refused`, and
+    /// `next` returns the refusal instead of polling a connection the host has
+    /// already rejected.
     #[tokio::test]
     async fn a_host_refusal_is_terminal() {
-        let refusal = ControlMessage::Error {
-            code: INVALID_PROFILE,
+        let refusal = HostRefusal {
+            refusal: Refusal::InvalidProfile,
             message: "the profile is not one this host produces".to_owned(),
+            window: None,
         };
         let mut connection = CatalogConnection::new(
-            FakeCatalog::new(vec![Ok(V4Event::Catalog(refusal))]),
+            FakeCatalog::new(vec![Ok(V4Event::Refused(refusal))]),
             catalog_profile(),
         );
 

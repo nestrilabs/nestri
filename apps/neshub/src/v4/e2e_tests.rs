@@ -348,6 +348,11 @@ async fn tick(client: &mut V4Client, delivered: &mut Vec<Delivered>) {
         // window announces itself here; the test observes the catalog through
         // the session, not through this delivery list.
         Ok(Ok(ClientEvent::Catalog(_))) => {}
+        Ok(Ok(ClientEvent::Refused(status))) => panic!(
+            "the v4 host refused the session while the test was waiting for media: {} {}",
+            status.refusal.code(),
+            status.message
+        ),
         Ok(Ok(ClientEvent::Closed)) => {
             panic!("the v4 session closed while the test was still waiting for media")
         }
