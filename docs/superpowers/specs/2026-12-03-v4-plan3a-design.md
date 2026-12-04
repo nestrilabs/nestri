@@ -203,8 +203,10 @@ owning one decoder and one connection.
 
 ## Task sketch
 
-These are the units to turn into a TDD plan after D1/D2 are settled. Each is
-one independently reviewable deliverable.
+The executable plan is `docs/superpowers/plans/2026-12-03-v4-plan3a.md`. It
+refines this sketch into 12 tasks; the presenter runtime, placement and CLI
+selection are separate deliverables there. Each task is one independently
+reviewable deliverable.
 
 ### 3A.1 Host connection registry and output routing
 Assign one `ClientId` per accepted connection; replace `CLOSE_BUSY` with
