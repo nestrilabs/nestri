@@ -2666,7 +2666,7 @@ mod tests {
 
     #[test]
     fn setting_audio_assigns_the_mix_to_every_stereo_client() {
-        let (factory, log, _active) = mock(4);
+        let (factory, _log, _active) = mock(4);
         let mut host = HostSession::new(factory);
         host.window_opened(window(7));
         let shared = profile(1, 4_000);
