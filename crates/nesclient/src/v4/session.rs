@@ -10,7 +10,7 @@ use std::fmt;
 
 use nesprotocol::v4::WireError;
 use nesprotocol::v4::clock::ClockProbe;
-use nesprotocol::v4::control::{ClientProfile, ControlMessage, DecodedControl};
+use nesprotocol::v4::control::{AUDIO_WINDOW, ClientProfile, ControlMessage, DecodedControl};
 use nesprotocol::v4::errors::{
     ENCODE_FAILED, ENCODER_BUDGET_EXHAUSTED, ENCODER_REFUSED, HANDSHAKE_REQUIRED, INVALID_BITRATE,
     INVALID_PROFILE, PROFILE_LOCKED, UNKNOWN_WINDOW, UNSUPPORTED_WIRE_VERSION,
@@ -717,13 +717,26 @@ impl ClientSession {
     /// audio mix — replaces the previous stream: the old id is removed and
     /// counted in [`Self::retired_stream_routes`]. Assigning the same stream id
     /// again is a descriptor refresh and keeps the route's counters.
+    ///
+    /// An audio descriptor assigned at [`AUDIO_WINDOW`] is the one session
+    /// audio mix: it needs no window subscription. Every other assignment
+    /// still needs the window it names to be subscribed.
     fn accept_assignment(
         &mut self,
         window: WindowId,
         stream: StreamId,
         descriptor: StreamDescriptor,
     ) {
-        if !self.subscriptions.contains_key(&window) {
+        // The sentinel is not a subscription owner. Only audio may use it; a
+        // video descriptor there would name a picture for no window.
+        let windowless_audio =
+            window == AUDIO_WINDOW && matches!(descriptor, StreamDescriptor::Audio(_));
+        if window == AUDIO_WINDOW && !windowless_audio {
+            self.ignored_stream_assignments += 1;
+            return;
+        }
+
+        if !windowless_audio && !self.subscriptions.contains_key(&window) {
             self.ignored_stream_assignments += 1;
             return;
         }
@@ -2041,6 +2054,138 @@ mod tests {
             media(&mut session, audio_datagram(11, b"opus")),
             vec![audio_output(11, b"opus")],
             "audio has no window and is never routed as video"
+        );
+    }
+
+    #[test]
+    fn a_windowless_audio_assignment_needs_no_subscription() {
+        let mut session = ClientSession::new(profile());
+
+        let outputs = control(
+            &mut session,
+            ControlMessage::StreamAssigned {
+                window: AUDIO_WINDOW,
+                stream: 11,
+                descriptor: audio_descriptor(11),
+            },
+        );
+
+        assert!(outputs.is_empty(), "an assignment alone emits nothing");
+        assert_eq!(
+            session.ignored_stream_assignments(),
+            0,
+            "the session audio mix is assigned without a window subscription"
+        );
+        assert!(
+            session.subscription(AUDIO_WINDOW).is_none(),
+            "the sentinel is not a subscription owner"
+        );
+        assert_eq!(
+            session.stream(11).map(|state| state.window),
+            Some(None),
+            "the route is stored with no window"
+        );
+        assert_eq!(
+            session.stream(11).map(|state| state.descriptor.clone()),
+            Some(audio_descriptor(11))
+        );
+    }
+
+    #[test]
+    fn a_video_assignment_on_the_audio_window_is_rejected_and_counted() {
+        let mut session = ClientSession::new(profile());
+
+        let outputs = control(
+            &mut session,
+            ControlMessage::StreamAssigned {
+                window: AUDIO_WINDOW,
+                stream: 9,
+                descriptor: video_descriptor(AUDIO_WINDOW, 9),
+            },
+        );
+
+        assert!(outputs.is_empty());
+        assert_eq!(
+            session.ignored_stream_assignments(),
+            1,
+            "a video descriptor may not use the audio sentinel"
+        );
+        assert!(session.stream(9).is_none());
+    }
+
+    #[test]
+    fn an_audio_assignment_at_an_unsubscribed_window_is_ignored() {
+        let mut session = ClientSession::new(profile());
+
+        control(
+            &mut session,
+            ControlMessage::StreamAssigned {
+                window: 7,
+                stream: 11,
+                descriptor: audio_descriptor(11),
+            },
+        );
+
+        assert_eq!(
+            session.ignored_stream_assignments(),
+            1,
+            "only the sentinel is windowless; a non-zero window still subscribes"
+        );
+        assert!(session.stream(11).is_none());
+    }
+
+    #[test]
+    fn an_audio_datagram_is_delivered_after_a_windowless_assignment() {
+        let mut session = ClientSession::new(profile());
+        control(
+            &mut session,
+            ControlMessage::StreamAssigned {
+                window: AUDIO_WINDOW,
+                stream: 11,
+                descriptor: audio_descriptor(11),
+            },
+        );
+
+        assert_eq!(
+            media(&mut session, audio_datagram(11, b"opus")),
+            vec![audio_output(11, b"opus")],
+            "the assigned stream routes by its media header kind"
+        );
+        assert_eq!(session.stream(11).map(|state| state.datagrams), Some(1));
+    }
+
+    #[test]
+    fn a_windowless_audio_assignment_does_not_retire_a_video_route() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        control(
+            &mut session,
+            ControlMessage::StreamAssigned {
+                window: AUDIO_WINDOW,
+                stream: 11,
+                descriptor: audio_descriptor(11),
+            },
+        );
+
+        assert_eq!(
+            session.retired_stream_routes(),
+            0,
+            "audio belongs to no window and replaces no video route"
+        );
+        assert_eq!(
+            session.stream(9).and_then(|state| state.window),
+            Some(7),
+            "the video route is untouched"
+        );
+        assert_eq!(
+            media(&mut session, datagram(9, b"video")),
+            vec![video_frame(7, 9, b"video")]
+        );
+        assert_eq!(
+            media(&mut session, audio_datagram(11, b"opus")),
+            vec![audio_output(11, b"opus")]
         );
     }
 

@@ -145,6 +145,18 @@ use super::media::{StreamDescriptor, decode_stream_descriptor, encode_stream_des
 use super::report::{ReceiverReport, decode_receiver_report, encode_receiver_report};
 use super::wire::{Envelope, MAX_CONTROL_BODY, Tlv, find_tlv, put_tlv, read_tlvs};
 
+// ── Stream assignment sentinels ─────────────────────────────────
+
+/// The window id that names the session audio mix, not a window.
+///
+/// A [`ControlMessage::StreamAssigned`] carries this id when it assigns the one
+/// session-scoped audio stream: there is no window to subscribe to, and the
+/// client stores the route with no window. It is a sentinel, not a catalog id —
+/// no `WindowInfo` is ever opened for it — and only an audio descriptor may use
+/// it. A video descriptor at this id is carried by the wire but rejected by the
+/// client and counted as an ignored assignment.
+pub const AUDIO_WINDOW: WindowId = 0;
+
 // ── Message kinds (envelope discriminators), 0x0100..=0x01FF ────
 
 /// `Hello`: the handshake's version, feature mask and decode profile.
@@ -594,7 +606,9 @@ pub enum ControlMessage {
     },
     /// A window's stream and the descriptor that describes it.
     StreamAssigned {
-        /// The window the stream shows.
+        /// The window the stream shows, or [`AUDIO_WINDOW`] for the session
+        /// audio mix. Audio at a non-zero window is a window route; video may
+        /// not use the sentinel.
         window: WindowId,
         /// The stream id the client should expect in media headers.
         stream: StreamId,
@@ -871,7 +885,11 @@ pub fn decode_control_message(envelope: &Envelope) -> Result<DecodedControl, Wir
             window: window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?,
         },
         KIND_STREAM_ASSIGNED => {
-            let window = window_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?;
+            // Window 0 is AUDIO_WINDOW for an assignment, so it is read raw
+            // and validated by `check_stream_window` together with the
+            // descriptor: the sentinel names no window, and the client decides
+            // by descriptor whether the assignment is audio or contradictory.
+            let window = u64_field(&tlvs, TAG_MESSAGE_WINDOW, "window")?;
             let stream = u16_field(&tlvs, TAG_MESSAGE_STREAM, "stream")?;
             if stream == 0 {
                 return Err(WireError::ZeroStreamId);
@@ -1003,7 +1021,9 @@ fn message_body(message: &ControlMessage) -> Result<Vec<u8>, WireError> {
             stream,
             descriptor,
         } => {
-            check_window_id(*window)?;
+            // `check_stream_window` owns the window rule: a video descriptor
+            // must name the same window, and AUDIO_WINDOW is carried through so
+            // the client can reject and count a video descriptor there.
             if *stream == 0 {
                 return Err(WireError::ZeroStreamId);
             }
@@ -1409,9 +1429,11 @@ fn check_profile(profile: &ClientProfile) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Window id 0 names nothing.
+/// Window id 0 names no window.
 ///
-/// Shared with `v4::window_ipc`, which refuses the same id on its own wire.
+/// `StreamAssigned` uses 0 as [`AUDIO_WINDOW`], so it validates its window with
+/// [`check_stream_window`] rather than this helper. Other messages share this
+/// check with `v4::window_ipc`, which refuses the same id on its own wire.
 pub(crate) fn check_window_id(window: WindowId) -> Result<(), WireError> {
     if window == 0 {
         Err(WireError::ZeroWindowId)
@@ -1438,16 +1460,22 @@ fn check_stream_match(stream: StreamId, descriptor: &StreamDescriptor) -> Result
 /// A video descriptor must show the window the assignment names.
 ///
 /// An audio descriptor has no window of its own (one mix per session), so only
-/// the video branch is checked. A zero descriptor window names nothing and is
-/// refused before the comparison, so the error says which side is wrong.
+/// the video branch is checked. [`AUDIO_WINDOW`] is a legal assignment window:
+/// only an audio descriptor can use it, and the client rejects and counts a
+/// video descriptor there. The wire only requires the descriptor and the
+/// assignment to agree, so that contradiction reaches the session that owns the
+/// sentinel's meaning. Any real assignment window must also be non-zero; the
+/// disagreement is reported first so the error names the wrong side.
 fn check_stream_window(window: WindowId, descriptor: &StreamDescriptor) -> Result<(), WireError> {
     if let StreamDescriptor::Video(video) = descriptor {
-        check_window_id(video.window)?;
         if video.window != window {
             return Err(WireError::StreamAssignmentWindowMismatch {
                 window,
                 descriptor: video.window,
             });
+        }
+        if window != AUDIO_WINDOW {
+            check_window_id(window)?;
         }
     }
     Ok(())
@@ -2013,11 +2041,8 @@ mod tests {
                 profile: profile(),
             },
             ControlMessage::Unsubscribe { window: 0 },
-            ControlMessage::StreamAssigned {
-                window: 0,
-                stream: 9,
-                descriptor: video_descriptor(0, 9),
-            },
+            // StreamAssigned is absent: 0 is AUDIO_WINDOW there, and the
+            // session decides by descriptor whether the assignment is usable.
             ControlMessage::BitrateUpdate {
                 window: 0,
                 bitrate_kbps: 8_000,
@@ -2380,6 +2405,35 @@ mod tests {
             })
             .is_ok(),
             "audio is one mix per session and carries no window"
+        );
+    }
+
+    #[test]
+    fn the_audio_window_carries_windowless_audio() {
+        let windowless = ControlMessage::StreamAssigned {
+            window: AUDIO_WINDOW,
+            stream: 11,
+            descriptor: audio_descriptor(11),
+        };
+        assert_eq!(
+            round_trip(&windowless),
+            windowless,
+            "windowless audio needs no window and survives the wire"
+        );
+
+        // The wire carries a video descriptor at the sentinel too. The client
+        // owns the sentinel's meaning and rejects that assignment; keeping it
+        // decodable is what lets the rejection be counted instead of ending
+        // the session with a wire error.
+        let video = ControlMessage::StreamAssigned {
+            window: AUDIO_WINDOW,
+            stream: 9,
+            descriptor: video_descriptor(AUDIO_WINDOW, 9),
+        };
+        assert_eq!(
+            round_trip(&video),
+            video,
+            "the descriptor/assignment window pair is consistent"
         );
     }
 
