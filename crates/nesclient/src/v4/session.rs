@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use nesprotocol::v4::WireError;
+use nesprotocol::v4::audio::AudioStreamDescriptor;
 use nesprotocol::v4::clock::ClockProbe;
 use nesprotocol::v4::control::{AUDIO_WINDOW, ClientProfile, ControlMessage, DecodedControl};
 use nesprotocol::v4::errors::{
@@ -385,6 +386,10 @@ pub struct ClientSession {
     /// Active subscriptions; an entry exists only while its window is open.
     subscriptions: HashMap<WindowId, Subscription>,
     streams: HashMap<StreamId, StreamState>,
+    /// The session audio mix, once the host assigns it. One per session and
+    /// independent of every window route: a new window or re-subscribe never
+    /// clears it, and only a new audio assignment replaces it.
+    audio: Option<AudioStreamDescriptor>,
     /// The lease number the host granted this client, per selected window.
     input_leases: HashMap<WindowId, u64>,
     feedback: Feedback,
@@ -407,6 +412,7 @@ impl ClientSession {
             selected: HashSet::new(),
             subscriptions: HashMap::new(),
             streams: HashMap::new(),
+            audio: None,
             input_leases: HashMap::new(),
             feedback: Feedback::default(),
             ignored_media_datagrams: 0,
@@ -787,6 +793,15 @@ impl ClientSession {
             subscription.stream = Some(stream);
         }
 
+        // An accepted audio assignment is the one session mix, whichever
+        // window it named. Keeping it here, rather than making a caller scan
+        // the stream table, is what lets the client answer "is audio
+        // available" from a descriptor the host actually sent. A new
+        // assignment simply replaces the previous one.
+        if let StreamDescriptor::Audio(audio) = &descriptor {
+            self.audio = Some(audio.clone());
+        }
+
         self.streams.insert(
             stream,
             StreamState {
@@ -1108,6 +1123,21 @@ impl ClientSession {
     /// An assigned stream's state, if the host assigned it.
     pub fn stream(&self, stream: StreamId) -> Option<&StreamState> {
         self.streams.get(&stream)
+    }
+
+    /// The session audio mix the host assigned, if it assigned one.
+    ///
+    /// The descriptor is the authority for whether audio is available: an
+    /// accepted `StreamAssigned` stores it even if this machine has no output
+    /// device, and a caller can then decide whether it can play it. It is never
+    /// tied to a window, so selecting or closing a window cannot withdraw it.
+    pub fn audio(&self) -> Option<&AudioStreamDescriptor> {
+        self.audio.as_ref()
+    }
+
+    /// Whether the host assigned the session audio mix.
+    pub fn has_audio(&self) -> bool {
+        self.audio.is_some()
     }
 
     /// How many media datagrams were dropped: unassigned stream, a header kind
@@ -2092,6 +2122,84 @@ mod tests {
     }
 
     #[test]
+    fn a_windowless_audio_assignment_is_stored_as_the_session_mix() {
+        let mut session = ClientSession::new(profile());
+        assert!(!session.has_audio(), "no audio before an assignment");
+        assert!(session.audio().is_none());
+
+        control(
+            &mut session,
+            ControlMessage::StreamAssigned {
+                window: AUDIO_WINDOW,
+                stream: 11,
+                descriptor: audio_descriptor(11),
+            },
+        );
+
+        assert!(session.has_audio(), "the assigned mix is available");
+        let audio = session.audio().expect("stored descriptor");
+        assert_eq!(audio.stream_id, 11);
+        assert_eq!(audio.codec_id, CODEC_OPUS);
+        assert_eq!(audio.sample_rate, 48_000);
+        assert_eq!(audio.channels, 2);
+        assert_eq!(audio.layout, ChannelLayout::Stereo);
+    }
+
+    #[test]
+    fn a_new_audio_assignment_replaces_the_stored_mix() {
+        let mut session = ClientSession::new(profile());
+        control(
+            &mut session,
+            ControlMessage::StreamAssigned {
+                window: AUDIO_WINDOW,
+                stream: 11,
+                descriptor: audio_descriptor(11),
+            },
+        );
+        control(
+            &mut session,
+            ControlMessage::StreamAssigned {
+                window: AUDIO_WINDOW,
+                stream: 12,
+                descriptor: audio_descriptor(12),
+            },
+        );
+
+        assert_eq!(session.audio().map(|audio| audio.stream_id), Some(12));
+        assert!(
+            session.stream(11).is_none(),
+            "the replaced audio route is retired"
+        );
+        assert_eq!(session.retired_stream_routes(), 1);
+    }
+
+    #[test]
+    fn a_video_assignment_leaves_audio_unassigned() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        assert!(!session.has_audio());
+        assert!(session.audio().is_none());
+    }
+
+    #[test]
+    fn a_rejection_on_the_audio_window_assigns_no_audio() {
+        let mut session = ClientSession::new(profile());
+        control(
+            &mut session,
+            ControlMessage::StreamAssigned {
+                window: AUDIO_WINDOW,
+                stream: 9,
+                descriptor: video_descriptor(AUDIO_WINDOW, 9),
+            },
+        );
+
+        assert!(!session.has_audio());
+        assert!(session.audio().is_none());
+    }
+
+    #[test]
     fn a_video_assignment_on_the_audio_window_is_rejected_and_counted() {
         let mut session = ClientSession::new(profile());
 
@@ -2201,6 +2309,11 @@ mod tests {
         assert!(
             session.stream(11).is_some(),
             "the session audio mix is not a window route"
+        );
+        assert_eq!(
+            session.audio().map(|audio| audio.stream_id),
+            Some(11),
+            "closing a window cannot withdraw the session mix"
         );
         assert_eq!(
             media(&mut session, audio_datagram(11, b"still here")),

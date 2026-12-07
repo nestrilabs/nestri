@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -329,14 +330,39 @@ where
         .map_err(|e| anyhow!("{e}"))
 }
 
+/// Why a playback sink could not start.
+///
+/// Kept typed so a caller can tell "this machine has no sound card" from a
+/// device that exists but refused a format, and can keep video running without
+/// inspecting an error string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioStartError {
+    /// No default output device exists on this machine.
+    NoOutputDevice,
+    /// A device exists but could not be opened or configured.
+    Device(String),
+}
+
+impl fmt::Display for AudioStartError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoOutputDevice => out.write_str("no audio output device available"),
+            Self::Device(error) => write!(out, "audio output device: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for AudioStartError {}
+
 /// Spawn a background thread that decodes incoming audio and plays it.
 ///
-/// An `Err` means there is no device to play on. A stream that the device
-/// then refuses to build is logged from the thread, which ends and drops
-/// `encoded_audio_rx`; the receiver notices and stops handing audio over.
+/// An `Err` means there is no output device this client can open. A stream
+/// that the device then refuses to build is logged from the thread, which ends
+/// and drops `encoded_audio_rx`; the receiver notices and stops handing audio
+/// over.
 pub fn spawn_audio_decode(
     mut encoded_audio_rx: mpsc::Receiver<Vec<u8>>,
-) -> Result<AudioDecodeHandle> {
+) -> Result<AudioDecodeHandle, AudioStartError> {
     use cpal::traits::{HostTrait, StreamTrait};
 
     let stop_signal = Arc::new(AtomicBool::new(false));
@@ -352,8 +378,9 @@ pub fn spawn_audio_decode(
     let host = cpal::default_host();
     let device = host
         .default_output_device()
-        .ok_or_else(|| anyhow!("no audio output device available"))?;
-    let (config, format) = choose_output(&device)?;
+        .ok_or(AudioStartError::NoOutputDevice)?;
+    let (config, format) =
+        choose_output(&device).map_err(|error| AudioStartError::Device(format!("{error:#}")))?;
     tracing::info!(
         "audio out: {} channel(s) at {} Hz, {format:?}",
         config.channels,
@@ -362,7 +389,7 @@ pub fn spawn_audio_decode(
 
     // Stereo setup
     let mut decoder = opus_decoder::OpusMultistreamDecoder::new(48_000, 2, 1, 1, &[0, 1])
-        .map_err(|e| anyhow!("failed to create opus decoder: {e:?}"))?;
+        .map_err(|error| AudioStartError::Device(format!("opus decoder: {error:?}")))?;
 
     let rate = config.sample_rate;
     let join_handle = tokio::task::spawn_blocking(move || {

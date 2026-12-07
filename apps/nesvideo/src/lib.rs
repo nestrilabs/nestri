@@ -1,3 +1,4 @@
+mod audio;
 mod cadence;
 mod debug_overlay;
 mod dump;

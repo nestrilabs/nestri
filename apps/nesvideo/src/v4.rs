@@ -7,6 +7,12 @@
 //! already owns, and adds a v4 session driver beside the v2 receiver rather
 //! than a second decoder stack.
 //!
+//! Plan 3C adds the session audio mix: the driver adopts the descriptor from a
+//! windowless assignment and routes Opus packets to one playback task. The
+//! decoder, device depth rules and resampling are the v2 client's
+//! (`nesclient::spawn_audio_decode`); there is no volume, mute, audio UI or A/V
+//! synchronization here.
+//!
 //! Plan 2B is one client and a real multi-window catalog, but still one
 //! presented window. The catalog is discovered before the streaming connection
 //! is opened, because a v4 profile is fixed at the handshake and must match the
@@ -15,9 +21,9 @@
 //! primary hint, and an explicit id the host does not catalogue is an error
 //! rather than a silent fallback.
 //!
-//! No audio, overlay or lobby here: those are the v2 slice's, and 2B's host
-//! sends video only. The decoder is the same [`nesrecon::spawn_video_decode`]
-//! the v2 path uses, so the picture pipeline and its counters are not forked.
+//! No overlay or lobby here: those are the v2 slice's. The video decoder is the
+//! same [`nesrecon::spawn_video_decode`] the v2 path uses, so the picture
+//! pipeline and its counters are not forked.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -41,6 +47,7 @@ use tokio::sync::mpsc;
 use winit::window::Window;
 
 use crate::NestriApp;
+use crate::audio::V4Audio;
 use crate::multi::input::ControlUi;
 
 /// Plan 2A's synthetic window id. 2B selects from the real catalog; this stays
@@ -1938,6 +1945,10 @@ pub(crate) async fn run_session(
 
     let mut assembler = FrameAssembler::default();
     let mut announced_stream: Option<StreamId> = None;
+    // One playback sink for this session, adopted from whatever windowless
+    // audio assignment the host sent. Without a descriptor it does nothing;
+    // with no device it logs once and leaves video alone.
+    let mut audio = V4Audio::new();
     // Whether this attempt was ever assigned a stream. A supervisor resets its
     // retry budget once frames have arrived; a connection that dies before any
     // assignment is still inside the same failure episode.
@@ -2039,6 +2050,11 @@ pub(crate) async fn run_session(
                 }
             }
             event = client.next() => {
+                // An audio assignment is not itself an event here, so adopt
+                // the descriptor on every wake: the first event after it starts
+                // the sink without waiting for an Opus packet, and a new
+                // assignment stops the old sink before its replacement starts.
+                audio.adopt(client.session.audio());
                 if let Some(message) = notice_refusal(&mut client.session, selected) {
                     tracing::error!(
                         message = %message,
@@ -2354,8 +2370,14 @@ pub(crate) async fn run_session(
                             };
                         }
                     }
-                    // 2B has no audio; a datagram for it is not this slice's.
-                    Ok(V4Event::Audio { .. }) => {}
+                    // The session mix is one stream for the whole session; its
+                    // descriptor was adopted on this wake. Hand the Opus
+                    // payload to the decoder. A packet for a stream the
+                    // session did not assign never reaches here, and a full
+                    // decoder queue drops the packet rather than add latency.
+                    Ok(V4Event::Audio { stream, data, .. }) => {
+                        audio.push(stream, &data);
+                    }
                     // Lease and input events belong to the presenter's control
                     // UI. Forward them unchanged: in particular a grant is not
                     // applied here, because only the app knows whether it
@@ -2384,9 +2406,14 @@ pub(crate) async fn run_session(
         }
     };
 
-    // The decoder may have been joined before `Finish` was read, so the
-    // decoder-gone arm can win the select. Apply whatever is queued before
-    // leaving: the releases are the point of the close.
+    // The video decoder may have been joined before `Finish` was read, so the
+    // decoder-gone arm can win the select. Stop the audio sink first: it is a
+    // separate task and must not outlive this session, but stopping it cannot
+    // affect the video close below.
+    audio.stop();
+
+    // Apply whatever is queued before leaving: the releases are the point of
+    // the close.
     let drained = drain_pending_commands(&mut client.session, commands, queued, &mut finished);
     if !drained.is_empty()
         && let Err(error) = client.send(drained).await
