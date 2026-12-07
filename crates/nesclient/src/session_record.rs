@@ -227,7 +227,7 @@ pub struct Sample {
     /// The longest the receiver went without an audio datagram this second.
     ///
     /// What the playback cushion has to cover, and so what decides how deep
-    /// it must be: a packet is due every 5 ms, and any gap past that is time
+    /// it must be: a packet is due every 10 ms, and any gap past that is time
     /// the sound card plays out of the buffer with nothing coming in.
     pub audio_gap_max_ms: f64,
 

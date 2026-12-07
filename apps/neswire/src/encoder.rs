@@ -4,19 +4,29 @@ use opus_head_sys::*;
 use std::os::unix::net::UnixDatagram;
 use std::time::Instant;
 
-use nesprotocol::audio_ipc::{AudioConfig, LAYOUT_STEREO};
+use nesprotocol::audio_ipc::{
+    AudioConfig, LAYOUT_STEREO, MAX_FRAME_DURATION_US, MIN_FRAME_DURATION_US, STEREO_CHANNELS,
+};
 use nesprotocol::{CODEC_OPUS, STREAM_AUDIO, encode_ipc_frame};
+
+/// The in-band FEC mode written to Opus. Mode 1 is the only one that adds
+/// redundancy to this stream; mode 2 reads back as enabled but is byte-for-byte
+/// identical to FEC off here.
+const FEC_MODE: i32 = 1;
+
+/// Below this loss percentage libopus codes in CELT, where its FEC hook
+/// (`decide_fec`) returns nothing. See `MsEncoder::create_surround`.
+const SILK_FEC_MIN_LOSS: u8 = 9;
 
 pub struct EncoderConfig {
     pub channels: u32,
     pub sample_rate: u32,
+    /// Samples per channel in one packet. The only statement of the packet
+    /// length: the duration the hub is told is derived from this and
+    /// `sample_rate`, so the two cannot drift apart.
     pub frame_size: u32,
     pub ipc_path: String,
     pub bitrate_per_channel: u32,
-    /// Length of one packet, for the config datagram. Derived from
-    /// `frame_size` and `sample_rate` but stated rather than recomputed: the
-    /// hub is told this number, so it should be the number the CLI chose.
-    pub frame_duration_us: u32,
     /// Packet loss to optimise for, as a percentage. Drives in-band FEC.
     pub fec_expected_loss: u8,
 }
@@ -103,16 +113,24 @@ impl MsEncoder {
         // that number is what decides how much redundancy it adds. Without it
         // Opus enables FEC but allocates nothing to it.
         //
-        // 1, not 2. Opus treats 2 as "enable FEC but do not switch to SILK for
-        // music", and 1 as "switch to SILK if the loss is high enough to make
-        // its FEC worthwhile". This stream is music, so at the default 10% loss
-        // the encoder does switch -- SILK codes an LBRR copy in every frame and
-        // a silent stream costs ~48 kbps instead of ~3. That is the trade the
-        // design asked for and what `the_encoder_reports_in_band_fec_enabled`
-        // pins down; if the switch turns out to cost too much music quality,
-        // the answer is 2 here and nothing else.
-        let ret =
-            unsafe { opus_multistream_encoder_ctl(encoder, OPUS_SET_INBAND_FEC_REQUEST as i32, 1) };
+        // Mode 1, not 2. `OPUS_SET_INBAND_FEC = 1` means "switch to SILK when
+        // the loss rate makes its FEC worthwhile"; 2 means "enable the flag but
+        // do not switch this music stream to SILK". Mode 2 was measured here
+        // and produces packets byte-identical to leaving FEC off -- the setting
+        // reads back as 2 while carrying no redundancy at all. Mode 1 is the
+        // only choice that protects anything, and at the default 10% loss it
+        // costs ~60 B/frame on a silent stream (~48 kbps) against ~3 kbps
+        // unprotected.
+        //
+        // It also only protects above a threshold. libopus compares the loss
+        // percentage with `(128 - voice_est) >> 4`; for music `voice_est` is 0,
+        // so any loss below 9% leaves the stream in CELT, where `decide_fec`
+        // returns 0. `OPUS_GET_INBAND_FEC` still reads back as 1, because that
+        // is the setting and not a description of the packets. The log below
+        // says which case applies.
+        let ret = unsafe {
+            opus_multistream_encoder_ctl(encoder, OPUS_SET_INBAND_FEC_REQUEST as i32, FEC_MODE)
+        };
         if ret != OPUS_OK as i32 {
             unsafe { opus_multistream_encoder_destroy(encoder) };
             bail!("failed to enable in-band FEC: {}", opus_error(ret));
@@ -134,9 +152,18 @@ impl MsEncoder {
             );
         }
 
+        let redundancy = if fec_codes_redundancy(config.fec_expected_loss) {
+            "SILK redundancy is coded into every frame".to_string()
+        } else {
+            format!(
+                "below {SILK_FEC_MIN_LOSS}% libopus adds no redundancy and the stream stays in CELT"
+            )
+        };
         tracing::info!(
-            "opus in-band FEC enabled, expecting {}% packet loss",
-            config.fec_expected_loss
+            "opus in-band FEC mode {} selected, expecting {}% packet loss: {}",
+            FEC_MODE,
+            config.fec_expected_loss,
+            redundancy,
         );
 
         Ok(Self { ptr: encoder })
@@ -202,6 +229,16 @@ fn opus_error(code: i32) -> String {
     }
 }
 
+/// Whether libopus will code in-band FEC redundancy at this loss budget.
+///
+/// The setting can be 1 and the answer still be no: for music, libopus only
+/// leaves CELT (where `decide_fec` returns 0) when the loss percentage exceeds
+/// `(128 - voice_est) >> 4`, which is 8 with `voice_est` at 0. Loss below 9%
+/// therefore reads back as FEC enabled and costs nothing.
+fn fec_codes_redundancy(expected_loss: u8) -> bool {
+    expected_loss >= SILK_FEC_MIN_LOSS
+}
+
 fn send_frame(
     encoder: &MsEncoder,
     socket: &UnixDatagram,
@@ -226,6 +263,30 @@ fn send_frame(
     Ok(())
 }
 
+/// Microseconds one packet occupies, derived from the frames the encoder is
+/// actually fed.
+///
+/// `None` when `frame_size` is not a whole number of microseconds that
+/// reconstructs to the same frame size, or when it falls outside the range
+/// Opus can code. A description that would not round-trip is worse than none:
+/// the hub would size its buffer from a frame the encoder does not produce.
+fn frame_duration_us(frame_size: u32, sample_rate: u32) -> Option<u32> {
+    if frame_size == 0 || sample_rate == 0 {
+        return None;
+    }
+    let duration = u64::from(frame_size) * 1_000_000 / u64::from(sample_rate);
+    // The exact test, not a tolerance: `frame_size()` in the protocol crate
+    // multiplies the duration back out, and a truncated duration there yields
+    // a different number of samples.
+    if duration * u64::from(sample_rate) / 1_000_000 != u64::from(frame_size) {
+        return None;
+    }
+    let duration = u32::try_from(duration).ok()?;
+    (MIN_FRAME_DURATION_US..=MAX_FRAME_DURATION_US)
+        .contains(&duration)
+        .then_some(duration)
+}
+
 /// The stream description to send on the socket, or `None` when this encoder is
 /// producing something the v4 config frame cannot describe.
 ///
@@ -235,14 +296,14 @@ fn send_frame(
 /// a v4 client, rather than announcing stereo over a surround stream.
 fn stream_config(config: &EncoderConfig) -> Option<AudioConfig> {
     let channels = u8::try_from(config.channels).ok()?;
-    if channels != nesprotocol::audio_ipc::CHANNELS {
+    if channels != STEREO_CHANNELS {
         return None;
     }
     Some(AudioConfig {
         sample_rate: config.sample_rate,
         channels,
         layout: LAYOUT_STEREO,
-        frame_duration_us: config.frame_duration_us,
+        frame_duration_us: frame_duration_us(config.frame_size, config.sample_rate)?,
         bitrate_kbps: config.bitrate_per_channel * config.channels,
         fec_expected_loss: config.fec_expected_loss,
     })
@@ -328,7 +389,6 @@ mod tests {
             frame_size: FRAME_SIZE,
             ipc_path: ipc_path.to_string(),
             bitrate_per_channel: 64,
-            frame_duration_us: 10_000,
             fec_expected_loss: 10,
         }
     }
@@ -401,9 +461,10 @@ mod tests {
     }
 
     /// Silence used to be nearly free to encode, and that was a trap worth
-    /// pinning down: at 200 packets a second those two-byte packets come to
-    /// roughly 3 kbps of perfectly valid, perfectly silent Opus, which looks to
-    /// every byte counter downstream like a working stream.
+    /// pinning down: at the old 5 ms cadence (200 packets a second) those
+    /// two-byte packets came to roughly 3 kbps of perfectly valid, perfectly
+    /// silent Opus, which looks to every byte counter downstream like a
+    /// working stream.
     ///
     /// In-band FEC ends that signature, and the way it ends it is the point of
     /// this test. With FEC on and a loss budget of 10%, libopus switches this
@@ -681,6 +742,65 @@ mod tests {
             assert!(
                 stream_config(&surround).is_none(),
                 "{channels} channels was described as stereo"
+            );
+        }
+    }
+
+    /// The duration on the wire is the one the frames take, not a second
+    /// number that could drift from `frame_size`.
+    #[test]
+    fn the_described_duration_follows_the_frame_size() {
+        for (frame_size, duration_us) in [
+            (120, 2_500),
+            (240, 5_000),
+            (480, 10_000),
+            (960, 20_000),
+            (5_760, 120_000),
+        ] {
+            let mut c = config("/nonexistent");
+            c.frame_size = frame_size;
+            let stream = stream_config(&c).expect("describable frame");
+            assert_eq!(stream.frame_duration_us, duration_us);
+            // And the hub, sizing its buffer from that duration, gets back the
+            // frame this encoder actually feeds.
+            assert_eq!(stream.frame_size(), frame_size);
+        }
+    }
+
+    /// A frame that is not a whole number of microseconds, or is outside the
+    /// range Opus codes, describes nothing rather than something wrong.
+    #[test]
+    fn a_frame_that_cannot_be_described_exactly_is_not_described() {
+        // 481 samples at 48 kHz is 10 020.8 us; rounding it would tell the hub
+        // a frame the encoder does not produce.
+        let mut ragged = config("/nonexistent");
+        ragged.frame_size = 481;
+        assert!(stream_config(&ragged).is_none());
+
+        // 6 000 samples is 125 ms, past what Opus codes.
+        let mut long = config("/nonexistent");
+        long.frame_size = 6_000;
+        assert!(stream_config(&long).is_none());
+
+        let mut empty = config("/nonexistent");
+        empty.frame_size = 0;
+        assert!(stream_config(&empty).is_none());
+    }
+
+    /// The setting can say FEC and libopus still add nothing: for music the
+    /// switch out of CELT only happens above 8% loss.
+    #[test]
+    fn redundancy_is_only_coded_above_the_silk_threshold() {
+        for loss in 0..SILK_FEC_MIN_LOSS {
+            assert!(
+                !fec_codes_redundancy(loss),
+                "{loss}% loss was claimed to code redundancy"
+            );
+        }
+        for loss in [SILK_FEC_MIN_LOSS, 10, 25, 100] {
+            assert!(
+                fec_codes_redundancy(loss),
+                "{loss}% loss was claimed to code no redundancy"
             );
         }
     }

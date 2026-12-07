@@ -10,12 +10,14 @@ use anyhow::{Result, anyhow};
 const SAMPLES_PER_MS: usize = 48 * 2;
 
 /// Audio held in hand beyond one device period, for the network's share of
-/// jitter: two of the sender's 5 ms packets.
+/// jitter: one of the sender's 10 ms packets.
 ///
-/// Measured, not chosen by ear. Packets are due every 5 ms, and on a direct
-/// path the longest gap between them was 5.3 ms at the median second and 7.0 ms
-/// at the worst, over 77 s (2026-10-07). Two packets covers that with a third of
-/// a packet to spare.
+/// Measured, not chosen by ear. On a direct path the gap between packets was
+/// 5.3 ms at the median second and 7.0 ms at the worst, over 77 s (2026-10-07),
+/// when packets were sent every 5 ms -- about 2 ms late at worst. A whole
+/// 10 ms packet covers that several times over. The figure is unchanged from
+/// when it was two 5 ms packets, so moving the sender to 10 ms frames changed
+/// the packet length, not the playback depth.
 ///
 /// This used to be a 200 ms cushion under a 400 ms ceiling, sized from the
 /// clumps on a relayed path. That depth was there to hide a stream running

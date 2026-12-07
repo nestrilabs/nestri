@@ -46,15 +46,27 @@ pub const AUDIO_CONFIG_LEN: usize = 23;
 /// Interleaved left/right. The only layout this version can describe.
 pub const LAYOUT_STEREO: u8 = 0;
 
+/// Channels in a stereo stream. Named rather than written as `2` everywhere,
+/// because "two" means the layout here and a channel count elsewhere.
+pub const STEREO_CHANNELS: u8 = 2;
+
 /// The stream `neswire` produces by default and the one v4 clients expect.
 ///
 /// Written out rather than left to a caller to remember: the whole point of
 /// sending it is that there is one place these numbers are stated.
 pub const SAMPLE_RATE: u32 = 48_000;
-pub const CHANNELS: u8 = 2;
+pub const CHANNELS: u8 = STEREO_CHANNELS;
 pub const FRAME_DURATION_US: u32 = 10_000;
 pub const BITRATE_KBPS: u32 = 128;
 pub const FEC_EXPECTED_LOSS: u8 = 10;
+
+/// The packet durations Opus can code, in microseconds: 2.5 ms to 120 ms.
+///
+/// Outside this range libopus refuses the frame, so a config that names one is
+/// describing a stream no Opus encoder can produce. The lower bound is the
+/// 2.5 ms frame, not a round number.
+pub const MIN_FRAME_DURATION_US: u32 = 2_500;
+pub const MAX_FRAME_DURATION_US: u32 = 120_000;
 
 /// The description of one audio stream, as the encoder emits it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,14 +149,19 @@ impl AudioConfig {
         // zero rate divides every conversion downstream by zero; a zero channel
         // count has no interleaving; a layout this version does not implement
         // would be read as stereo and played wrong, which is worse than no
-        // audio at all.
-        if sample_rate == 0 || channels == 0 || layout != LAYOUT_STEREO {
+        // audio at all. A duration outside Opus's 2.5-120 ms range describes a
+        // frame libopus will refuse to encode.
+        if sample_rate == 0
+            || channels == 0
+            || layout != LAYOUT_STEREO
+            || !(MIN_FRAME_DURATION_US..=MAX_FRAME_DURATION_US).contains(&frame_duration_us)
+        {
             return None;
         }
         // Stereo means two channels, and a config claiming otherwise is one
         // that the encoder and this decoder disagree about; a hub that
         // forwarded it would announce a layout the frames do not have.
-        if channels != 2 {
+        if channels != STEREO_CHANNELS {
             return None;
         }
 
@@ -274,6 +291,32 @@ mod tests {
         let mut six = config();
         six.channels = 6;
         assert_eq!(AudioConfig::decode(&six.encode()), None);
+    }
+
+    /// Opus codes short frames (2.5 ms) and long ones (120 ms), and nothing
+    /// outside that: a config naming such a frame describes a stream the codec
+    /// will not produce.
+    #[test]
+    fn a_frame_duration_opus_cannot_code_is_refused() {
+        for duration in [MIN_FRAME_DURATION_US, MAX_FRAME_DURATION_US] {
+            let ok = AudioConfig {
+                frame_duration_us: duration,
+                ..config()
+            };
+            assert_eq!(AudioConfig::decode(&ok.encode()), Some(ok));
+        }
+
+        for duration in [0, MIN_FRAME_DURATION_US - 1, MAX_FRAME_DURATION_US + 1] {
+            let bad = AudioConfig {
+                frame_duration_us: duration,
+                ..config()
+            };
+            assert_eq!(
+                AudioConfig::decode(&bad.encode()),
+                None,
+                "{duration} us was described as a frame Opus can code"
+            );
+        }
     }
 
     /// The frame size the hub and client size buffers with follows from the

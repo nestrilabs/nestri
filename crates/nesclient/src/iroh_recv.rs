@@ -25,6 +25,11 @@ use nesprotocol::{
     encode_receiver_report,
 };
 
+/// One audio packet is 10 ms of playback: `neswire`'s default frame duration,
+/// stated once in the protocol crate. A v2 client is not told the duration, so
+/// diagnostics that count packets have to assume one; this is that assumption.
+const AUDIO_PACKET_MS: f64 = nesprotocol::audio_ipc::FRAME_DURATION_US as f64 / 1000.0;
+
 /// A frame that arrived whole on its own reliable stream.
 struct ReliableFrame {
     seq: u16,
@@ -176,8 +181,8 @@ impl LinkSecond {
 pub struct AudioRxStats {
     /// Opus arriving at the decoder over the last publish interval, in kbps.
     pub kbps: u32,
-    /// Packets dropped because the decode channel was full. Each one is 5 ms
-    /// the decoder never saw, and so 5 ms out of the playback buffer.
+    /// Packets dropped because the decode channel was full. Each one is 10 ms
+    /// the decoder never saw, and so 10 ms out of the playback buffer.
     pub dropped: u64,
     /// Packets that never arrived and were concealed by the decoder instead,
     /// counted from gaps in the sequence numbers.
@@ -810,7 +815,7 @@ async fn run_datagram_receiver(
     // from the release point, and its counters cannot tell them apart either —
     // a frame held and then released in order increments `released` and nothing
     // else. Audio is the control: it shares the connection and arrives every
-    // 5 ms, so if video datagrams stop while audio keeps coming, the hole was
+    // 10 ms, so if video datagrams stop while audio keeps coming, the hole was
     // made before the wire, not on it.
     let mut last_video_dgram = std::time::Instant::now();
     let mut last_audio_dgram = std::time::Instant::now();
@@ -1054,10 +1059,11 @@ async fn run_datagram_receiver(
             worst_audio_dgram_gap = Duration::ZERO;
             tracing::trace!(
                 "arrivals: {:.0} video frames/s, {:.0} audio packets/s ({:.0} ms of audio per \
-                 second of wall clock at 5 ms a packet)",
+                 second of wall clock at {:.0} ms a packet)",
                 video_arrived as f64 / secs,
                 audio_arrived as f64 / secs,
-                (audio_arrived as f64 * 5.0) / secs,
+                (audio_arrived as f64 * AUDIO_PACKET_MS) / secs,
+                AUDIO_PACKET_MS,
             );
             let v = video.stats;
             let p = prev_video_stats;
@@ -1474,9 +1480,9 @@ async fn handle_video_frame(
 /// Feed one reassembled audio packet to the decoder. Returns false once the
 /// decode side has gone away.
 ///
-/// **A packet that never arrived is still 5 ms of time.** The sound card plays
+/// **A packet that never arrived is still 10 ms of time.** The sound card plays
 /// at its own 48 kHz whatever arrives, so a lost packet that is simply skipped
-/// takes its 5 ms out of the playback buffer for good, and enough of them
+/// takes its 10 ms out of the playback buffer for good, and enough of them
 /// drain it to an underrun. The hub numbers audio packets one by one, and the
 /// reassembler releases them in order, so a gap in the sequence is exactly the
 /// packets lost. Each is handed to the decoder as an empty packet, which is how
