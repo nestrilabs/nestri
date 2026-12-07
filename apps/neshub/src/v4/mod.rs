@@ -5,6 +5,7 @@
 //! modules here turn the layer's existing IPC into v4 captures and feed a
 //! `nessession` host with a pre-encoded encoder adapter.
 
+pub mod audio_ipc;
 pub mod capture;
 pub mod capture_loop;
 pub mod compositor_import;

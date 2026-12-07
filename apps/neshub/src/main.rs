@@ -21,6 +21,7 @@ use iroh::endpoint::presets;
 use crate::session::SessionManager;
 use crate::ticket::NestriTicket;
 use crate::v4::ALPN_V4;
+use crate::v4::audio_ipc::{AUDIO_EVENT_QUEUE, AudioEvent, AudioIpcReader};
 use crate::v4::capture::SYNTHETIC_WINDOW;
 use crate::v4::capture_loop::{CaptureAttribution, CaptureLoop, DatagramCommands};
 use crate::v4::compositor_import::CompositorImporter;
@@ -743,6 +744,48 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
         }
     });
 
+    // The audio IPC: `neswire` describes its Opus stream once, then sends one
+    // packet per frame. The reader admits them and hands them to the host loop
+    // over a bounded channel; a forwarding task keeps this socket off the host
+    // loop's select, exactly as the window IPC reader does. Task 4 turns these
+    // events into a stream assignment and per-client media, so nothing is
+    // forwarded to a client yet — the description is recorded and packets are
+    // counted by `V4Host::on_audio`.
+    //
+    // A bind failure is audio missing, not the host: video and input still
+    // serve, and the reason is in the log rather than a silently silent stream.
+    let audio_socket = args.audio_ipc.clone();
+    let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel::<AudioEvent>(AUDIO_EVENT_QUEUE);
+    let (audio_stop, audio_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let audio = match AudioIpcReader::bind(&audio_socket) {
+        Ok(reader) => {
+            tracing::info!(
+                socket = %audio_socket.display(),
+                "reading the encoder's audio IPC"
+            );
+            let reader = tokio::spawn(reader.run_until(audio_tx, async move {
+                let _ = audio_stop_rx.await;
+            }));
+            let events = events.clone();
+            let forward = tokio::spawn(async move {
+                while let Some(event) = audio_rx.recv().await {
+                    if events.send(V4Event::Audio(event)).await.is_err() {
+                        tracing::info!("the v4 host is gone; stopping the audio forwarder");
+                        break;
+                    }
+                }
+            });
+            Some((reader, forward, audio_stop))
+        }
+        Err(error) => {
+            tracing::warn!(
+                socket = %audio_socket.display(),
+                "could not bind the audio IPC; v4 will run without audio: {error}"
+            );
+            None
+        }
+    };
+
     let builder = iroh::Endpoint::builder(presets::N0)
         .alpns(vec![ALPN_V4.to_vec()])
         .transport_config(crate::dgram::media_transport_config());
@@ -759,7 +802,7 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
         codec_id,
         ceiling_kbps = max_bitrate_kbps,
         max_encoders,
-        "v4 compositor host ready: catalog windows, one client, no FEC and no audio"
+        "v4 compositor host ready: catalog windows, one client, audio IPC read but not yet forwarded"
     );
     let server = V4Server::new(endpoint, host, events_rx);
     let server = match &window {
@@ -772,6 +815,15 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
     // path it actually bound, not the default it may have overridden.
     layer_capture.abort();
     let _ = std::fs::remove_file(&layer_socket);
+    // The audio reader bound this path; stop it and remove what it bound. The
+    // stop signal lets the reader return its counts between two datagrams; the
+    // aborts are the backstop for a task parked in a read.
+    if let Some((reader, forward, stop)) = audio {
+        let _ = stop.send(());
+        reader.abort();
+        forward.abort();
+        let _ = std::fs::remove_file(&audio_socket);
+    }
     if let Some((_, reader)) = &window {
         reader.abort();
         let _ = std::fs::remove_file(&window_socket);

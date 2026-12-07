@@ -35,6 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::{Connection, RecvStream, SendStream};
+use nesprotocol::audio_ipc::AudioConfig;
 use nesprotocol::v4::control::{
     CaptureSources, ControlMessage, DecodedControl, WindowInfo, WindowRole, decode_control_message,
     encode_control_message,
@@ -51,6 +52,7 @@ use nesprotocol::v4::wire::{
 use nessession::{CapturedFrame, EncodedFrame, HostError, HostInput, HostOutput, HostSession};
 use tokio::sync::{broadcast, mpsc};
 
+use super::audio_ipc::AudioEvent;
 use super::capture::UNMAPPED_WINDOW;
 use super::capture_loop::LayerCapture;
 use super::compositor_import::{ImportError, ImportedWindow};
@@ -250,6 +252,15 @@ pub enum V4Event {
     /// the kernel's, not the payload's. The capture names no window: the host
     /// replaces it with whatever `WindowIpc::LayerStream` bound the pid to.
     LayerFrame(LayerCapture),
+    /// One event from the encoder's audio IPC, already admitted as part of a
+    /// 48 kHz stereo Opus stream.
+    ///
+    /// [`super::audio_ipc::AudioIpcReader`] produces these over a bounded
+    /// channel and a forwarding task hands them to the host loop in arrival
+    /// order. Task 4 turns the description into a `StreamAssigned` and each
+    /// packet into per-client media; until then the host records the
+    /// description, counts packets and emits nothing.
+    Audio(AudioEvent),
 }
 
 /// Imports one compositor plane list into the frame a store holds.
@@ -663,6 +674,19 @@ pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     /// shown a stationary pointer. Each entry coalesces motion to the latest
     /// position; `relayed` and `last` cap the relay rate.
     cursor_relays: BTreeMap<(ClientId, WindowId), CursorRelay>,
+    /// The audio stream description the encoder last sent, if one has arrived.
+    ///
+    /// Plan 3C Task 3 reads and admits the stream at the socket; Task 4 turns
+    /// the frames into a `StreamAssigned` and per-client media. Until then the
+    /// host loop records the description so the reader is exercised end to end
+    /// without forwarding audio a client cannot yet receive.
+    audio_config: Option<AudioConfig>,
+    /// Audio frames the host loop has received since start.
+    ///
+    /// Counted rather than queued: the frames are real-time data and Task 4's
+    /// fan-out will consume each one as it arrives. A queue here would only
+    /// grow when there is no consumer yet.
+    audio_frames: u64,
 }
 
 impl V4Host<ImportedWindow> {
@@ -755,6 +779,8 @@ impl V4Host<ImportedWindow> {
             input_sink: None,
             next_request_id: 0,
             cursor_relays: BTreeMap::new(),
+            audio_config: None,
+            audio_frames: 0,
         }
     }
 }
@@ -832,6 +858,8 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             input_sink: None,
             next_request_id: 0,
             cursor_relays: BTreeMap::new(),
+            audio_config: None,
+            audio_frames: 0,
         }
     }
 
@@ -1353,6 +1381,21 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         self.import_failures
     }
 
+    /// The audio stream description last delivered to the host loop.
+    ///
+    /// `None` until `neswire` sends one. Read here by the audio-delivery test;
+    /// Task 4 assigns its clients from it.
+    #[allow(dead_code)] // Task 4's fan-out is the production reader.
+    pub fn audio_config(&self) -> Option<AudioConfig> {
+        self.audio_config
+    }
+
+    /// Audio frames the host loop has received since start.
+    #[allow(dead_code)] // Read by the audio-delivery test; Task 4 forwards them.
+    pub fn audio_frames(&self) -> u64 {
+        self.audio_frames
+    }
+
     /// How many windows the mirror holds.
     #[allow(dead_code)] // The mirror's read side is exercised by the catalog tests.
     pub fn window_count(&self) -> usize {
@@ -1652,6 +1695,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 captured,
             } => self.on_compositor_frame(frame, fds, captured),
             V4Event::LayerFrame(capture) => self.on_layer_frame(capture),
+            V4Event::Audio(event) => self.on_audio(event),
         }
     }
 
@@ -1791,6 +1835,54 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             .into_iter()
             .filter_map(encode_output)
             .collect()
+    }
+
+    /// One event from the encoder's audio IPC.
+    ///
+    /// [`super::audio_ipc`] has already refused every datagram that cannot
+    /// belong to a 48 kHz stereo Opus stream, so what arrives here is either a
+    /// complete stream description or one playable packet. The description is
+    /// kept for the next frame and for Task 4's `StreamAssigned`; packets are
+    /// counted in arrival order.
+    ///
+    /// No output is produced: forwarding audio needs the audio stream id and
+    /// the per-client descriptor that Plan 3C Task 4 adds. Until then the
+    /// stream stops at this boundary, which is visible in the log and in
+    /// [`Self::audio_frames`] rather than being invented into a media packet
+    /// no client was assigned.
+    fn on_audio(&mut self, event: AudioEvent) -> Vec<V4Output> {
+        match event {
+            AudioEvent::Config(config) => {
+                tracing::info!(
+                    sample_rate = config.sample_rate,
+                    channels = config.channels,
+                    frame_duration_us = config.frame_duration_us,
+                    bitrate_kbps = config.bitrate_kbps,
+                    fec_expected_loss = config.fec_expected_loss,
+                    "the v4 host received the encoder's audio stream description"
+                );
+                self.audio_config = Some(config);
+            }
+            AudioEvent::Frame(frame) => {
+                self.audio_frames += 1;
+                if self.audio_frames == 1 {
+                    tracing::info!(
+                        frame_seq = frame.frame_seq,
+                        sample_position = frame.sample_position,
+                        bytes = frame.data.len(),
+                        "the v4 host is receiving audio; Task 4 forwards it to clients"
+                    );
+                } else {
+                    tracing::trace!(
+                        frame_seq = frame.frame_seq,
+                        sample_position = frame.sample_position,
+                        bytes = frame.data.len(),
+                        "audio frame received"
+                    );
+                }
+            }
+        }
+        Vec::new()
     }
 
     /// One committed compositor buffer.
@@ -3612,6 +3704,36 @@ mod tests {
             client_output(V4Output::WindowIpc(WindowIpc::BufferCancel(9))),
             None
         );
+    }
+
+    /// Audio reaches the host loop and stops there until Task 4 adds the
+    /// assignment and fan-out: the description is kept, packets are counted and
+    /// no client is addressed.
+    #[test]
+    fn audio_events_reach_the_host_loop_and_are_not_forwarded_yet() {
+        let (mut host, _seen) = host();
+        let config = AudioConfig::default();
+
+        assert!(
+            host.handle(V4Event::Audio(AudioEvent::Config(config)))
+                .is_empty(),
+            "a description alone addresses no client"
+        );
+        assert_eq!(host.audio_config(), Some(config));
+        assert_eq!(host.audio_frames(), 0);
+
+        let frame = crate::v4::audio_ipc::AudioFrame {
+            data: vec![0xF8, 0xFF],
+            sample_position: 480,
+            frame_seq: 7,
+        };
+        assert!(
+            host.handle(V4Event::Audio(AudioEvent::Frame(frame.clone())))
+                .is_empty(),
+            "Task 4 owns the media output; Task 3 emits nothing"
+        );
+        assert_eq!(host.audio_frames(), 1);
+        assert_eq!(host.audio_config(), Some(config), "the description is kept");
     }
 
     /// Add a client to `clients` and hand back its two receivers.
