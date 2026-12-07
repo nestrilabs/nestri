@@ -20,7 +20,7 @@ const SAMPLES_PER_MS: usize = 48 * 2;
 /// Opus frame per packet. Opus FEC and PLC need the *exact* duration of the
 /// missing audio as `frame_size`; a wrong size leaves the decoder in a state
 /// that damages the next real packet, so this is a contract, not a hint.
-const FRAME_SAMPLES: usize = 480;
+const FRAME_SAMPLES: usize = nesprotocol::audio_ipc::FRAME_SAMPLES;
 
 /// Room for the longest frame Opus may carry, 120 ms at 48 kHz. Used for a
 /// normal packet decode; only FEC and PLC need the exact missing duration.

@@ -57,6 +57,12 @@ pub const STEREO_CHANNELS: u8 = 2;
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u8 = STEREO_CHANNELS;
 pub const FRAME_DURATION_US: u32 = 10_000;
+/// Samples per channel in one default frame.
+///
+/// The decoder needs the exact missing duration for FEC and PLC; deriving it
+/// from the same two numbers that describe the stream keeps the 10 ms contract
+/// from being restated as a literal.
+pub const FRAME_SAMPLES: usize = (SAMPLE_RATE as usize * FRAME_DURATION_US as usize) / 1_000_000;
 pub const BITRATE_KBPS: u32 = 128;
 pub const FEC_EXPECTED_LOSS: u8 = 10;
 

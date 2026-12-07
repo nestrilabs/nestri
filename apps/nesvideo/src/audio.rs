@@ -18,6 +18,7 @@
 
 use crate::v4::is_newer;
 use nesclient::{AudioDecodeHandle, AudioFrame, AudioStartError, spawn_audio_decode_frames};
+use nesprotocol::audio_ipc::FRAME_DURATION_US;
 use nesprotocol::v4::audio::{AudioStreamDescriptor, CODEC_OPUS, ChannelLayout};
 use nesprotocol::v4::ids::StreamId;
 use tokio::sync::mpsc;
@@ -84,7 +85,7 @@ impl V4AudioPlayback {
             && descriptor.sample_rate == 48_000
             && descriptor.channels == 2
             && descriptor.layout == ChannelLayout::Stereo
-            && descriptor.frame_duration_us == 10_000
+            && descriptor.frame_duration_us == FRAME_DURATION_US
         {
             Ok(())
         } else {
