@@ -13,6 +13,15 @@
 //! (`nesclient::spawn_audio_decode`); there is no volume, mute, audio UI or A/V
 //! synchronization here.
 //!
+//! The mix is one stream for the whole host, not one per window: a
+//! multi-window run opens one connection per window, and the host would fan
+//! the same mix out to every connection that advertised stereo. Exactly one
+//! presenter is therefore the audio owner (`V4SessionConfig::audio_owner`);
+//! its profile advertises stereo and it opens the one sink, while every other
+//! presenter and the catalog connection advertise `0` and are assigned no
+//! audio at all. Ownership does not move if that window closes: the run has no
+//! audio until relaunch, rather than a second sink starting behind the first.
+//!
 //! Plan 2B is one client and a real multi-window catalog, but still one
 //! presented window. The catalog is discovered before the streaming connection
 //! is opened, because a v4 profile is fixed at the handshake and must match the
@@ -124,6 +133,28 @@ pub struct V4SessionConfig {
     /// The chosen window's committed buffer size, used for the negotiated
     /// profile. `None` keeps the default geometry.
     pub window_size: Option<(u32, u32)>,
+    /// Whether this connection is the run's one audio owner.
+    ///
+    /// Only an owner advertises stereo, so only an owner is assigned the
+    /// session mix and opens a playback sink. A multi-window run has exactly
+    /// one owner: with more than one, the host fans the same mix out to every
+    /// owner and they all play it at once. Single-window is always the owner.
+    pub audio_owner: bool,
+}
+
+impl V4SessionConfig {
+    /// The audio layouts this connection advertises at the handshake.
+    ///
+    /// Zero for a non-owner: the host assigns audio only to a profile whose
+    /// mask includes stereo, so a non-owner is never sent the mix. It still
+    /// receives its video, which does not depend on the audio mask.
+    pub(crate) fn audio_layouts(&self) -> u16 {
+        if self.audio_owner {
+            AUDIO_LAYOUT_STEREO
+        } else {
+            0
+        }
+    }
 }
 
 /// The running v4 session, kept so shutdown can stop it.
@@ -395,13 +426,16 @@ fn profile_for(config: &V4SessionConfig) -> anyhow::Result<ClientProfile> {
 ///
 /// A selected window's `WindowChanged` carries its new committed buffer size;
 /// the host retires the old session and expects a subscribe at that size, so
-/// the profile is rebuilt rather than carried across the change.
+/// the profile is rebuilt rather than carried across the change. The audio
+/// mask follows `config.audio_owner`, so a re-subscribe never starts or stops
+/// advertising the mix.
 fn profile_at(config: &V4SessionConfig, width: u32, height: u32) -> anyhow::Result<ClientProfile> {
     checked_profile(
         v4_id_from_codec(config.codec),
         width,
         height,
         config.bitrate_kbps,
+        config.audio_layouts(),
     )
 }
 
@@ -419,6 +453,7 @@ pub(crate) fn checked_profile(
     width: u32,
     height: u32,
     bitrate_kbps: u32,
+    audio_layouts: u16,
 ) -> anyhow::Result<ClientProfile> {
     let Some(codec) = codec_from_v4_id(codec_id) else {
         bail!("v4 codec id {codec_id} is not one this build knows");
@@ -438,7 +473,13 @@ pub(crate) fn checked_profile(
              the host catalog has not committed a buffer for it"
         );
     }
-    Ok(profile_parts(codec_id, width, height, bitrate_kbps))
+    Ok(profile_parts(
+        codec_id,
+        width,
+        height,
+        bitrate_kbps,
+        audio_layouts,
+    ))
 }
 
 /// The profile fields at a validated picture size, with no policy.
@@ -447,11 +488,16 @@ pub(crate) fn checked_profile(
 /// picture) and the multi-window presenter's `presenter_profile` supplies a
 /// planned window's size; both build their profile from this one function, so
 /// the single-window and per-window paths cannot drift into different fields.
+///
+/// `audio_layouts` is the caller's capability mask, not this function's
+/// choice: a non-owner connection passes `0` and is therefore never assigned
+/// the session mix. The catalog connection passes `0` for the same reason.
 pub(crate) fn profile_parts(
     codec_id: u16,
     width: u32,
     height: u32,
     bitrate_kbps: u32,
+    audio_layouts: u16,
 ) -> ClientProfile {
     ClientProfile {
         codec_id,
@@ -461,8 +507,7 @@ pub(crate) fn profile_parts(
         height,
         fps: V4_FPS,
         initial_bitrate_kbps: bitrate_kbps,
-        // One mix per session; a stereo device is the smallest honest answer.
-        audio_layouts: AUDIO_LAYOUT_STEREO,
+        audio_layouts,
     }
 }
 
@@ -684,6 +729,9 @@ async fn fetch_catalog_once(
         window: None,
         window_explicit: false,
         window_size: None,
+        // A discovery connection subscribes to nothing and must never be
+        // offered the mix: it is a read-only dial, not the run's audio owner.
+        audio_owner: false,
     };
     let profile = profile_for(&config)?;
     let mut client = V4Client::connect(ticket, profile)
@@ -1155,6 +1203,46 @@ pub(crate) fn check_presenter_picture(
     Ok(())
 }
 
+/// Refuse a presenter whose profile and session config disagree about audio.
+///
+/// [`start_presenter_session`] dials the passed `profile`; the driver then
+/// decides whether to open a sink from `config.audio_owner`. A config that
+/// said owner while the profile advertised no stereo would be assigned no mix
+/// and play silence, and the reverse would let a second connection accept the
+/// fan-out mix. Both are wiring bugs, so the mismatch is refused rather than
+/// played out as silence or a duplicate sink.
+pub(crate) fn check_presenter_audio(
+    audio_owner: bool,
+    profile: &ClientProfile,
+) -> anyhow::Result<()> {
+    let advertises_stereo = profile.audio_layouts & AUDIO_LAYOUT_STEREO != 0;
+    if advertises_stereo != audio_owner {
+        bail!(
+            "the presenter profile {} stereo but its session config {} the audio owner",
+            if advertises_stereo {
+                "advertises"
+            } else {
+                "does not advertise"
+            },
+            if audio_owner {
+                "names"
+            } else {
+                "does not name"
+            }
+        );
+    }
+    Ok(())
+}
+
+/// The live audio sink for this connection, if it is the audio owner.
+///
+/// A non-owner advertises no stereo, so the host assigns it no mix and a sink
+/// here would be a second device playing nothing. Keeping the sink behind this
+/// one decision is what bounds the process to one `V4Audio` at a time.
+pub(crate) fn audio_sink(config: &V4SessionConfig) -> Option<V4Audio> {
+    config.audio_owner.then(V4Audio::new)
+}
+
 /// The decoder and session one presented window owns.
 ///
 /// The window and its renderer stay with the caller -- `NestriApp`, or a
@@ -1298,6 +1386,7 @@ pub fn start_presenter_session(
     fatal_on_selection_error: bool,
 ) -> anyhow::Result<PresenterSession> {
     check_presenter_picture(config.window_size, &profile)?;
+    check_presenter_audio(config.audio_owner, &profile)?;
 
     let PresenterDecoder {
         decode,
@@ -1945,10 +2034,10 @@ pub(crate) async fn run_session(
 
     let mut assembler = FrameAssembler::default();
     let mut announced_stream: Option<StreamId> = None;
-    // One playback sink for this session, adopted from whatever windowless
-    // audio assignment the host sent. Without a descriptor it does nothing;
-    // with no device it logs once and leaves video alone.
-    let mut audio = V4Audio::new();
+    // The one playback sink, present only on the audio owner. A non-owner
+    // advertised no stereo, so the host assigns it no mix; without this gate
+    // every window would open a device and the same mix would play N times.
+    let mut audio = audio_sink(config);
     // Whether this attempt was ever assigned a stream. A supervisor resets its
     // retry budget once frames have arrived; a connection that dies before any
     // assignment is still inside the same failure episode.
@@ -2054,7 +2143,9 @@ pub(crate) async fn run_session(
                 // the descriptor on every wake: the first event after it starts
                 // the sink without waiting for an Opus packet, and a new
                 // assignment stops the old sink before its replacement starts.
-                audio.adopt(client.session.audio());
+                if let Some(audio) = audio.as_mut() {
+                    audio.adopt(client.session.audio());
+                }
                 if let Some(message) = notice_refusal(&mut client.session, selected) {
                     tracing::error!(
                         message = %message,
@@ -2376,7 +2467,9 @@ pub(crate) async fn run_session(
                     // session did not assign never reaches here, and a full
                     // decoder queue drops the packet rather than add latency.
                     Ok(V4Event::Audio { stream, data, .. }) => {
-                        audio.push(stream, &data);
+                        if let Some(audio) = audio.as_mut() {
+                            audio.push(stream, &data);
+                        }
                     }
                     // Lease and input events belong to the presenter's control
                     // UI. Forward them unchanged: in particular a grant is not
@@ -2409,8 +2502,10 @@ pub(crate) async fn run_session(
     // The video decoder may have been joined before `Finish` was read, so the
     // decoder-gone arm can win the select. Stop the audio sink first: it is a
     // separate task and must not outlive this session, but stopping it cannot
-    // affect the video close below.
-    audio.stop();
+    // affect the video close below. A non-owner never had one.
+    if let Some(audio) = audio.as_mut() {
+        audio.stop();
+    }
 
     // Apply whatever is queued before leaving: the releases are the point of
     // the close.
@@ -2594,6 +2689,60 @@ mod tests {
 
     fn test_profile() -> ClientProfile {
         test_profile_at(1280, 720)
+    }
+
+    /// A session config for one window, naming whether it is the run's audio
+    /// owner. The ticket is never dialled; only the profile and sink decision
+    /// are exercised.
+    fn audio_config(audio_owner: bool) -> V4SessionConfig {
+        let ticket = nesclient::NestriTicket::new(
+            iroh::EndpointAddr::from(iroh::SecretKey::generate().public()),
+            "audio-owner-test".to_owned(),
+        );
+        V4SessionConfig {
+            ticket,
+            codec: VideoCodec::H264,
+            bitrate_kbps: 4_000,
+            window: Some(7),
+            window_explicit: true,
+            window_size: Some((1280, 720)),
+            audio_owner,
+        }
+    }
+
+    /// Only the audio owner advertises stereo, so only the owner is assigned
+    /// the session mix and opens a sink. Every other presenter and the
+    /// discovery/catalog connections advertise `0`, which is what stops the
+    /// host fanning one mix out to N windows that each play it.
+    #[test]
+    fn only_the_audio_owner_advertises_stereo_and_opens_a_sink() {
+        let owner = audio_config(true);
+        let owner_profile = profile_for(&owner).expect("the owner negotiates");
+        assert_eq!(owner_profile.audio_layouts, AUDIO_LAYOUT_STEREO);
+        assert!(
+            audio_sink(&owner).is_some(),
+            "the owner opens the one playback sink"
+        );
+
+        let sibling = audio_config(false);
+        let sibling_profile = profile_for(&sibling).expect("a sibling negotiates");
+        assert_eq!(sibling_profile.audio_layouts, 0);
+        assert!(
+            !nesprotocol::v4::control::supports_audio_layout(sibling_profile.audio_layouts, 1),
+            "a non-owner must not be assigned the mix"
+        );
+        assert!(
+            audio_sink(&sibling).is_none(),
+            "a non-owner must not open a second playback device"
+        );
+    }
+
+    /// The single-window config is the owner: one connection, one sink. This
+    /// is the same construction `main` uses for `--v4` without a plan.
+    #[test]
+    fn a_single_window_session_is_the_audio_owner() {
+        let profile = profile_for(&audio_config(true)).expect("the single window negotiates");
+        assert_eq!(profile.audio_layouts, AUDIO_LAYOUT_STEREO);
     }
 
     fn session_control(session: &mut ClientSession, message: ControlMessage) -> Vec<ClientOutput> {
@@ -3354,6 +3503,7 @@ mod tests {
             window: Some(7),
             window_explicit: true,
             window_size: Some((1280, 720)),
+            audio_owner: true,
         };
 
         let control = single_window_control(&config).expect("a selected window has input state");
@@ -3478,6 +3628,7 @@ mod tests {
             window: Some(7),
             window_explicit: true,
             window_size: Some((1280, 720)),
+            audio_owner: true,
         };
         let mut control =
             single_window_control(&config).expect("a selected window has input state");

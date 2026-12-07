@@ -63,12 +63,18 @@ pub enum CatalogUpdate {
 /// with no picture, so even a read-only connection needs one. H.264 at the
 /// single-window defaults is a shape every v4 host accepts; nothing is ever
 /// decoded at it because the connection never selects a window.
+///
+/// The audio mask is deliberately `0`. The host assigns the session mix to
+/// every client whose profile includes stereo; a catalog connection has no
+/// sink, so advertising stereo would make the host send a second copy of the
+/// mix for nothing (and, before this, play it twice in a multi-window run).
 pub fn catalog_profile() -> ClientProfile {
     profile_parts(
         CODEC_ID_H264,
         CATALOG_WIDTH,
         CATALOG_HEIGHT,
         V4_DEFAULT_BITRATE_KBPS,
+        0,
     )
 }
 
@@ -573,5 +579,19 @@ mod tests {
         assert!(profile.width > 0 && profile.height > 0);
         assert!(profile.initial_bitrate_kbps > 0);
         assert_eq!(profile.fps, 60);
+    }
+
+    /// The catalog connection must not advertise stereo: the host assigns the
+    /// session mix to every profile that does, and this connection has no sink,
+    /// so a stereo bit here is a second copy of the mix (and a duplicate
+    /// playback in a multi-window run).
+    #[test]
+    fn the_catalog_profile_advertises_no_audio() {
+        let profile = catalog_profile();
+        assert_eq!(profile.audio_layouts, 0);
+        assert!(
+            !nesprotocol::v4::control::supports_audio_layout(profile.audio_layouts, 1),
+            "stereo must not be advertised by the catalog connection"
+        );
     }
 }

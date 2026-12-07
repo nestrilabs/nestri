@@ -601,6 +601,9 @@ fn main() -> Result<()> {
                     window: chosen,
                     window_explicit: args.window.is_some(),
                     window_size,
+                    // The single-window app is the whole run: it owns the one
+                    // sink and advertises stereo, as it always did.
+                    audio_owner: true,
                 })
             }
         }

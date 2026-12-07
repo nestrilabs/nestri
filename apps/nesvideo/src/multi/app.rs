@@ -134,7 +134,11 @@ impl MultiConfig {
     /// the single-window path's 1920x1080 default must never stand in for a
     /// planned size. The window is selected explicitly, because a plan names
     /// the windows it presents rather than following the host's primary hint.
-    pub fn presenter_config(&self, spec: &WindowSpec) -> V4SessionConfig {
+    ///
+    /// `audio_owner` is the app's one-owner decision and must be the same
+    /// value the matching [`presenter_profile`] was built with; the presenter
+    /// checks the two agree before it dials.
+    pub fn presenter_config(&self, spec: &WindowSpec, audio_owner: bool) -> V4SessionConfig {
         V4SessionConfig {
             ticket: self.ticket.clone(),
             codec: self.codec,
@@ -142,6 +146,7 @@ impl MultiConfig {
             window: Some(spec.id),
             window_explicit: true,
             window_size: Some((spec.width, spec.height)),
+            audio_owner,
         }
     }
 }
@@ -473,6 +478,13 @@ pub struct MultiWindowApp {
     pub cursors: RemoteCursors,
     /// Which remote window's menu currently owns `overlay.control`.
     control_menu_window: Option<RemoteWindowId>,
+    /// The run's one audio owner: the first presenter whose session started.
+    ///
+    /// Ownership is claimed once and never moves. A second owner would make
+    /// the host fan the same session mix out to two connections, and each
+    /// would play it. The cost of a fixed owner is recorded: if this window
+    /// closes, the run has no audio until relaunch.
+    audio_owner: Option<RemoteWindowId>,
 }
 
 impl MultiWindowApp {
@@ -513,6 +525,7 @@ impl MultiWindowApp {
             overlay: DebugOverlay::new(),
             cursors: RemoteCursors::new(),
             control_menu_window: None,
+            audio_owner: None,
         }
     }
 
@@ -803,10 +816,12 @@ impl MultiWindowApp {
         let renderer = Reconstructor::new(surface, cursor_state)
             .with_context(|| format!("building the renderer for window {}", spec.id))?;
 
+        let audio_owner = is_audio_owner(self.audio_owner, spec.id);
         let profile = presenter_profile(
             v4_id_from_codec(self.config.codec),
             &spec,
             self.config.bitrate_kbps,
+            audio_owner,
         )
         .with_context(|| format!("negotiating the profile for window {}", spec.id))?;
 
@@ -815,7 +830,7 @@ impl MultiWindowApp {
         // all-windows exit in `about_to_wait`.
         let stop = Arc::new(AtomicBool::new(false));
         let session = start_supervised_presenter_session(
-            self.config.presenter_config(&spec),
+            self.config.presenter_config(&spec, audio_owner),
             profile,
             window.clone(),
             renderer.shared_decode_device(),
@@ -823,6 +838,11 @@ impl MultiWindowApp {
             stop.clone(),
         )
         .with_context(|| format!("starting the v4 session for window {}", spec.id))?;
+        // Claim the mix only once this session really started, so a window
+        // that failed to open does not permanently burn the one owner slot.
+        if audio_owner {
+            self.audio_owner.get_or_insert(spec.id);
+        }
 
         let window_id = window.id();
         let mut control = ControlUi::new(spec.id);
@@ -1606,6 +1626,17 @@ pub(crate) fn admit_spec<P>(
         }
     }
     Some(spec)
+}
+
+/// Whether `spec` is the run's one audio owner.
+///
+/// The first presenter to ask (no owner named yet) is the owner; after that
+/// only the same id is. This is the whole policy: one connection advertises
+/// stereo and opens the sink, every sibling advertises `0`. Ownership is a
+/// fixed id rather than "the first currently open window", so a sibling can
+/// never take the mix over and start a second sink.
+pub(crate) fn is_audio_owner(owner: Option<RemoteWindowId>, spec: RemoteWindowId) -> bool {
+    owner.is_none_or(|owner| owner == spec)
 }
 
 /// Apply one catalog update to the planned slots, returning intent.
@@ -2699,7 +2730,7 @@ mod tests {
         };
         let spec = spec(7, 1280, 720);
 
-        let session = config.presenter_config(&spec);
+        let session = config.presenter_config(&spec, true);
 
         assert_eq!(session.window_size, Some((1280, 720)));
         assert_eq!(session.window, Some(7));
@@ -2709,6 +2740,41 @@ mod tests {
         );
         assert_eq!(session.codec, nesrecon::VideoCodec::H264);
         assert_eq!(session.bitrate_kbps, 4_000);
+        assert!(
+            session.audio_owner,
+            "the owner's config must agree with its stereo profile"
+        );
+        assert!(
+            !config.presenter_config(&spec, false).audio_owner,
+            "a sibling's config names no audio"
+        );
+    }
+
+    /// Exactly one presenter owns the mix. The first presenter to start claims
+    /// it; every sibling afterwards is refused it, and a repeat for the owner
+    /// stays true. That is the whole invariant that stops N sinks playing the
+    /// same fan-out.
+    #[test]
+    fn exactly_one_presenter_is_the_audio_owner() {
+        let mut owner = None;
+        assert!(is_audio_owner(owner, 7), "the first presenter claims it");
+        owner = Some(7);
+
+        assert!(is_audio_owner(owner, 7), "the owner stays the owner");
+        for sibling in [8, 9, 10] {
+            assert!(
+                !is_audio_owner(owner, sibling),
+                "window {sibling} must not become a second owner"
+            );
+        }
+        assert_eq!(
+            [7, 8, 9]
+                .iter()
+                .filter(|&&id| is_audio_owner(Some(7), id))
+                .count(),
+            1,
+            "exactly one presenter of the run is the owner"
+        );
     }
 
     /// `window_event` is a pure decision: each lifecycle event names the window

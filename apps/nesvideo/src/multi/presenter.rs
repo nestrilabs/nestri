@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use nesprotocol::v4::control::ClientProfile;
+use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile};
 use winit::window::Window;
 
 use crate::multi::plan::WindowSpec;
@@ -61,12 +61,24 @@ pub(crate) fn next_retry(failures: usize) -> Option<Duration> {
 /// PyroWave and zero-bitrate refusals as the single-window path apply. The
 /// codec id must be one this build knows; the host remains the authority for
 /// whether it can produce it, and this never substitutes another codec.
+///
+/// `audio_owner` is the app's one-owner decision: only the owner advertises
+/// stereo, so only the owner is assigned the session mix. Every sibling
+/// advertises `0`, which is what stops the host fanning one mix out to N
+/// connections that would each play it.
 pub fn presenter_profile(
     codec_id: u16,
     spec: &WindowSpec,
     bitrate_kbps: u32,
+    audio_owner: bool,
 ) -> anyhow::Result<ClientProfile> {
-    crate::v4::checked_profile(codec_id, spec.width, spec.height, bitrate_kbps)
+    crate::v4::checked_profile(
+        codec_id,
+        spec.width,
+        spec.height,
+        bitrate_kbps,
+        if audio_owner { AUDIO_LAYOUT_STEREO } else { 0 },
+    )
 }
 
 /// Start one presenter with its own retrying supervisor.
@@ -84,6 +96,7 @@ pub(crate) fn start_supervised_presenter_session(
     stop: Arc<AtomicBool>,
 ) -> anyhow::Result<PresenterSession> {
     crate::v4::check_presenter_picture(config.window_size, &profile)?;
+    crate::v4::check_presenter_audio(config.audio_owner, &profile)?;
 
     let PresenterDecoder {
         decode,
@@ -203,6 +216,7 @@ async fn supervise(
                     width,
                     height,
                     config.bitrate_kbps,
+                    config.audio_layouts(),
                 ) {
                     Ok(corrected) => {
                         tracing::info!(
@@ -268,9 +282,42 @@ mod tests {
 
     #[test]
     fn a_presenter_profile_uses_its_own_window_size() {
-        let profile = presenter_profile(CODEC_ID_H264, &spec(7, 1280, 720), 4_000)
+        let profile = presenter_profile(CODEC_ID_H264, &spec(7, 1280, 720), 4_000, true)
             .expect("a planned window negotiates");
         assert_eq!((profile.width, profile.height), (1280, 720));
+    }
+
+    /// Exactly one presenter may advertise the mix: the owner says stereo at
+    /// the handshake, and every other presenter advertises no layout at all so
+    /// the host never assigns it audio.
+    #[test]
+    fn only_the_audio_owner_presenter_advertises_stereo() {
+        let owner = presenter_profile(CODEC_ID_H264, &spec(7, 1280, 720), 4_000, true)
+            .expect("the owner negotiates");
+        assert_eq!(owner.audio_layouts, AUDIO_LAYOUT_STEREO);
+
+        let sibling = presenter_profile(CODEC_ID_H264, &spec(8, 1280, 720), 4_000, false)
+            .expect("a sibling negotiates");
+        assert_eq!(sibling.audio_layouts, 0);
+        assert!(
+            !nesprotocol::v4::control::supports_audio_layout(sibling.audio_layouts, 1),
+            "a non-owner must never be assigned the mix"
+        );
+    }
+
+    /// The profile and its session config must agree about audio, or the
+    /// presenter would either play silence or accept a second copy of the mix.
+    #[test]
+    fn a_presenter_profile_and_its_config_must_agree_about_audio() {
+        let owner = presenter_profile(CODEC_ID_H264, &spec(7, 1280, 720), 4_000, true)
+            .expect("the owner negotiates");
+        assert!(crate::v4::check_presenter_audio(true, &owner).is_ok());
+        assert!(crate::v4::check_presenter_audio(false, &owner).is_err());
+
+        let sibling = presenter_profile(CODEC_ID_H264, &spec(8, 1280, 720), 4_000, false)
+            .expect("a sibling negotiates");
+        assert!(crate::v4::check_presenter_audio(false, &sibling).is_ok());
+        assert!(crate::v4::check_presenter_audio(true, &sibling).is_err());
     }
 
     /// The per-window profile applies the single-window policy: PyroWave, a
@@ -279,23 +326,23 @@ mod tests {
     #[test]
     fn a_presenter_profile_refuses_pyrowave_zero_bitrate_and_no_picture() {
         assert!(
-            presenter_profile(CODEC_ID_PYROWAVE, &spec(7, 1280, 720), 4_000).is_err(),
+            presenter_profile(CODEC_ID_PYROWAVE, &spec(7, 1280, 720), 4_000, true).is_err(),
             "the host cannot produce PyroWave yet"
         );
         assert!(
-            presenter_profile(CODEC_ID_H264, &spec(7, 1280, 720), 0).is_err(),
+            presenter_profile(CODEC_ID_H264, &spec(7, 1280, 720), 0, true).is_err(),
             "a zero bitrate names no budget"
         );
         assert!(
-            presenter_profile(CODEC_ID_H264, &spec(9, 0, 720), 4_000).is_err(),
+            presenter_profile(CODEC_ID_H264, &spec(9, 0, 720), 4_000, true).is_err(),
             "a zero width is not a picture"
         );
         assert!(
-            presenter_profile(CODEC_ID_H264, &spec(9, 1280, 0), 4_000).is_err(),
+            presenter_profile(CODEC_ID_H264, &spec(9, 1280, 0), 4_000, true).is_err(),
             "a zero height is not a picture"
         );
         assert!(
-            presenter_profile(0, &spec(7, 1280, 720), 4_000).is_err(),
+            presenter_profile(0, &spec(7, 1280, 720), 4_000, true).is_err(),
             "a codec id this build does not know is never substituted"
         );
     }
@@ -306,7 +353,7 @@ mod tests {
     /// spawned.
     #[test]
     fn a_session_config_cannot_silently_choose_a_different_picture() {
-        let profile = presenter_profile(CODEC_ID_H264, &spec(7, 1280, 720), 4_000)
+        let profile = presenter_profile(CODEC_ID_H264, &spec(7, 1280, 720), 4_000, true)
             .expect("a planned window negotiates");
 
         assert!(
