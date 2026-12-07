@@ -30,6 +30,14 @@ use nesprotocol::{
 /// diagnostics that count packets have to assume one; this is that assumption.
 const AUDIO_PACKET_MS: f64 = nesprotocol::audio_ipc::FRAME_DURATION_US as f64 / 1000.0;
 
+/// Audio milliseconds represented by arriving packets over a sample window.
+///
+/// The sender’s packet cadence is the protocol frame duration, not a literal:
+/// a 10 ms stream that arrives at rate must read about 1000 ms/s.
+fn audio_ms_per_s(audio_arrived: u64, secs: f64) -> f64 {
+    audio_arrived as f64 * AUDIO_PACKET_MS / secs
+}
+
 /// A frame that arrived whole on its own reliable stream.
 struct ReliableFrame {
     seq: u16,
@@ -1202,7 +1210,7 @@ async fn run_datagram_receiver(
                     video_dropped: video_dropped.saturating_sub(prev_video_dropped) as f64 / secs,
 
                     audio_packets: audio_arrived as f64 / secs,
-                    audio_ms_per_s: (audio_arrived as f64 * 5.0) / secs,
+                    audio_ms_per_s: audio_ms_per_s(audio_arrived, secs),
                     audio_released: (a.released - pa.released) as f64 / secs,
                     audio_incomplete: (a.incomplete - pa.incomplete) as f64 / secs,
                     audio_skipped: (a.skipped - pa.skipped) as f64 / secs,
@@ -1992,7 +2000,7 @@ async fn read_framed_message(
 
 #[cfg(test)]
 mod audio_seq_tests {
-    use super::lost_before;
+    use super::{audio_ms_per_s, lost_before};
 
     #[test]
     fn a_gap_in_the_sequence_is_exactly_the_packets_lost() {
@@ -2007,5 +2015,10 @@ mod audio_seq_tests {
         assert_eq!(lost_before(Some(10), 5), 0);
         assert_eq!(lost_before(Some(9), 9), 0, "a repeat is not a loss");
         assert_eq!(lost_before(Some(3), u16::MAX), 0, "behind, across the wrap");
+    }
+
+    #[test]
+    fn audio_ms_per_second_uses_the_sender_frame_duration() {
+        assert!((audio_ms_per_s(100, 1.0) - 1000.0).abs() < 1e-9);
     }
 }
