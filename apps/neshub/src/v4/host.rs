@@ -36,14 +36,18 @@ use std::time::{Duration, Instant};
 
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use nesprotocol::audio_ipc::AudioConfig;
+use nesprotocol::v4::audio::{AudioStreamDescriptor, CODEC_OPUS, ChannelLayout};
 use nesprotocol::v4::control::{
     CaptureSources, ControlMessage, DecodedControl, WindowInfo, WindowRole, decode_control_message,
     encode_control_message,
 };
 use nesprotocol::v4::errors;
-use nesprotocol::v4::ids::{ClientId, WindowId};
+use nesprotocol::v4::ids::{ClientId, StreamId, WindowId};
 use nesprotocol::v4::input::CursorPresence;
 use nesprotocol::v4::layer_ipc::LayerFormat;
+use nesprotocol::v4::media::{
+    MEDIA_HEADER_LEN, MEDIA_VERSION, MediaHeader, MediaKind, encode_media_header,
+};
 use nesprotocol::v4::window_ipc::{BufferFrame, WindowIpc};
 use nesprotocol::v4::wire::{
     CONTROL_FRAME_PREFIX_LEN, FLAG_REQUEST, control_frame_len, decode_envelope,
@@ -52,7 +56,7 @@ use nesprotocol::v4::wire::{
 use nessession::{CapturedFrame, EncodedFrame, HostError, HostInput, HostOutput, HostSession};
 use tokio::sync::{broadcast, mpsc};
 
-use super::audio_ipc::AudioEvent;
+use super::audio_ipc::{AudioEvent, AudioFrame};
 use super::capture::UNMAPPED_WINDOW;
 use super::capture_loop::LayerCapture;
 use super::compositor_import::{ImportError, ImportedWindow};
@@ -257,9 +261,8 @@ pub enum V4Event {
     ///
     /// [`super::audio_ipc::AudioIpcReader`] produces these over a bounded
     /// channel and a forwarding task hands them to the host loop in arrival
-    /// order. Task 4 turns the description into a `StreamAssigned` and each
-    /// packet into per-client media; until then the host records the
-    /// description, counts packets and emits nothing.
+    /// order. The description becomes the session's one audio assignment and
+    /// every packet becomes one datagram for each stereo client.
     Audio(AudioEvent),
 }
 
@@ -291,6 +294,17 @@ pub enum V4Output {
     },
     /// One complete media datagram for a client.
     Video {
+        /// Who should receive it.
+        client: ClientId,
+        /// The datagram, header included.
+        datagram: Vec<u8>,
+    },
+    /// One complete audio datagram for a client.
+    ///
+    /// One Opus packet, already wrapped in a [`MediaHeader`] with
+    /// [`MediaKind::Audio`]. The same bytes go to every client that advertised
+    /// stereo: the encoder ran once, not once per client.
+    Audio {
         /// Who should receive it.
         client: ClientId,
         /// The datagram, header included.
@@ -428,6 +442,11 @@ pub enum ClientOutput {
     /// per-packet queue would overflow inside one keyframe for a healthy client
     /// and make large frames undeliverable.
     VideoFrame(Vec<Vec<u8>>),
+    /// One audio datagram: one Opus packet, header included.
+    ///
+    /// Audio is one datagram per packet, not a multi-packet frame, but it
+    /// travels the same datagram path and takes one media slot.
+    Audio(Vec<u8>),
     /// Close this client's connection with a non-zero application code.
     Close {
         /// The application close code; never zero.
@@ -446,12 +465,16 @@ pub enum ClientOutput {
 /// this cannot silently drop a client's control, media or close. A lone
 /// [`V4Output::Video`] is a one-packet frame; the owner coalesces a frame's
 /// packets into one [`ClientOutput::VideoFrame`] before routing.
+/// [`V4Output::Audio`] is one Opus packet and becomes
+/// [`ClientOutput::Audio`], which the owner routes as a one-datagram media
+/// slot.
 pub fn client_output(output: V4Output) -> Option<(ClientId, ClientOutput)> {
     match output {
         V4Output::Control { client, bytes } => Some((client, ClientOutput::Control(bytes))),
         V4Output::Video { client, datagram } => {
             Some((client, ClientOutput::VideoFrame(vec![datagram])))
         }
+        V4Output::Audio { client, datagram } => Some((client, ClientOutput::Audio(datagram))),
         V4Output::Close {
             client,
             code,
@@ -676,16 +699,17 @@ pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     cursor_relays: BTreeMap<(ClientId, WindowId), CursorRelay>,
     /// The audio stream description the encoder last sent, if one has arrived.
     ///
-    /// Plan 3C Task 3 reads and admits the stream at the socket; Task 4 turns
-    /// the frames into a `StreamAssigned` and per-client media. Until then the
-    /// host loop records the description so the reader is exercised end to end
-    /// without forwarding audio a client cannot yet receive.
+    /// Plan 3C Task 4 turns this into the session's one `StreamAssigned` and
+    /// wraps each packet in a [`MediaHeader`] for every stereo client. The
+    /// description is kept so a packet can be timestamped at the stream's own
+    /// rate and so the test can read what was admitted.
     audio_config: Option<AudioConfig>,
     /// Audio frames the host loop has received since start.
     ///
-    /// Counted rather than queued: the frames are real-time data and Task 4's
-    /// fan-out will consume each one as it arrives. A queue here would only
-    /// grow when there is no consumer yet.
+    /// Counted as well as forwarded: a log line without a count cannot say
+    /// whether a silent client was never sent audio or received it and dropped
+    /// it. The frames themselves are not queued — each is fanned out as it
+    /// arrives.
     audio_frames: u64,
 }
 
@@ -1383,15 +1407,15 @@ impl<F: StoredFrame + 'static> V4Host<F> {
 
     /// The audio stream description last delivered to the host loop.
     ///
-    /// `None` until `neswire` sends one. Read here by the audio-delivery test;
-    /// Task 4 assigns its clients from it.
-    #[allow(dead_code)] // Task 4's fan-out is the production reader.
+    /// `None` until `neswire` sends one. The fan-out reads it for the stream's
+    /// rate; a test reads it to prove the description was admitted.
+    #[allow(dead_code)] // Read by the audio tests; the frame path uses the field directly.
     pub fn audio_config(&self) -> Option<AudioConfig> {
         self.audio_config
     }
 
     /// Audio frames the host loop has received since start.
-    #[allow(dead_code)] // Read by the audio-delivery test; Task 4 forwards them.
+    #[allow(dead_code)] // Read by the audio tests; the count is also logged.
     pub fn audio_frames(&self) -> u64 {
         self.audio_frames
     }
@@ -1841,15 +1865,14 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     ///
     /// [`super::audio_ipc`] has already refused every datagram that cannot
     /// belong to a 48 kHz stereo Opus stream, so what arrives here is either a
-    /// complete stream description or one playable packet. The description is
-    /// kept for the next frame and for Task 4's `StreamAssigned`; packets are
-    /// counted in arrival order.
+    /// complete stream description or one playable packet.
     ///
-    /// No output is produced: forwarding audio needs the audio stream id and
-    /// the per-client descriptor that Plan 3C Task 4 adds. Until then the
-    /// stream stops at this boundary, which is visible in the log and in
-    /// [`Self::audio_frames`] rather than being invented into a media packet
-    /// no client was assigned.
+    /// The description becomes [`HostSession`]'s one audio route: the session
+    /// allocates the stream id and assigns it to every client whose profile
+    /// advertises stereo. Each packet is wrapped in one media header here — the
+    /// encoder ran once — and the same datagram bytes are addressed to every
+    /// client that has the route. A client without stereo gets no assignment,
+    /// no datagram and no error.
     fn on_audio(&mut self, event: AudioEvent) -> Vec<V4Output> {
         match event {
             AudioEvent::Config(config) => {
@@ -1862,27 +1885,55 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                     "the v4 host received the encoder's audio stream description"
                 );
                 self.audio_config = Some(config);
+                self.host
+                    .handle(HostInput::SetAudio(audio_descriptor(&config)))
+                    .into_iter()
+                    .filter_map(encode_output)
+                    .collect()
             }
             AudioEvent::Frame(frame) => {
                 self.audio_frames += 1;
+                let Some(stream) = self.host.audio_stream() else {
+                    // The reader admits frames only after a description, so a
+                    // frame with no route is a caller bug; it addresses nobody
+                    // rather than panicking or inventing a stream id.
+                    tracing::debug!(
+                        frame_seq = frame.frame_seq,
+                        "dropping an audio frame: no stream description was set"
+                    );
+                    return Vec::new();
+                };
+                let sample_rate = self
+                    .audio_config
+                    .map_or(nesprotocol::audio_ipc::SAMPLE_RATE, |config| {
+                        config.sample_rate
+                    });
+                let datagram = audio_datagram(stream, sample_rate, &frame);
+                let outputs: Vec<V4Output> = self
+                    .host
+                    .audio_outputs(&datagram)
+                    .into_iter()
+                    .filter_map(encode_output)
+                    .collect();
                 if self.audio_frames == 1 {
                     tracing::info!(
                         frame_seq = frame.frame_seq,
                         sample_position = frame.sample_position,
                         bytes = frame.data.len(),
-                        "the v4 host is receiving audio; Task 4 forwards it to clients"
+                        clients = outputs.len(),
+                        "the v4 host is forwarding audio"
                     );
                 } else {
                     tracing::trace!(
                         frame_seq = frame.frame_seq,
                         sample_position = frame.sample_position,
                         bytes = frame.data.len(),
-                        "audio frame received"
+                        "audio frame forwarded"
                     );
                 }
+                outputs
             }
         }
-        Vec::new()
     }
 
     /// One committed compositor buffer.
@@ -3207,12 +3258,77 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     }
 }
 
+/// The Opus mapping bytes a v4 audio descriptor carries:
+/// `[version][mapping family][channels]`.
+///
+/// Opaque to the wire. Stereo uses mapping family 0, whose channel order needs
+/// no table; the channel count here is what a decoder builds its output from.
+const OPUS_CONFIG_VERSION: u8 = 1;
+const OPUS_MAPPING_FAMILY: u8 = 0;
+
+/// The FEC bytes a v4 audio descriptor carries:
+/// `[scheme][expected loss percent]`.
+///
+/// Scheme 1 is Opus's in-band LBRR, which is what `neswire` enables. The loss
+/// budget is the encoder's own number, forwarded rather than guessed.
+const OPUS_FEC_SCHEME_INBAND: u8 = 1;
+
+/// Build the v4 descriptor the encoder's [`AudioConfig`] describes.
+///
+/// The stream id is a placeholder: [`HostSession`] owns the id namespace and
+/// replaces it on `SetAudio`. Everything else is the encoder's statement,
+/// including the frame duration and the FEC loss budget, so the host never
+/// repeats a command-line value the sender could have changed.
+fn audio_descriptor(config: &AudioConfig) -> AudioStreamDescriptor {
+    AudioStreamDescriptor {
+        stream_id: 0,
+        codec_id: CODEC_OPUS,
+        sample_rate: config.sample_rate,
+        channels: config.channels,
+        layout: ChannelLayout::Stereo,
+        frame_duration_us: config.frame_duration_us,
+        config: vec![OPUS_CONFIG_VERSION, OPUS_MAPPING_FAMILY, config.channels],
+        fec: vec![OPUS_FEC_SCHEME_INBAND, config.fec_expected_loss],
+    }
+}
+
+/// Wrap one Opus packet in a complete v4 audio datagram.
+///
+/// One packet is one datagram: audio has no multi-packet frames and no FEC
+/// extension at this layer. The media header has no sample-position field, so
+/// the audio clock travels in `sent_us` — the frame's sample position converted
+/// at the stream rate, which is exact at 48 kHz. `frame_seq` is truncated to
+/// the header's `u32`; the client only compares recency, the same rule video
+/// has used since Plan 2A.
+fn audio_datagram(stream: StreamId, sample_rate: u32, frame: &AudioFrame) -> Vec<u8> {
+    let sent_us = if sample_rate == 0 {
+        0
+    } else {
+        (u128::from(frame.sample_position) * 1_000_000 / u128::from(sample_rate)) as u64
+    };
+    let header = MediaHeader {
+        version: MEDIA_VERSION,
+        kind: MediaKind::Audio,
+        flags: 0,
+        reserved: 0,
+        stream_id: stream,
+        frame_seq: frame.frame_seq as u32,
+        packet_index: 0,
+        packet_count: 1,
+        sent_us,
+        ext_len: 0,
+    };
+    let mut datagram = Vec::with_capacity(MEDIA_HEADER_LEN + frame.data.len());
+    encode_media_header(&mut datagram, &header);
+    datagram.extend_from_slice(&frame.data);
+    datagram
+}
+
 /// Turn one session output into the bytes the connection carries.
 ///
-/// Control goes through the envelope encoder; video is already a complete
-/// datagram. A control message that cannot be encoded is a host bug and is
-/// dropped with a log rather than sent half-built. Audio has no v4 output in
-/// Plan 2A and is reported, never relabelled as video.
+/// Control goes through the envelope encoder; video and audio are already
+/// complete datagrams. A control message that cannot be encoded is a host bug
+/// and is dropped with a log rather than sent half-built.
 fn encode_output(output: HostOutput) -> Option<V4Output> {
     match output {
         HostOutput::Control { client, message } => {
@@ -3231,10 +3347,7 @@ fn encode_output(output: HostOutput) -> Option<V4Output> {
             Some(V4Output::Control { client, bytes })
         }
         HostOutput::Video { client, datagram } => Some(V4Output::Video { client, datagram }),
-        HostOutput::Audio { client, .. } => {
-            tracing::error!(%client, "dropping audio: Plan 2A carries video only");
-            None
-        }
+        HostOutput::Audio { client, datagram } => Some(V4Output::Audio { client, datagram }),
     }
 }
 
@@ -3410,6 +3523,8 @@ fn queue_control(clients: &mut ClientTable, client: ClientId, output: ClientOutp
         // A lone packet the coalescer never saw (a caller splitting by hand):
         // still media, so it goes to the media queue as a one-packet frame.
         ClientOutput::VideoFrame(packets) => queue_frame(clients, Some((client, packets))),
+        // Audio is one datagram per Opus packet and takes one media slot.
+        ClientOutput::Audio(datagram) => queue_frame(clients, Some((client, vec![datagram]))),
         output => {
             if !clients.route(client, output) {
                 tracing::debug!(
@@ -3643,8 +3758,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use nesprotocol::v4::audio::{AudioStreamDescriptor, CODEC_OPUS};
     use nesprotocol::v4::codec::{CODEC_ID_H264, CODEC_ID_H265};
-    use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile, ControlMessage};
+    use nesprotocol::v4::control::{
+        AUDIO_LAYOUT_STEREO, AUDIO_LAYOUT_SURROUND_51, AUDIO_WINDOW, ClientProfile, ControlMessage,
+    };
     use nesprotocol::v4::ids::WIRE_VERSION;
     use nesprotocol::v4::input::{
         CONTROL_RELEASE_DISCONNECT, CONTROL_RELEASE_RELEASED, CONTROL_RELEASE_REVOKED,
@@ -3706,34 +3824,272 @@ mod tests {
         );
     }
 
-    /// Audio reaches the host loop and stops there until Task 4 adds the
-    /// assignment and fan-out: the description is kept, packets are counted and
-    /// no client is addressed.
+    /// The audio assignment one event addressed to `client`, decoded.
+    fn assigned_audio(
+        outputs: &[V4Output],
+        client: ClientId,
+    ) -> Option<(StreamId, AudioStreamDescriptor)> {
+        outputs.iter().find_map(|output| match output {
+            V4Output::Control {
+                client: addressed,
+                bytes,
+            } if *addressed == client => match decode(bytes) {
+                ControlMessage::StreamAssigned {
+                    window,
+                    stream,
+                    descriptor: StreamDescriptor::Audio(audio),
+                } if window == AUDIO_WINDOW => Some((stream, audio)),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+
+    /// Whether one output is the audio assignment for `client`.
+    fn is_audio_assignment(output: &V4Output, client: ClientId) -> bool {
+        matches!(
+            output,
+            V4Output::Control { client: addressed, bytes }
+                if *addressed == client
+                    && matches!(
+                        decode(bytes),
+                        ControlMessage::StreamAssigned {
+                            window: AUDIO_WINDOW,
+                            descriptor: StreamDescriptor::Audio(_),
+                            ..
+                        }
+                    )
+        )
+    }
+
+    /// One Opus packet as the audio IPC reader would deliver it.
+    fn audio_frame(frame_seq: u64, sample_position: u64) -> crate::v4::audio_ipc::AudioFrame {
+        crate::v4::audio_ipc::AudioFrame {
+            data: vec![0xF8, 0xFF, 0x01],
+            sample_position,
+            frame_seq,
+        }
+    }
+
+    /// Every audio datagram in `outputs`, with the client it addresses.
+    fn audio_datagrams(outputs: &[V4Output]) -> Vec<(ClientId, Vec<u8>)> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                V4Output::Audio { client, datagram } => Some((*client, datagram.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The encoder's description assigns one stream to every stereo client.
+    /// Audio creates no session: the mix is one route, not a window's encoder.
     #[test]
-    fn audio_events_reach_the_host_loop_and_are_not_forwarded_yet() {
+    fn a_description_assigns_audio_to_every_stereo_client() {
         let (mut host, _seen) = host();
-        let config = AudioConfig::default();
+        for client in [1, 2] {
+            host.handle(control_as(client, &hello()));
+        }
 
-        assert!(
-            host.handle(V4Event::Audio(AudioEvent::Config(config)))
-                .is_empty(),
-            "a description alone addresses no client"
+        let outputs = host.handle(V4Event::Audio(AudioEvent::Config(AudioConfig::default())));
+
+        let stream = host.host.audio_stream().expect("the mix has a stream");
+        assert_ne!(stream, 0);
+        for client in [1, 2] {
+            let (assigned, descriptor) =
+                assigned_audio(&outputs, client).expect("a stereo client is assigned audio");
+            assert_eq!(assigned, stream);
+            assert_eq!(descriptor.stream_id, stream);
+            assert_eq!(descriptor.codec_id, CODEC_OPUS);
+            assert_eq!(descriptor.sample_rate, 48_000);
+            assert_eq!(descriptor.channels, 2);
+            assert_eq!(descriptor.frame_duration_us, 10_000);
+            assert_eq!(descriptor.fec, vec![1, 10], "the loss budget is forwarded");
+        }
+        assert_eq!(outputs.len(), 2, "one assignment per stereo client");
+        assert_eq!(
+            host.audio_config(),
+            Some(AudioConfig::default()),
+            "the description is kept for the packet timestamps"
         );
-        assert_eq!(host.audio_config(), Some(config));
+        assert_eq!(
+            host.host.session_count(),
+            0,
+            "audio never takes an encoder session"
+        );
         assert_eq!(host.audio_frames(), 0);
+    }
 
-        let frame = crate::v4::audio_ipc::AudioFrame {
-            data: vec![0xF8, 0xFF],
-            sample_position: 480,
-            frame_seq: 7,
-        };
+    /// A description with no client connected addresses nobody; the client
+    /// that handshakes later receives the assignment after the catalog.
+    #[test]
+    fn a_late_handshake_replays_the_audio_assignment_after_the_catalog() {
+        let (mut host, _seen) = host();
         assert!(
-            host.handle(V4Event::Audio(AudioEvent::Frame(frame.clone())))
+            host.handle(V4Event::Audio(AudioEvent::Config(AudioConfig::default())))
                 .is_empty(),
-            "Task 4 owns the media output; Task 3 emits nothing"
+            "the description alone addresses no client"
+        );
+
+        let outputs = host.handle(control_as(1, &hello()));
+        let catalog = outputs
+            .iter()
+            .position(|output| {
+                matches!(
+                    output,
+                    V4Output::Control { bytes, .. } if matches!(decode(bytes), ControlMessage::WindowOpened(_))
+                )
+            })
+            .expect("the handshake replays the catalog");
+        let audio = outputs
+            .iter()
+            .position(|output| is_audio_assignment(output, 1))
+            .expect("the handshake replays the audio assignment");
+        assert!(audio > catalog, "audio follows the catalog records");
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|output| is_audio_assignment(output, 1))
+                .count(),
+            1,
+            "the assignment is replayed once"
+        );
+    }
+
+    /// One packet, one encode: the same bytes reach both stereo clients. A
+    /// client without stereo gets neither the assignment nor the datagram and
+    /// no error.
+    #[test]
+    fn one_audio_packet_reaches_every_stereo_client_with_identical_bytes() {
+        let (mut host, _seen) = host();
+        host.handle(control_as(1, &hello()));
+        host.handle(control_as(
+            2,
+            &ControlMessage::Hello {
+                version: WIRE_VERSION,
+                features: 0,
+                profile: {
+                    let mut profile = profile();
+                    profile.audio_layouts = AUDIO_LAYOUT_SURROUND_51;
+                    profile
+                },
+            },
+        ));
+        host.handle(control_as(3, &hello()));
+
+        let outputs = host.handle(V4Event::Audio(AudioEvent::Config(AudioConfig::default())));
+        assert!(assigned_audio(&outputs, 1).is_some());
+        assert!(assigned_audio(&outputs, 2).is_none());
+        assert!(assigned_audio(&outputs, 3).is_some());
+
+        let frame = audio_frame(7, 480);
+        let outputs = host.handle(V4Event::Audio(AudioEvent::Frame(frame.clone())));
+
+        let datagrams = audio_datagrams(&outputs);
+        assert_eq!(datagrams.len(), 2, "only the stereo clients are addressed");
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|output| matches!(output, V4Output::Control { client: 2, .. }))
+                .count(),
+            0,
+            "a non-stereo client receives no audio error"
+        );
+        assert_eq!(datagrams[0].0, 1);
+        assert_eq!(datagrams[1].0, 3);
+        assert_eq!(
+            datagrams[0].1, datagrams[1].1,
+            "the packet was encoded once and its bytes shared"
+        );
+
+        let decoded = decode_media_datagram(&datagrams[0].1).expect("a complete media datagram");
+        let stream = host.host.audio_stream().expect("the mix has a stream");
+        assert_eq!(decoded.header.kind, MediaKind::Audio);
+        assert_eq!(decoded.header.stream_id, stream);
+        assert_eq!(decoded.header.frame_seq, 7);
+        assert_eq!(decoded.header.packet_index, 0);
+        assert_eq!(decoded.header.packet_count, 1);
+        assert_eq!(
+            decoded.header.sent_us, 10_000,
+            "480 samples at 48 kHz is the packet's timestamp"
+        );
+        assert_eq!(decoded.payload, frame.data.as_slice());
+        assert_eq!(host.audio_frames(), 1);
+    }
+
+    /// A frame cannot precede its description on the IPC reader; if one ever
+    /// does, it names no stream and addresses nobody instead of panicking.
+    #[test]
+    fn an_audio_frame_without_a_description_addresses_nobody() {
+        let (mut host, _seen) = host();
+        host.handle(control_as(1, &hello()));
+
+        assert!(
+            host.handle(V4Event::Audio(AudioEvent::Frame(audio_frame(1, 0))))
+                .is_empty()
         );
         assert_eq!(host.audio_frames(), 1);
-        assert_eq!(host.audio_config(), Some(config), "the description is kept");
+        assert_eq!(host.host.audio_stream(), None);
+    }
+
+    /// The audio datagram travels the client's media queue, so it is written
+    /// as a datagram and never on the reliable control stream.
+    #[tokio::test]
+    async fn an_audio_datagram_reaches_each_client_media_queue() {
+        let (mut host, _seen) = host();
+        let mut clients = ClientTable::new();
+        let (one, mut one_control, mut one_media) =
+            attach(&mut clients, CLIENT_CONTROL_QUEUE, CLIENT_MEDIA_FRAMES);
+        let (two, mut two_control, mut two_media) =
+            attach(&mut clients, CLIENT_CONTROL_QUEUE, CLIENT_MEDIA_FRAMES);
+        for client in [one, two] {
+            let outputs = host.handle(control_as(client, &hello()));
+            dispatch_outputs(&mut host, &mut clients, None, outputs).await;
+        }
+        // Each handshake replays the one-window catalog; drain it so the next
+        // control message each client sees is the audio assignment.
+        for control in [&mut one_control, &mut two_control] {
+            assert!(matches!(
+                control.recv().await.expect("a catalog record"),
+                ClientOutput::Control(_)
+            ));
+        }
+
+        let outputs = host.handle(V4Event::Audio(AudioEvent::Config(AudioConfig::default())));
+        dispatch_outputs(&mut host, &mut clients, None, outputs).await;
+        for (client, control) in [(one, &mut one_control), (two, &mut two_control)] {
+            let assignment = control.recv().await.expect("the assignment is control");
+            let ClientOutput::Control(bytes) = assignment else {
+                panic!("client {client} was sent something other than control");
+            };
+            assert!(matches!(
+                decode(&bytes),
+                ControlMessage::StreamAssigned {
+                    window: AUDIO_WINDOW,
+                    ..
+                }
+            ));
+        }
+
+        let frame = audio_frame(0, 0);
+        let outputs = host.handle(V4Event::Audio(AudioEvent::Frame(frame.clone())));
+        dispatch_outputs(&mut host, &mut clients, None, outputs).await;
+
+        let one_packet = one_media.recv().await.expect("client one gets the packet");
+        let two_packet = two_media.recv().await.expect("client two gets the packet");
+        assert_eq!(one_packet.len(), 1, "one Opus packet is one media slot");
+        assert_eq!(one_packet, vec![two_packet[0].clone()]);
+        assert_eq!(
+            decode_media_datagram(&one_packet[0])
+                .expect("a complete media datagram")
+                .payload,
+            frame.data.as_slice()
+        );
+        assert!(
+            one_control.try_recv().is_err(),
+            "audio never lands on the control queue"
+        );
+        assert!(two_control.try_recv().is_err());
     }
 
     /// Add a client to `clients` and hand back its two receivers.
@@ -4032,6 +4388,7 @@ mod tests {
             .filter_map(|output| match output {
                 V4Output::Control { client, .. }
                 | V4Output::Video { client, .. }
+                | V4Output::Audio { client, .. }
                 | V4Output::Close { client, .. } => Some(*client),
                 V4Output::WindowIpc(_) | V4Output::Input(_) => None,
             })
@@ -4156,6 +4513,7 @@ mod tests {
             let addressed = match output {
                 V4Output::Control { client, .. }
                 | V4Output::Video { client, .. }
+                | V4Output::Audio { client, .. }
                 | V4Output::Close { client, .. } => *client,
                 V4Output::WindowIpc(_) | V4Output::Input(_) => continue,
             };
@@ -4261,6 +4619,7 @@ mod tests {
                     _ => None,
                 },
                 V4Output::Video { .. } => None,
+                V4Output::Audio { .. } => None,
                 V4Output::WindowIpc(_) | V4Output::Input(_) => None,
                 V4Output::Close { code, .. } => {
                     panic!("a handshake must not close the connection (code {code:#04x})")
@@ -4598,6 +4957,7 @@ mod tests {
                     _ => None,
                 },
                 V4Output::Video { .. } => None,
+                V4Output::Audio { .. } => None,
                 V4Output::WindowIpc(_) | V4Output::Input(_) => None,
                 V4Output::Close { code, .. } => {
                     panic!("a subscription must not close the connection (code {code:#04x})")

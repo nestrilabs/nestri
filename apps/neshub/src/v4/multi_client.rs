@@ -316,6 +316,12 @@ pub async fn serve_client(
                         Some(ClientOutput::VideoFrame(packets)) => {
                             send_frame(&connection, client, packets);
                         }
+                        // The owner routes audio to the media queue, but a
+                        // caller that put it on the control queue still gets it
+                        // written as a datagram rather than dropped.
+                        Some(ClientOutput::Audio(datagram)) => {
+                            send_frame(&connection, client, vec![datagram]);
+                        }
                         None => {
                             // No control output can arrive any more. Media may
                             // still be queued; the loop ends when both are done.

@@ -3,7 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use nesprotocol::v4::control::{AUDIO_LAYOUT_RESERVED, ClientProfile, ControlMessage, WindowInfo};
+use nesprotocol::v4::audio::{AudioStreamDescriptor, LAYOUT_ID_STEREO};
+use nesprotocol::v4::control::{
+    AUDIO_LAYOUT_RESERVED, AUDIO_WINDOW, ClientProfile, ControlMessage, WindowInfo,
+    supports_audio_layout,
+};
 use nesprotocol::v4::errors;
 use nesprotocol::v4::fec::{FEC_SCHEME_RS, FecParams};
 use nesprotocol::v4::ids::{ClientId, SessionId, StreamId, WIRE_VERSION, WindowId};
@@ -296,6 +300,27 @@ impl ClientSession {
     }
 }
 
+/// The one audio mix this session offers every client that can decode it.
+///
+/// Audio is not a window: the route has no session id and no window, so it
+/// never creates an encode session, a subscription or a lease. The assignment
+/// names [`AUDIO_WINDOW`], the sentinel the wire reserves for exactly this.
+struct AudioRoute {
+    stream_id: StreamId,
+    descriptor: AudioStreamDescriptor,
+}
+
+impl AudioRoute {
+    /// The assignment every audio-capable client receives.
+    fn assigned_message(&self) -> ControlMessage {
+        ControlMessage::StreamAssigned {
+            window: AUDIO_WINDOW,
+            stream: self.stream_id,
+            descriptor: StreamDescriptor::Audio(self.descriptor.clone()),
+        }
+    }
+}
+
 /// A read-only view of a session, for callers that do not own its encoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
@@ -325,6 +350,13 @@ pub enum HostInput {
     },
     /// One captured frame from one window.
     Frame(CapturedFrame),
+    /// The encoder's description of the session audio mix.
+    ///
+    /// The stream id in the descriptor is ignored: this state machine owns the
+    /// id namespace and allocates one that no video session and no earlier
+    /// audio route holds. Audio creates no session and no window subscription;
+    /// it is one mix for every client that advertised stereo.
+    SetAudio(AudioStreamDescriptor),
     /// One client's connections are gone.
     ClientGone(ClientId),
     /// Measured levels from one client. Evidence, never a decision.
@@ -355,8 +387,9 @@ pub enum HostOutput {
     },
     /// One audio datagram for one client.
     ///
-    /// The audio mix is not part of this state machine; the variant exists so
-    /// the output shape does not need a second registry when it is.
+    /// The audio mix has no encode session: [`HostSession`] owns one route and
+    /// emits one of these per client that advertised stereo, sharing the
+    /// caller's already-built datagram bytes.
     Audio {
         /// Who should receive it.
         client: ClientId,
@@ -393,6 +426,11 @@ pub struct HostSession {
     keyed: HashMap<SessionKey, SessionId>,
     next_session: SessionId,
     next_stream: u16,
+    /// The session audio mix, once the encoder has described one.
+    ///
+    /// Separate from `sessions` on purpose: audio is one route for the whole
+    /// session, not a window session, and never takes an encoder slot.
+    audio: Option<AudioRoute>,
 }
 
 impl HostSession {
@@ -411,6 +449,7 @@ impl HostSession {
             keyed: HashMap::new(),
             next_session: 1,
             next_stream: 1,
+            audio: None,
         }
     }
 
@@ -593,6 +632,7 @@ impl HostSession {
         match input {
             HostInput::Control { client, message } => self.on_control(client, message),
             HostInput::Frame(frame) => self.on_frame(frame),
+            HostInput::SetAudio(descriptor) => self.set_audio(descriptor),
             HostInput::ClientGone(client) => {
                 self.drop_client(client);
                 Vec::new()
@@ -647,6 +687,41 @@ impl HostSession {
     /// How many clients the host has seen.
     pub fn client_count(&self) -> usize {
         self.clients.len()
+    }
+
+    /// The audio stream the session mix is assigned on, once one is described.
+    ///
+    /// `None` until `neshub` forwards the encoder's stream description. The id
+    /// is the host's, not the descriptor's: it is allocated alongside video ids
+    /// so no two streams on one connection can collide.
+    pub fn audio_stream(&self) -> Option<StreamId> {
+        self.audio.as_ref().map(|route| route.stream_id)
+    }
+
+    /// The descriptor of the session audio mix, once one is described.
+    pub fn audio_descriptor(&self) -> Option<&AudioStreamDescriptor> {
+        self.audio.as_ref().map(|route| &route.descriptor)
+    }
+
+    /// The connected clients that can decode the session audio mix.
+    ///
+    /// A client counts only after a handshake (or subscription) negotiated a
+    /// profile whose `audio_layouts` includes stereo. A client without it gets
+    /// no audio assignment and no audio datagram; its video is unaffected.
+    pub fn audio_clients(&self) -> Vec<ClientId> {
+        self.clients
+            .iter()
+            .filter(|(_, state)| Self::wants_audio(state))
+            .map(|(client, _)| *client)
+            .collect()
+    }
+
+    /// Whether one client's negotiated profile can decode the audio mix.
+    fn wants_audio(state: &ClientState) -> bool {
+        state
+            .profile
+            .as_ref()
+            .is_some_and(|profile| supports_audio_layout(profile.audio_layouts, LAYOUT_ID_STEREO))
     }
 
     /// Whether a `Hello` has been accepted for this client.
@@ -742,6 +817,11 @@ impl HostSession {
         {
             return vec![Self::error_output(client, HostError::ProfileLocked)];
         }
+        // The audio mix is replayed once per handshake, after the catalog's
+        // window records — the video side of the handshake. It is not repeated
+        // on any later control message, and a client without stereo never
+        // receives it.
+        let audio = self.audio_assignment_for(&profile);
         let state = self
             .clients
             .get_mut(&client)
@@ -750,11 +830,69 @@ impl HostSession {
         state.hello = true;
 
         // The handshake is the client's first chance to learn what exists.
-        self.catalog
+        let mut outputs: Vec<HostOutput> = self
+            .catalog
             .iter()
             .map(|window| HostOutput::Control {
                 client,
                 message: ControlMessage::WindowOpened(window.clone()),
+            })
+            .collect();
+        outputs.extend(audio.map(|message| HostOutput::Control { client, message }));
+        outputs
+    }
+
+    /// The audio assignment for a profile that can decode the mix, if one
+    /// exists.
+    fn audio_assignment_for(&self, profile: &ClientProfile) -> Option<ControlMessage> {
+        if !supports_audio_layout(profile.audio_layouts, LAYOUT_ID_STEREO) {
+            return None;
+        }
+        self.audio.as_ref().map(AudioRoute::assigned_message)
+    }
+
+    /// Install the session audio mix and assign it to every client that can
+    /// decode it.
+    ///
+    /// The stream id comes from this host's allocator, never from the incoming
+    /// descriptor: video sessions and the audio route share one id namespace.
+    /// No session, window subscription or lease is created — audio is one mix
+    /// addressed to the clients, not a window.
+    fn set_audio(&mut self, mut descriptor: AudioStreamDescriptor) -> Vec<HostOutput> {
+        descriptor.stream_id = self.allocate_stream_id();
+        let stream_id = descriptor.stream_id;
+        self.audio = Some(AudioRoute {
+            stream_id,
+            descriptor,
+        });
+        let message = self
+            .audio
+            .as_ref()
+            .map(AudioRoute::assigned_message)
+            .expect("the route was just installed");
+        self.audio_clients()
+            .into_iter()
+            .map(|client| HostOutput::Control {
+                client,
+                message: message.clone(),
+            })
+            .collect()
+    }
+
+    /// One audio datagram per connected client that can decode the mix.
+    ///
+    /// The caller builds the datagram once; this addresses the same bytes to
+    /// every audio-capable client. A client without stereo is neither addressed
+    /// nor refused — it simply never sees audio, and its video continues.
+    pub fn audio_outputs(&self, datagram: &[u8]) -> Vec<HostOutput> {
+        if self.audio.is_none() {
+            return Vec::new();
+        }
+        self.audio_clients()
+            .into_iter()
+            .map(|client| HostOutput::Audio {
+                client,
+                datagram: datagram.to_vec(),
             })
             .collect()
     }
@@ -1174,6 +1312,10 @@ impl HostSession {
                     .sessions
                     .values()
                     .any(|session| session.stream_id == id)
+                && self
+                    .audio
+                    .as_ref()
+                    .is_none_or(|route| route.stream_id != id)
             {
                 return id;
             }
@@ -1282,8 +1424,9 @@ fn packetise(
 mod tests {
     use super::*;
     use crate::encoder::{EncodeError, EncodedFrame, EncoderFactory, FrameEncoder};
+    use nesprotocol::v4::audio::{AudioStreamDescriptor, CODEC_OPUS, ChannelLayout};
     use nesprotocol::v4::control::{
-        AUDIO_LAYOUT_STEREO, AUDIO_LAYOUT_SURROUND_51, CaptureSources, ClientProfile,
+        AUDIO_LAYOUT_STEREO, AUDIO_LAYOUT_SURROUND_51, AUDIO_WINDOW, CaptureSources, ClientProfile,
         ControlMessage, WindowInfo, WindowRole,
     };
     use nesprotocol::v4::ids::{ClientId, SessionId, StreamId, WIRE_VERSION, WindowId};
@@ -2485,5 +2628,237 @@ mod tests {
         assert!(host.session(1, 7).is_none());
         assert!(host.session(2, 7).is_some());
         assert_eq!(active.get(), 1);
+    }
+
+    /// A descriptor shaped like the one `neshub` builds from `AudioConfig`;
+    /// its stream id is a placeholder the session must replace.
+    fn audio_descriptor() -> AudioStreamDescriptor {
+        AudioStreamDescriptor {
+            stream_id: 0,
+            codec_id: CODEC_OPUS,
+            sample_rate: 48_000,
+            channels: 2,
+            layout: ChannelLayout::Stereo,
+            frame_duration_us: 10_000,
+            config: vec![0x01, 0x00, 0x02],
+            fec: vec![0x01, 0x0A],
+        }
+    }
+
+    /// The audio assignment one client received, if any.
+    fn audio_assignment(
+        outputs: &[HostOutput],
+        client: ClientId,
+    ) -> Option<(StreamId, AudioStreamDescriptor)> {
+        outputs.iter().find_map(|output| match output {
+            HostOutput::Control {
+                client: addressed,
+                message:
+                    ControlMessage::StreamAssigned {
+                        window,
+                        stream,
+                        descriptor: StreamDescriptor::Audio(audio),
+                    },
+            } if *addressed == client && *window == AUDIO_WINDOW => Some((*stream, audio.clone())),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn setting_audio_assigns_the_mix_to_every_stereo_client() {
+        let (factory, log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        for client in [1, 2] {
+            host.handle(control(client, hello(&shared)));
+        }
+
+        let outputs = host.handle(HostInput::SetAudio(audio_descriptor()));
+
+        let stream = host.audio_stream().expect("the mix has a stream");
+        assert_ne!(stream, 0);
+        for client in [1, 2] {
+            let (assigned, descriptor) =
+                audio_assignment(&outputs, client).expect("a stereo client is assigned audio");
+            assert_eq!(assigned, stream);
+            assert_eq!(descriptor.stream_id, stream, "the host owns the stream id");
+            assert_eq!(descriptor.codec_id, CODEC_OPUS);
+            assert_eq!(descriptor.sample_rate, 48_000);
+            assert_eq!(descriptor.channels, 2);
+            assert_eq!(descriptor.layout, ChannelLayout::Stereo);
+            assert_eq!(descriptor.frame_duration_us, 10_000);
+            assert_eq!(descriptor.config, vec![0x01, 0x00, 0x02]);
+            assert_eq!(descriptor.fec, vec![0x01, 0x0A]);
+        }
+        assert_eq!(outputs.len(), 2, "exactly the two stereo clients");
+        assert_eq!(
+            host.audio_descriptor().map(|audio| audio.stream_id),
+            Some(stream)
+        );
+    }
+
+    #[test]
+    fn a_late_handshake_replays_the_audio_assignment_after_the_catalog() {
+        let (factory, _log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        // The encoder described its mix before any client connected.
+        assert!(
+            host.handle(HostInput::SetAudio(audio_descriptor()))
+                .is_empty(),
+            "no client is connected to receive the assignment"
+        );
+
+        let outputs = host.handle(control(1, hello(&shared)));
+        assert!(
+            matches!(
+                outputs.first(),
+                Some(HostOutput::Control {
+                    message: ControlMessage::WindowOpened(_),
+                    ..
+                })
+            ),
+            "the handshake still leads with the catalog"
+        );
+        let (assigned, _) =
+            audio_assignment(&outputs, 1).expect("the handshake replays the audio assignment");
+        assert_eq!(Some(assigned), host.audio_stream());
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|output| audio_assignment(std::slice::from_ref(output), 1).is_some())
+                .count(),
+            1,
+            "the assignment is replayed once, not per catalog record"
+        );
+
+        // Nothing re-sends it: evidence arriving later addresses nobody, and a
+        // video subscription answers with exactly its own assignment.
+        assert!(
+            host.handle(HostInput::Report {
+                client: 1,
+                report: ReceiverReport {
+                    sample_seq: 1,
+                    samples: Vec::new(),
+                },
+            })
+            .is_empty()
+        );
+        let outputs = host.handle(control(1, subscribe(7, &shared)));
+        assert_eq!(outputs.len(), 1);
+        assert!(
+            matches!(
+                outputs[0],
+                HostOutput::Control {
+                    message: ControlMessage::StreamAssigned { window: 7, .. },
+                    ..
+                }
+            ),
+            "a subscribe assigns its video stream only"
+        );
+    }
+
+    #[test]
+    fn a_client_without_stereo_gets_no_audio_assignment() {
+        let (factory, _log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let mut surround = profile(1, 4_000);
+        surround.audio_layouts = AUDIO_LAYOUT_SURROUND_51;
+
+        assert!(
+            host.handle(HostInput::SetAudio(audio_descriptor()))
+                .is_empty(),
+            "no client is connected yet"
+        );
+        let outputs = host.handle(control(1, hello(&surround)));
+        assert!(audio_assignment(&outputs, 1).is_none());
+        assert_eq!(host.audio_clients(), Vec::<ClientId>::new());
+
+        // A stereo client connected to the same host is assigned it.
+        let stereo = profile(1, 4_000);
+        host.handle(control(2, hello(&stereo)));
+        assert_eq!(host.audio_clients(), vec![2]);
+        let outputs = host.handle(HostInput::SetAudio(audio_descriptor()));
+        assert!(audio_assignment(&outputs, 1).is_none());
+        assert!(audio_assignment(&outputs, 2).is_some());
+    }
+
+    #[test]
+    fn the_audio_stream_is_nonzero_and_distinct_from_every_video_stream() {
+        let (factory, _log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
+        let video = assigned_stream(&host.handle(control(1, subscribe(7, &shared))), 1)
+            .expect("the video subscription is assigned a stream");
+
+        let outputs = host.handle(HostInput::SetAudio(audio_descriptor()));
+        let (audio, _) = audio_assignment(&outputs, 1).expect("audio is assigned");
+        assert_ne!(audio, 0);
+        assert_ne!(video, 0);
+        assert_ne!(audio, video, "audio never reuses a video stream id");
+        assert_eq!(host.audio_stream(), Some(audio));
+    }
+
+    #[test]
+    fn audio_creates_no_session_subscription_or_window() {
+        let (factory, log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
+        let windows = host.window_count();
+        let created = log.borrow().create_attempts;
+
+        assert!(
+            audio_assignment(&host.handle(HostInput::SetAudio(audio_descriptor())), 1).is_some()
+        );
+
+        assert_eq!(host.session_count(), 0);
+        assert!(host.sessions().is_empty());
+        assert!(host.subscribed_windows(1).is_empty());
+        assert_eq!(host.window_count(), windows, "the catalog is untouched");
+        assert_eq!(log.borrow().create_attempts, created, "no encoder was made");
+        assert!(
+            host.handle(HostInput::Frame(frame(7, 1))).is_empty(),
+            "no session reads a window's frame into audio"
+        );
+    }
+
+    #[test]
+    fn one_datagram_is_addressed_to_every_audio_client_and_no_other() {
+        let (factory, _log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        let stereo = profile(1, 4_000);
+        let mut surround = profile(1, 4_000);
+        surround.audio_layouts = AUDIO_LAYOUT_SURROUND_51;
+        host.handle(control(1, hello(&stereo)));
+        host.handle(control(2, hello(&stereo)));
+        host.handle(control(3, hello(&surround)));
+
+        assert!(
+            host.audio_outputs(b"opus").is_empty(),
+            "a datagram before the description names no audio route"
+        );
+        host.handle(HostInput::SetAudio(audio_descriptor()));
+
+        let outputs = host.audio_outputs(b"opus");
+        assert_eq!(outputs.len(), 2);
+        for (client, output) in [1, 2].into_iter().zip(&outputs) {
+            match output {
+                HostOutput::Audio {
+                    client: addressed,
+                    datagram,
+                } => {
+                    assert_eq!(*addressed, client);
+                    assert_eq!(datagram, b"opus", "the datagram bytes are shared");
+                }
+                other => panic!("expected an audio datagram, got {other:?}"),
+            }
+        }
     }
 }
