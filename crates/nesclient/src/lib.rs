@@ -18,7 +18,9 @@ pub mod sha256;
 pub mod ticket;
 pub mod v4;
 
-pub use audio::{AudioDecodeHandle, AudioStartError, spawn_audio_decode};
+pub use audio::{
+    AudioDecodeHandle, AudioFrame, AudioStartError, spawn_audio_decode, spawn_audio_decode_frames,
+};
 pub use gamepad::{Gamepads, InjectedEvent, Rumble, RumbleSink};
 pub use iroh_recv::{
     AudioRxStats, LinkSecond, PyroRx, ReceiveHandle, VideoRxStats, spawn_receiver,

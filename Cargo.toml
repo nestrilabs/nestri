@@ -70,7 +70,11 @@ iroh = "=1.6.0"
 reed-solomon-erasure = "6"
 mdns-sd = "0.21"
 cpal = "0.18"
-opus-decoder = "0.1"
+# libopus with vendored source, used by the audio decoder for in-band FEC.
+# The pure-Rust `opus-decoder` has no FEC decode path: its `fec` flag performs
+# packet-loss concealment, so it cannot recover a lost frame from the next
+# packet's redundancy. Host and client link the same libopus.
+opus-head-sys = "0.3"
 bytes = "1"
 # `dmabuf` turns on the external-memory and DRM-format-modifier extensions the
 # composer import needs. Without it a `VideoContext` never enables

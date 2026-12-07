@@ -5,10 +5,41 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use anyhow::{Result, anyhow};
+use opus_head_sys::{
+    OPUS_OK, OpusMSDecoder, opus_multistream_decode_float, opus_multistream_decoder_create,
+    opus_multistream_decoder_destroy, opus_strerror,
+};
 
 /// Interleaved stereo samples per millisecond at 48kHz.
 /// TODO: Support surround..
 const SAMPLES_PER_MS: usize = 48 * 2;
+
+/// Samples per channel in one stream frame: 10 ms at 48 kHz.
+///
+/// The v4 audio descriptor and the v2 packet path both carry exactly one 10 ms
+/// Opus frame per packet. Opus FEC and PLC need the *exact* duration of the
+/// missing audio as `frame_size`; a wrong size leaves the decoder in a state
+/// that damages the next real packet, so this is a contract, not a hint.
+const FRAME_SAMPLES: usize = 480;
+
+/// Room for the longest frame Opus may carry, 120 ms at 48 kHz. Used for a
+/// normal packet decode; only FEC and PLC need the exact missing duration.
+const MAX_FRAME_SAMPLES: usize = 5760;
+
+/// One event on its way to the Opus decoder.
+///
+/// An empty payload used to mean "one frame never arrived", which is
+/// indistinguishable from a zero-byte packet the encoder would never send. The
+/// typed loss is what lets the decoder look ahead: on the next packet it asks
+/// Opus for the in-band FEC copy of the last missing frame, then conceals any
+/// earlier missing frames with PLC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioFrame {
+    /// One encoded Opus packet, exactly as it arrived.
+    Packet(Vec<u8>),
+    /// One frame that never arrived. One loss is one 10 ms frame.
+    Loss,
+}
 
 /// Audio held in hand beyond one device period, for the network's share of
 /// jitter: one of the sender's 10 ms packets.
@@ -75,6 +106,14 @@ pub struct AudioDecodeHandle {
     /// silence. The audible half of the picture: a trim is latency being given
     /// back, an underrun is a hole in the sound.
     underruns: Arc<AtomicU64>,
+    /// Frames recovered from the next packet's in-band FEC.
+    ///
+    /// A packet without LBRR redundancy still answers the FEC call with PLC
+    /// audio; libopus does not say which happened, so such a frame is counted
+    /// here as decoded through the FEC path.
+    fec_recovered: Arc<AtomicU64>,
+    /// Frames no FEC could recover and PLC concealed instead.
+    plc_concealed: Arc<AtomicU64>,
     _join_handle: tokio::task::JoinHandle<()>,
 }
 impl AudioDecodeHandle {
@@ -90,6 +129,19 @@ impl AudioDecodeHandle {
             self.level_ms.load(Ordering::Relaxed) as u32,
             self.trims.load(Ordering::Relaxed),
             self.underruns.load(Ordering::Relaxed),
+        )
+    }
+
+    /// How many missing frames Opus recovered from in-band FEC, and how many
+    /// had to be concealed with PLC.
+    ///
+    /// Reported next to [`buffer_state`](Self::buffer_state): underruns are a
+    /// playback symptom, while these two say whether the network actually lost
+    /// audio and how much of it the decoder could reconstruct.
+    pub fn loss_state(&self) -> (u64, u64) {
+        (
+            self.fec_recovered.load(Ordering::Relaxed),
+            self.plc_concealed.load(Ordering::Relaxed),
         )
     }
 }
@@ -354,15 +406,305 @@ impl fmt::Display for AudioStartError {
 
 impl std::error::Error for AudioStartError {}
 
+/// The libopus side of the decoder, behind a trait so the gap logic can be
+/// tested without a sound card or a real packet stream.
+trait FrameDecoder {
+    /// Decode `packet`, or conceal with `None`. `frame_samples` is the exact
+    /// duration of the missing audio for FEC/PLC and the available room for a
+    /// normal packet.
+    fn decode(
+        &mut self,
+        packet: Option<&[u8]>,
+        pcm: &mut [f32],
+        frame_samples: usize,
+        fec: bool,
+    ) -> Result<usize, i32>;
+}
+
+/// A stereo 48 kHz Opus decoder with real in-band FEC.
+///
+/// The v4 and v2 hosts both encode through libopus, so the client decodes
+/// through the same library. The pure-Rust decoder this replaced accepts a
+/// `fec` flag but maps it to PLC, which cannot recover anything from the next
+/// packet; FEC recovery is the whole point of this path.
+struct OpusDecoder {
+    state: *mut OpusMSDecoder,
+}
+
+// The raw decoder is moved into the decode thread before that thread uses it
+// and is destroyed there. It never runs on two threads at once: `Send` is all
+// the pointer needs, and `OpusMSDecoder` is not thread-safe.
+unsafe impl Send for OpusDecoder {}
+
+impl OpusDecoder {
+    fn new() -> Result<Self, AudioStartError> {
+        let mut error = 0;
+        // The host creates a one-stream coupled (stereo) multistream encoder;
+        // the identity mapping `[0, 1]` is its decoder half. This is the same
+        // arrangement the previous decoder was created with.
+        let mapping = [0u8, 1u8];
+        let state = unsafe {
+            opus_multistream_decoder_create(
+                48_000,
+                2,
+                1,
+                1,
+                mapping.as_ptr(),
+                &mut error as *mut i32,
+            )
+        };
+        if error != OPUS_OK as i32 || state.is_null() {
+            return Err(AudioStartError::Device(format!(
+                "opus decoder: {}",
+                opus_error(error)
+            )));
+        }
+        Ok(Self { state })
+    }
+}
+
+impl FrameDecoder for OpusDecoder {
+    fn decode(
+        &mut self,
+        packet: Option<&[u8]>,
+        pcm: &mut [f32],
+        frame_samples: usize,
+        fec: bool,
+    ) -> Result<usize, i32> {
+        let (data, len) = match packet {
+            Some(packet) => (packet.as_ptr(), packet.len() as i32),
+            None => (std::ptr::null(), 0),
+        };
+        let decoded = unsafe {
+            opus_multistream_decode_float(
+                self.state,
+                data,
+                len,
+                pcm.as_mut_ptr(),
+                frame_samples as i32,
+                i32::from(fec),
+            )
+        };
+        if decoded < 0 {
+            Err(decoded)
+        } else {
+            Ok(decoded as usize)
+        }
+    }
+}
+
+impl Drop for OpusDecoder {
+    fn drop(&mut self) {
+        unsafe { opus_multistream_decoder_destroy(self.state) };
+    }
+}
+
+/// A libopus error code as its own message.
+fn opus_error(code: i32) -> String {
+    unsafe {
+        let ptr = opus_strerror(code);
+        if ptr.is_null() {
+            format!("unknown error {code}")
+        } else {
+            std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
+    }
+}
+
+/// Frames decoded through Opus's FEC path and frames concealed by PLC.
+///
+/// libopus does not report whether a packet actually carried LBRR redundancy;
+/// when it did not, the FEC call returns PLC audio for the missing frame. Such
+/// a frame is counted here as FEC-path audio, because that is the decode that
+/// produced it. Every other missing frame is counted as PLC.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LossCounts {
+    fec_recovered: u64,
+    plc_concealed: u64,
+}
+
+/// Most losses held while waiting for the packet that can FEC the last one.
+///
+/// V4 caps a sequence jump at the same figure. A longer run is a stream outage,
+/// not jitter: concealing a minute of lost audio would stall playback far past
+/// the point where the stream is useful again.
+const MAX_PENDING_LOSSES: usize = 100;
+
+/// Turns the event stream into decoded frames, filling gaps on the way.
+///
+/// Losses are counted until the packet after them arrives, because that packet
+/// is the only place the last missing frame's FEC copy exists. The earlier
+/// missing frames are concealed first, in playback order, then the FEC copy of
+/// the last missing frame, then the packet itself. That ordering matters: FEC
+/// reconstructs a frame from the decoder state left by the frame before it.
+struct DecoderRun<D> {
+    decoder: D,
+    /// Loss events seen since the last packet.
+    missing: usize,
+    counts: LossCounts,
+}
+
+impl<D: FrameDecoder> DecoderRun<D> {
+    fn new(decoder: D) -> Self {
+        Self {
+            decoder,
+            missing: 0,
+            counts: LossCounts::default(),
+        }
+    }
+
+    fn loss(&mut self) {
+        self.missing = (self.missing + 1).min(MAX_PENDING_LOSSES);
+    }
+
+    /// Decode the packet after `missing` lost frames.
+    fn packet<S>(&mut self, packet: &[u8], pcm: &mut [f32], sink: &mut S)
+    where
+        S: FnMut(&[f32]),
+    {
+        let missing = std::mem::take(&mut self.missing);
+        if missing > 0 {
+            // Every missing frame before the last one has no FEC copy: only
+            // the immediately previous frame rides in the current packet.
+            for _ in 1..missing {
+                if self.conceal(pcm, sink) {
+                    self.counts.plc_concealed += 1;
+                }
+            }
+            // One FEC attempt for the last missing frame. If the packet has no
+            // redundancy or Opus refuses it, the same frame is concealed by
+            // PLC and the current packet is still decoded below.
+            match self.decoder.decode(Some(packet), pcm, FRAME_SAMPLES, true) {
+                Ok(samples) if samples > 0 => {
+                    sink(&pcm[..samples * 2]);
+                    self.counts.fec_recovered += 1;
+                }
+                _ => {
+                    if self.conceal(pcm, sink) {
+                        self.counts.plc_concealed += 1;
+                    }
+                }
+            }
+        }
+
+        match self
+            .decoder
+            .decode(Some(packet), pcm, MAX_FRAME_SAMPLES, false)
+        {
+            Ok(samples) if samples > 0 => sink(&pcm[..samples * 2]),
+            Ok(_) => {}
+            Err(code) => tracing::warn!("opus decode error: {}", opus_error(code)),
+        }
+    }
+
+    /// The stream ended with losses still pending: no packet will carry their
+    /// FEC copy, so every one is concealed.
+    fn finish<S>(&mut self, pcm: &mut [f32], sink: &mut S)
+    where
+        S: FnMut(&[f32]),
+    {
+        let missing = std::mem::take(&mut self.missing);
+        for _ in 0..missing {
+            if self.conceal(pcm, sink) {
+                self.counts.plc_concealed += 1;
+            }
+        }
+    }
+
+    fn conceal<S>(&mut self, pcm: &mut [f32], sink: &mut S) -> bool
+    where
+        S: FnMut(&[f32]),
+    {
+        match self.decoder.decode(None, pcm, FRAME_SAMPLES, false) {
+            Ok(samples) if samples > 0 => {
+                sink(&pcm[..samples * 2]);
+                true
+            }
+            Ok(_) => false,
+            Err(code) => {
+                tracing::warn!("opus PLC error: {}", opus_error(code));
+                false
+            }
+        }
+    }
+
+    fn counts(&self) -> LossCounts {
+        self.counts
+    }
+}
+
+/// Append decoded PCM to the playback buffer and trim a burst back to target.
+///
+/// Returns the excess and the target/ceiling when a trim happened, for the
+/// caller's rate-limited log. Shared by normal, FEC and PLC frames: a concealed
+/// frame is just as real in the playback timeline as a decoded one.
+fn queue_pcm(
+    pcm_buffer: &std::sync::Mutex<Vec<f32>>,
+    decoded: &[f32],
+    probe: &PlaybackProbe,
+    trims: &AtomicU64,
+) -> Option<(usize, usize, usize)> {
+    let mut buffer = pcm_buffer.lock().unwrap();
+    buffer.extend_from_slice(decoded);
+    let target = probe.target.load(Ordering::Relaxed) as usize;
+    let ceiling = probe.ceiling.load(Ordering::Relaxed) as usize;
+    if ceiling > 0 && buffer.len() > ceiling {
+        let excess = buffer.len() - target;
+        buffer.drain(..excess);
+        trims.fetch_add(1, Ordering::Relaxed);
+        Some((excess, target, ceiling))
+    } else {
+        None
+    }
+}
+
 /// Spawn a background thread that decodes incoming audio and plays it.
+///
+/// The v2 wire has no typed loss: an empty payload means one packet never
+/// arrived (see `iroh_recv::handle_audio_frame`). It is mapped to
+/// [`AudioFrame::Loss`] here, so a v2 caller keeps working and now gets FEC for
+/// the last missing frame before PLC for the rest. A caller that can say what
+/// happened uses [`spawn_audio_decode_frames`] instead.
 ///
 /// An `Err` means there is no output device this client can open. A stream
 /// that the device then refuses to build is logged from the thread, which ends
 /// and drops `encoded_audio_rx`; the receiver notices and stops handing audio
 /// over.
 pub fn spawn_audio_decode(
-    mut encoded_audio_rx: mpsc::Receiver<Vec<u8>>,
+    encoded_audio_rx: mpsc::Receiver<Vec<u8>>,
 ) -> Result<AudioDecodeHandle, AudioStartError> {
+    spawn_audio_decode_with(encoded_audio_rx, legacy_frame)
+}
+
+/// Map the v2 wire's empty payload onto the typed loss.
+fn legacy_frame(bytes: Vec<u8>) -> AudioFrame {
+    if bytes.is_empty() {
+        AudioFrame::Loss
+    } else {
+        AudioFrame::Packet(bytes)
+    }
+}
+
+/// Spawn the same decoder for a channel that already distinguishes packets
+/// from losses.
+///
+/// The v4 session queues [`AudioFrame::Loss`] for every skipped `frame_seq`, so
+/// the decoder knows a frame is missing without guessing from a zero-length
+/// packet.
+pub fn spawn_audio_decode_frames(
+    encoded_audio_rx: mpsc::Receiver<AudioFrame>,
+) -> Result<AudioDecodeHandle, AudioStartError> {
+    spawn_audio_decode_with(encoded_audio_rx, |frame| frame)
+}
+
+fn spawn_audio_decode_with<T, F>(
+    mut encoded_audio_rx: mpsc::Receiver<T>,
+    classify: F,
+) -> Result<AudioDecodeHandle, AudioStartError>
+where
+    T: Send + 'static,
+    F: Fn(T) -> AudioFrame + Send + 'static,
+{
     use cpal::traits::{HostTrait, StreamTrait};
 
     let stop_signal = Arc::new(AtomicBool::new(false));
@@ -370,10 +712,14 @@ pub fn spawn_audio_decode(
     let level_ms = Arc::new(AtomicU64::new(0));
     let trims = Arc::new(AtomicU64::new(0));
     let underruns = Arc::new(AtomicU64::new(0));
+    let fec_recovered = Arc::new(AtomicU64::new(0));
+    let plc_concealed = Arc::new(AtomicU64::new(0));
     let audio_level = level_ms.clone();
     let audio_trims = trims.clone();
     let cb_underruns = underruns.clone();
     let loop_underruns = underruns.clone();
+    let cb_fec_recovered = fec_recovered.clone();
+    let cb_plc_concealed = plc_concealed.clone();
 
     let host = cpal::default_host();
     let device = host
@@ -387,9 +733,7 @@ pub fn spawn_audio_decode(
         config.sample_rate
     );
 
-    // Stereo setup
-    let mut decoder = opus_decoder::OpusMultistreamDecoder::new(48_000, 2, 1, 1, &[0, 1])
-        .map_err(|error| AudioStartError::Device(format!("opus decoder: {error:?}")))?;
+    let decoder = OpusDecoder::new()?;
 
     let rate = config.sample_rate;
     let join_handle = tokio::task::spawn_blocking(move || {
@@ -429,18 +773,43 @@ pub fn spawn_audio_decode(
         };
 
         // Room for the longest frame Opus has, 120 ms, so no packet the
-        // encoder may send is refused for being too long.
-        let mut pcm_f32 = vec![0f32; 5760 * 2];
+        // encoder may send is refused for being too long. FEC and PLC calls
+        // pass their own exact frame size.
+        let mut pcm_f32 = vec![0f32; MAX_FRAME_SAMPLES * 2];
+        let mut run = DecoderRun::new(decoder);
         let mut last_trim_log = Instant::now() - Duration::from_secs(1);
         // Underruns are counted in the device callback and reported from here:
         // the callback is a realtime context and logging from it would be its
         // own glitch.
         let mut last_underrun_log = Instant::now() - Duration::from_secs(1);
         let mut reported_underruns: u64 = 0;
+        let mut reported_losses = LossCounts::default();
         // The device's period does not change while the stream runs, so it is
         // said once; the level is reported every second, at debug.
         let mut period_reported = false;
         let mut last_level_log = Instant::now();
+
+        // Every frame the decoder produces, whether real, FEC-recovered or
+        // concealed, goes through the same queue and trim. A concealed frame
+        // still occupies its 10 ms of the playback timeline.
+        let mut sink = |decoded: &[f32]| {
+            if let Some((excess, target, ceiling)) =
+                queue_pcm(&pcm_buffer, decoded, &probe, &audio_trims)
+            {
+                // Rate-limited: a burst trims once, but a persistent
+                // producer/consumer mismatch would otherwise fill the log
+                // with identical lines.
+                if last_trim_log.elapsed() >= Duration::from_secs(1) {
+                    tracing::debug!(
+                        "audio buffer over {} ms, dropped {:.0} ms to get back to {} ms",
+                        ceiling / SAMPLES_PER_MS,
+                        excess as f32 / SAMPLES_PER_MS as f32,
+                        target / SAMPLES_PER_MS,
+                    );
+                    last_trim_log = Instant::now();
+                }
+            }
+        };
 
         while !stop.load(Ordering::Relaxed) {
             if !period_reported {
@@ -474,60 +843,35 @@ pub fn spawn_audio_decode(
                 last_underrun_log = Instant::now();
             }
 
-            match encoded_audio_rx.blocking_recv() {
-                // An empty packet is one that never arrived (see
-                // `iroh_recv::handle_audio_frame`). Opus conceals it with
-                // audio of the last packet's duration, so the playback
-                // timeline loses nothing.
-                Some(data) => match decoder.decode_float(&data, &mut pcm_f32, false) {
-                    Ok(samples) if samples > 0 => {
-                        let mut buffer = pcm_buffer.lock().unwrap();
-                        buffer.extend_from_slice(&pcm_f32[..samples * 2]);
+            let counts = run.counts();
+            if counts != reported_losses {
+                cb_fec_recovered.store(counts.fec_recovered, Ordering::Relaxed);
+                cb_plc_concealed.store(counts.plc_concealed, Ordering::Relaxed);
+                tracing::debug!(
+                    "audio loss: {} frame(s) recovered by FEC, {} concealed by PLC",
+                    counts.fec_recovered,
+                    counts.plc_concealed,
+                );
+                reported_losses = counts;
+            }
 
-                        // Nothing paces the producer against the sound card, so
-                        // the buffer level is free to walk upward: a burst of
-                        // packets, or the sender's clock running a shade fast,
-                        // puts audio in here faster than 48kHz takes it out.
-                        // Left alone that becomes latency nobody asked for, so
-                        // past a ceiling the excess is dropped.
-                        //
-                        // Trimmed back to the target in one step rather than by
-                        // a fixed amount. Shaving a little off the top leaves
-                        // the level just under the ceiling, where the next
-                        // packet puts it over again — one burst then costs a
-                        // whole run of glitches instead of one, and the buffer
-                        // sits permanently deep. Correcting fully means a burst
-                        // is paid for once.
-                        // The depth comes from the device's period, so there
-                        // is nothing to trim against until it has asked once.
-                        let target = probe.target.load(Ordering::Relaxed) as usize;
-                        let ceiling = probe.ceiling.load(Ordering::Relaxed) as usize;
-                        if ceiling > 0 && buffer.len() > ceiling {
-                            let excess = buffer.len() - target;
-                            buffer.drain(..excess);
-                            let trims = audio_trims.fetch_add(1, Ordering::Relaxed) + 1;
-                            drop(buffer);
-                            // Rate-limited: a burst trims once, but a persistent
-                            // producer/consumer mismatch would otherwise fill
-                            // the log with identical lines.
-                            if last_trim_log.elapsed() >= Duration::from_secs(1) {
-                                tracing::debug!(
-                                    "audio buffer over {} ms, dropped {:.0} ms to get back to \
-                                     {} ms ({trims} so far)",
-                                    ceiling / SAMPLES_PER_MS,
-                                    excess as f32 / SAMPLES_PER_MS as f32,
-                                    target / SAMPLES_PER_MS,
-                                );
-                                last_trim_log = Instant::now();
-                            }
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!("opus decode error: {}", e),
+            match encoded_audio_rx.blocking_recv() {
+                Some(item) => match classify(item) {
+                    AudioFrame::Loss => run.loss(),
+                    AudioFrame::Packet(data) => run.packet(&data, &mut pcm_f32, &mut sink),
                 },
                 None => break,
             }
         }
+
+        // The queue closed with losses still pending: no later packet can
+        // carry their FEC copy, so conceal what is left instead of cutting
+        // the timeline short.
+        run.finish(&mut pcm_f32, &mut sink);
+        let counts = run.counts();
+        cb_fec_recovered.store(counts.fec_recovered, Ordering::Relaxed);
+        cb_plc_concealed.store(counts.plc_concealed, Ordering::Relaxed);
+
         drop(stream);
     });
 
@@ -536,13 +880,18 @@ pub fn spawn_audio_decode(
         level_ms,
         trims,
         underruns,
+        fec_recovered,
+        plc_concealed,
         _join_handle: join_handle,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Depth, NETWORK_ALLOWANCE_MS, SAMPLES_PER_MS, format_rank, play_into};
+    use super::{
+        AudioFrame, DecoderRun, Depth, FRAME_SAMPLES, FrameDecoder, LossCounts, MAX_FRAME_SAMPLES,
+        NETWORK_ALLOWANCE_MS, OpusDecoder, SAMPLES_PER_MS, format_rank, legacy_frame, play_into,
+    };
 
     /// A 512-frame device at 48 kHz holds one period and two packets: the
     /// numbers measured on the dev box, about 21 ms where it used to be 200.
@@ -641,5 +990,339 @@ mod tests {
         let mut surround = [9f32; 6];
         play_into(&mut surround, 6, 1.0, &mut buffer, &mut 0.0);
         assert_eq!(surround, [0.2, 0.6, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// The v2 wire still says "lost" with an empty payload; the typed channel
+    /// is what the decoder sees, so an empty packet is not decoded as audio.
+    #[test]
+    fn the_v2_empty_payload_is_a_loss_not_a_packet() {
+        assert_eq!(legacy_frame(Vec::new()), AudioFrame::Loss);
+        assert_eq!(legacy_frame(vec![1, 2]), AudioFrame::Packet(vec![1, 2]));
+    }
+
+    /// The decoder really asks libopus for FEC recovery.
+    ///
+    /// This is the test the pure-Rust decoder could not have passed: its `fec`
+    /// flag performed PLC and recovered nothing. Two real packets are encoded
+    /// with redundancy, the first is treated as lost, and the first frame is
+    /// reconstructed from the second. The recovered frame is compared with a
+    /// normal decode of packet 0 rather than the raw input, so the encoder's
+    /// own delay cancels out.
+    #[test]
+    fn libopus_recovers_the_previous_frame_from_in_band_fec() {
+        use opus_head_sys::{
+            OPUS_APPLICATION_AUDIO, OPUS_OK, OPUS_SET_BITRATE_REQUEST, OPUS_SET_COMPLEXITY_REQUEST,
+            OPUS_SET_INBAND_FEC_REQUEST, OPUS_SET_PACKET_LOSS_PERC_REQUEST,
+            OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_MUSIC, OpusMSEncoder,
+            opus_multistream_encode_float, opus_multistream_encoder_create,
+            opus_multistream_encoder_ctl, opus_multistream_encoder_destroy,
+        };
+
+        struct Encoder(*mut OpusMSEncoder);
+        impl Drop for Encoder {
+            fn drop(&mut self) {
+                unsafe { opus_multistream_encoder_destroy(self.0) };
+            }
+        }
+
+        let mut error = 0;
+        let mapping = [0u8, 1u8];
+        let encoder = Encoder(unsafe {
+            opus_multistream_encoder_create(
+                48_000,
+                2,
+                1,
+                1,
+                mapping.as_ptr(),
+                OPUS_APPLICATION_AUDIO as i32,
+                &mut error,
+            )
+        });
+        assert_eq!(error, OPUS_OK as i32);
+        for (ctl, value) in [
+            (OPUS_SET_BITRATE_REQUEST, 128_000),
+            (OPUS_SET_COMPLEXITY_REQUEST, 10),
+            (OPUS_SET_INBAND_FEC_REQUEST, 1),
+            (OPUS_SET_PACKET_LOSS_PERC_REQUEST, 20),
+            (OPUS_SET_SIGNAL_REQUEST, OPUS_SIGNAL_MUSIC as i32),
+        ] {
+            let result = unsafe { opus_multistream_encoder_ctl(encoder.0, ctl as i32, value) };
+            assert_eq!(result, OPUS_OK as i32, "ctl {ctl} answered {result}");
+        }
+
+        let tone = |start: usize| -> Vec<f32> {
+            (start..start + FRAME_SAMPLES)
+                .flat_map(|n| {
+                    let sample = (0.3
+                        * (2.0 * std::f32::consts::PI * 440.0 * n as f32 / 48_000.0).sin())
+                        as f32;
+                    [sample, sample]
+                })
+                .collect()
+        };
+        let mut packet0 = vec![0u8; 4000];
+        let mut packet1 = vec![0u8; 4000];
+        let len0 = unsafe {
+            opus_multistream_encode_float(
+                encoder.0,
+                tone(0).as_ptr(),
+                FRAME_SAMPLES as i32,
+                packet0.as_mut_ptr(),
+                packet0.len() as i32,
+            )
+        };
+        let len1 = unsafe {
+            opus_multistream_encode_float(
+                encoder.0,
+                tone(FRAME_SAMPLES).as_ptr(),
+                FRAME_SAMPLES as i32,
+                packet1.as_mut_ptr(),
+                packet1.len() as i32,
+            )
+        };
+        assert!(len0 > 0 && len1 > 0, "both frames encode");
+        packet0.truncate(len0 as usize);
+        packet1.truncate(len1 as usize);
+
+        let mut reference_decoder = OpusDecoder::new().expect("decoder");
+        let mut reference = vec![0f32; MAX_FRAME_SAMPLES * 2];
+        let reference_samples = reference_decoder
+            .decode(Some(&packet0), &mut reference, MAX_FRAME_SAMPLES, false)
+            .expect("packet 0 decodes");
+        assert_eq!(reference_samples, FRAME_SAMPLES);
+
+        let mut recovery_decoder = OpusDecoder::new().expect("decoder");
+        let mut recovered = vec![0f32; MAX_FRAME_SAMPLES * 2];
+        let recovered_samples = recovery_decoder
+            .decode(Some(&packet1), &mut recovered, FRAME_SAMPLES, true)
+            .expect("packet 1 has FEC audio");
+        assert_eq!(
+            recovered_samples, FRAME_SAMPLES,
+            "FEC returns exactly the missing frame"
+        );
+
+        let (reference, recovered) = (
+            &reference[..FRAME_SAMPLES * 2],
+            &recovered[..FRAME_SAMPLES * 2],
+        );
+        let energy: f32 = reference.iter().map(|s| s * s).sum();
+        let recovered_energy: f32 = recovered.iter().map(|s| s * s).sum();
+        let dot: f32 = reference.iter().zip(recovered).map(|(a, b)| a * b).sum();
+        let correlation = dot / (energy * recovered_energy).sqrt();
+        assert!(energy > 1.0, "the encoded tone has energy");
+        assert!(
+            recovered_energy > 1.0,
+            "FEC produced audio, not silence (energy {recovered_energy})"
+        );
+        assert!(
+            correlation > 0.5,
+            "the recovered frame matches packet 0 (correlation {correlation})"
+        );
+    }
+
+    /// A decoder that records what it was asked to do and writes a marker into
+    /// every frame, so the test can see both the call order and the PCM order.
+    #[derive(Debug, Default)]
+    struct FakeDecoder {
+        calls: Vec<Call>,
+        fec_fails: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Call {
+        Fec(Vec<u8>),
+        Plc,
+        Packet(Vec<u8>),
+    }
+
+    impl FrameDecoder for FakeDecoder {
+        fn decode(
+            &mut self,
+            packet: Option<&[u8]>,
+            pcm: &mut [f32],
+            _frame_samples: usize,
+            fec: bool,
+        ) -> Result<usize, i32> {
+            match (packet, fec) {
+                (Some(packet), true) => {
+                    self.calls.push(Call::Fec(packet.to_vec()));
+                    if self.fec_fails {
+                        return Err(-1);
+                    }
+                    mark(pcm, FRAME_SAMPLES, 7.0);
+                    Ok(FRAME_SAMPLES)
+                }
+                (None, _) => {
+                    self.calls.push(Call::Plc);
+                    mark(pcm, FRAME_SAMPLES, 1.0);
+                    Ok(FRAME_SAMPLES)
+                }
+                (Some(packet), false) => {
+                    self.calls.push(Call::Packet(packet.to_vec()));
+                    mark(pcm, FRAME_SAMPLES, 9.0);
+                    Ok(FRAME_SAMPLES)
+                }
+            }
+        }
+    }
+
+    fn mark(pcm: &mut [f32], frame_samples: usize, value: f32) {
+        pcm[..frame_samples * 2].fill(value);
+    }
+
+    struct Harness {
+        run: DecoderRun<FakeDecoder>,
+        pcm: Vec<f32>,
+        frames: Vec<(usize, f32)>,
+    }
+
+    impl Harness {
+        fn new(fec_fails: bool) -> Self {
+            Self {
+                run: DecoderRun::new(FakeDecoder {
+                    fec_fails,
+                    ..FakeDecoder::default()
+                }),
+                pcm: vec![0.0; MAX_FRAME_SAMPLES * 2],
+                frames: Vec::new(),
+            }
+        }
+
+        fn loss(&mut self) {
+            self.run.loss();
+        }
+
+        fn packet(&mut self, packet: &[u8]) {
+            let (run, pcm, frames) = (&mut self.run, &mut self.pcm, &mut self.frames);
+            let mut sink = |decoded: &[f32]| frames.push((decoded.len() / 2, decoded[0]));
+            run.packet(packet, pcm, &mut sink);
+        }
+
+        fn finish(&mut self) {
+            let (run, pcm, frames) = (&mut self.run, &mut self.pcm, &mut self.frames);
+            let mut sink = |decoded: &[f32]| frames.push((decoded.len() / 2, decoded[0]));
+            run.finish(pcm, &mut sink);
+        }
+
+        fn calls(&self) -> &[Call] {
+            &self.run.decoder.calls
+        }
+    }
+
+    /// One lost frame is recovered from the next packet's in-band FEC; the
+    /// current packet is then decoded normally.
+    #[test]
+    fn a_gap_of_one_is_recovered_by_fec() {
+        let mut h = Harness::new(false);
+        h.loss();
+        h.packet(b"next");
+
+        assert_eq!(
+            h.run.counts(),
+            LossCounts {
+                fec_recovered: 1,
+                plc_concealed: 0
+            }
+        );
+        assert_eq!(h.frames, vec![(FRAME_SAMPLES, 7.0), (FRAME_SAMPLES, 9.0)]);
+        assert_eq!(
+            h.calls(),
+            &[Call::Fec(b"next".to_vec()), Call::Packet(b"next".to_vec())]
+        );
+    }
+
+    /// A gap of three costs two PLC frames for the older losses and one FEC
+    /// frame for the frame immediately before the arriving packet.
+    #[test]
+    fn a_gap_of_three_recovers_one_and_conceals_two() {
+        let mut h = Harness::new(false);
+        for _ in 0..3 {
+            h.loss();
+        }
+        h.packet(b"next");
+
+        assert_eq!(
+            h.run.counts(),
+            LossCounts {
+                fec_recovered: 1,
+                plc_concealed: 2
+            }
+        );
+        assert_eq!(
+            h.frames,
+            vec![
+                (FRAME_SAMPLES, 1.0),
+                (FRAME_SAMPLES, 1.0),
+                (FRAME_SAMPLES, 7.0),
+                (FRAME_SAMPLES, 9.0),
+            ]
+        );
+        assert_eq!(
+            h.calls(),
+            &[
+                Call::Plc,
+                Call::Plc,
+                Call::Fec(b"next".to_vec()),
+                Call::Packet(b"next".to_vec()),
+            ]
+        );
+    }
+
+    /// A failed FEC decode conceals that one frame with PLC; the packet that
+    /// carried the unusable redundancy is still decoded.
+    #[test]
+    fn a_failed_fec_decode_falls_back_to_plc_and_keeps_the_packet() {
+        let mut h = Harness::new(true);
+        h.loss();
+        h.packet(b"next");
+
+        assert_eq!(
+            h.run.counts(),
+            LossCounts {
+                fec_recovered: 0,
+                plc_concealed: 1
+            }
+        );
+        assert_eq!(h.frames, vec![(FRAME_SAMPLES, 1.0), (FRAME_SAMPLES, 9.0)]);
+        assert_eq!(
+            h.calls(),
+            &[
+                Call::Fec(b"next".to_vec()),
+                Call::Plc,
+                Call::Packet(b"next".to_vec()),
+            ]
+        );
+    }
+
+    /// A packet with no gap is decoded exactly once: nothing is retransmitted
+    /// and nothing is decoded twice.
+    #[test]
+    fn a_packet_without_a_gap_is_decoded_once() {
+        let mut h = Harness::new(false);
+        h.packet(b"only");
+
+        assert_eq!(h.frames, vec![(FRAME_SAMPLES, 9.0)]);
+        assert_eq!(h.calls(), &[Call::Packet(b"only".to_vec())]);
+    }
+
+    /// Losses still pending when the stream ends cannot be recovered: no later
+    /// packet carries their FEC copy, so every one is concealed and the
+    /// timeline is not cut short.
+    #[test]
+    fn losses_at_the_end_are_all_concealed() {
+        let mut h = Harness::new(false);
+        h.loss();
+        h.loss();
+        h.finish();
+
+        assert_eq!(
+            h.run.counts(),
+            LossCounts {
+                fec_recovered: 0,
+                plc_concealed: 2
+            }
+        );
+        assert_eq!(h.frames, vec![(FRAME_SAMPLES, 1.0), (FRAME_SAMPLES, 1.0)]);
+        assert_eq!(h.calls(), &[Call::Plc, Call::Plc]);
     }
 }

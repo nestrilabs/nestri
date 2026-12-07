@@ -10,8 +10,8 @@
 //! Plan 3C adds the session audio mix: the driver adopts the descriptor from a
 //! windowless assignment and routes Opus packets to one playback task. The
 //! decoder, device depth rules and resampling are the v2 client's
-//! (`nesclient::spawn_audio_decode`); there is no volume, mute, audio UI or A/V
-//! synchronization here.
+//! (`nesclient::spawn_audio_decode_frames`); there is no volume, mute, audio UI
+//! or A/V synchronization here.
 //!
 //! The mix is one stream for the whole host, not one per window: a
 //! multi-window run opens one connection per window, and the host would fan
@@ -919,7 +919,7 @@ fn reselect_at(
 /// `0` after `u32::MAX` and treats a late packet from the previous frame as
 /// old instead of "4 billion frames away". Half the space is the horizon, as
 /// usual: the client never has that many frames in flight.
-fn is_newer(a: u32, b: u32) -> bool {
+pub(crate) fn is_newer(a: u32, b: u32) -> bool {
     a.wrapping_sub(b) as i32 > 0
 }
 
@@ -2466,9 +2466,9 @@ pub(crate) async fn run_session(
                     // payload to the decoder. A packet for a stream the
                     // session did not assign never reaches here, and a full
                     // decoder queue drops the packet rather than add latency.
-                    Ok(V4Event::Audio { stream, data, .. }) => {
+                    Ok(V4Event::Audio { stream, header, data, .. }) => {
                         if let Some(audio) = audio.as_mut() {
-                            audio.push(stream, &data);
+                            audio.push(stream, header.frame_seq, &data);
                         }
                     }
                     // Lease and input events belong to the presenter's control

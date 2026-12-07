@@ -19,7 +19,7 @@ nesprotocol.workspace = true
 nesmedia = { path = "../nesmedia" }
 # The type QUIC datagrams arrive as, kept as slices rather than copied.
 bytes = "1"
-opus-decoder.workspace = true
+opus-head-sys.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

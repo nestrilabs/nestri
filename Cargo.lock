@@ -2978,7 +2978,7 @@ dependencies = [
  "neslan",
  "nesmedia",
  "nesprotocol",
- "opus-decoder",
+ "opus-head-sys",
  "serde",
  "serde_json",
  "tokio",
@@ -3804,15 +3804,6 @@ name = "openssl-probe"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
-
-[[package]]
-name = "opus-decoder"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15ae32c275dabb0cd2c863460bf349e9abc3568ba2abf0f9eb7b7d2edeeed07e"
-dependencies = [
- "thiserror 2.0.21",
-]
 
 [[package]]
 name = "opus-head-sys"

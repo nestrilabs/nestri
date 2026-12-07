@@ -9,7 +9,7 @@ repository.workspace = true
 pipewire = "0.10"
 crossbeam-channel = "0.5"
 anyhow = "1"
-opus-head-sys = "0.3"
+opus-head-sys.workspace = true
 bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
