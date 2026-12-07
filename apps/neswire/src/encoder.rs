@@ -4,6 +4,7 @@ use opus_head_sys::*;
 use std::os::unix::net::UnixDatagram;
 use std::time::Instant;
 
+use nesprotocol::audio_ipc::{AudioConfig, LAYOUT_STEREO};
 use nesprotocol::{CODEC_OPUS, STREAM_AUDIO, encode_ipc_frame};
 
 pub struct EncoderConfig {
@@ -12,6 +13,12 @@ pub struct EncoderConfig {
     pub frame_size: u32,
     pub ipc_path: String,
     pub bitrate_per_channel: u32,
+    /// Length of one packet, for the config datagram. Derived from
+    /// `frame_size` and `sample_rate` but stated rather than recomputed: the
+    /// hub is told this number, so it should be the number the CLI chose.
+    pub frame_duration_us: u32,
+    /// Packet loss to optimise for, as a percentage. Drives in-band FEC.
+    pub fec_expected_loss: u8,
 }
 
 struct MsEncoder {
@@ -89,6 +96,49 @@ impl MsEncoder {
 
         tracing::info!("opus signal type set to MUSIC");
 
+        // In-band FEC: the previous frame's copy rides inside this packet, so a
+        // single lost packet can be reconstructed from the next one instead of
+        // concealed from nothing. It costs bytes and only pays when something
+        // is actually lost, so the encoder is told how much loss to expect --
+        // that number is what decides how much redundancy it adds. Without it
+        // Opus enables FEC but allocates nothing to it.
+        //
+        // 1, not 2. Opus treats 2 as "enable FEC but do not switch to SILK for
+        // music", and 1 as "switch to SILK if the loss is high enough to make
+        // its FEC worthwhile". This stream is music, so at the default 10% loss
+        // the encoder does switch -- SILK codes an LBRR copy in every frame and
+        // a silent stream costs ~48 kbps instead of ~3. That is the trade the
+        // design asked for and what `the_encoder_reports_in_band_fec_enabled`
+        // pins down; if the switch turns out to cost too much music quality,
+        // the answer is 2 here and nothing else.
+        let ret =
+            unsafe { opus_multistream_encoder_ctl(encoder, OPUS_SET_INBAND_FEC_REQUEST as i32, 1) };
+        if ret != OPUS_OK as i32 {
+            unsafe { opus_multistream_encoder_destroy(encoder) };
+            bail!("failed to enable in-band FEC: {}", opus_error(ret));
+        }
+
+        let ret = unsafe {
+            opus_multistream_encoder_ctl(
+                encoder,
+                OPUS_SET_PACKET_LOSS_PERC_REQUEST as i32,
+                config.fec_expected_loss as i32,
+            )
+        };
+        if ret != OPUS_OK as i32 {
+            unsafe { opus_multistream_encoder_destroy(encoder) };
+            bail!(
+                "failed to set expected packet loss to {}%: {}",
+                config.fec_expected_loss,
+                opus_error(ret)
+            );
+        }
+
+        tracing::info!(
+            "opus in-band FEC enabled, expecting {}% packet loss",
+            config.fec_expected_loss
+        );
+
         Ok(Self { ptr: encoder })
     }
 
@@ -115,6 +165,29 @@ impl Drop for MsEncoder {
         unsafe {
             opus_multistream_encoder_destroy(self.ptr);
         }
+    }
+}
+
+/// What the encoder reports about itself, read back through Opus rather than
+/// from what was written to it. Test-only: nothing in the streaming path asks.
+#[cfg(test)]
+impl MsEncoder {
+    fn ctl_get(&self, request: i32) -> Result<i32> {
+        let mut value: i32 = 0;
+        let ret =
+            unsafe { opus_multistream_encoder_ctl(self.ptr, request, &mut value as *mut i32) };
+        if ret != OPUS_OK as i32 {
+            bail!("opus ctl {request} failed: {}", opus_error(ret));
+        }
+        Ok(value)
+    }
+
+    fn inband_fec(&self) -> Result<i32> {
+        self.ctl_get(OPUS_GET_INBAND_FEC_REQUEST as i32)
+    }
+
+    fn packet_loss_perc(&self) -> Result<i32> {
+        self.ctl_get(OPUS_GET_PACKET_LOSS_PERC_REQUEST as i32)
     }
 }
 
@@ -153,6 +226,28 @@ fn send_frame(
     Ok(())
 }
 
+/// The stream description to send on the socket, or `None` when this encoder is
+/// producing something the v4 config frame cannot describe.
+///
+/// The frame carries one layout -- stereo -- and a channel count to match, so a
+/// six- or eight-channel sink has no description it could honestly send. Saying
+/// nothing is the right answer: a hub that receives no config sends no audio to
+/// a v4 client, rather than announcing stereo over a surround stream.
+fn stream_config(config: &EncoderConfig) -> Option<AudioConfig> {
+    let channels = u8::try_from(config.channels).ok()?;
+    if channels != nesprotocol::audio_ipc::CHANNELS {
+        return None;
+    }
+    Some(AudioConfig {
+        sample_rate: config.sample_rate,
+        channels,
+        layout: LAYOUT_STEREO,
+        frame_duration_us: config.frame_duration_us,
+        bitrate_kbps: config.bitrate_per_channel * config.channels,
+        fec_expected_loss: config.fec_expected_loss,
+    })
+}
+
 pub fn run(config: EncoderConfig, rx: Receiver<Vec<f32>>) -> Result<()> {
     tracing::info!(
         "encoder started — IPC {}, {}ch, {} samples/frame",
@@ -184,6 +279,28 @@ pub fn run(config: EncoderConfig, rx: Receiver<Vec<f32>>) -> Result<()> {
         }
     }
 
+    // Describe the stream once, before the first packet. The hub does not get
+    // to guess the rate, the layout or the frame length from the packets, and
+    // does not have to be told the same values on a command line of its own.
+    match stream_config(&config) {
+        Some(stream) => {
+            socket.send(&stream.encode())?;
+            tracing::info!(
+                "audio config sent — {}Hz, {}ch, {}us frames, {}kbps, FEC at {}% loss",
+                stream.sample_rate,
+                stream.channels,
+                stream.frame_duration_us,
+                stream.bitrate_kbps,
+                stream.fec_expected_loss,
+            );
+        }
+        None => tracing::warn!(
+            "{} channels is a stream the v4 audio config cannot describe; \
+             v4 clients will receive no audio from this sink",
+            config.channels
+        ),
+    }
+
     // Send loop
     while let Ok(frame) = rx.recv() {
         send_frame(&encoder, &socket, &config, &frame, &start, &mut opus_buf)?;
@@ -201,8 +318,8 @@ mod tests {
 
     const SAMPLE_RATE: u32 = 48_000;
     const CHANNELS: u32 = 2;
-    /// 5ms, the default. 240 samples per channel.
-    const FRAME_SIZE: u32 = 240;
+    /// 10ms, the default. 480 samples per channel.
+    const FRAME_SIZE: u32 = 480;
 
     fn config(ipc_path: &str) -> EncoderConfig {
         EncoderConfig {
@@ -211,6 +328,8 @@ mod tests {
             frame_size: FRAME_SIZE,
             ipc_path: ipc_path.to_string(),
             bitrate_per_channel: 64,
+            frame_duration_us: 10_000,
+            fec_expected_loss: 10,
         }
     }
 
@@ -281,41 +400,65 @@ mod tests {
         pcm.iter().fold(0f32, |acc, s| acc.max(s.abs()))
     }
 
-    /// Silence is nearly free to encode, and that is a trap worth pinning down.
+    /// Silence used to be nearly free to encode, and that was a trap worth
+    /// pinning down: at 200 packets a second those two-byte packets come to
+    /// roughly 3 kbps of perfectly valid, perfectly silent Opus, which looks to
+    /// every byte counter downstream like a working stream.
     ///
-    /// The configured bitrate is a ceiling, not a floor. At 200 packets a second
-    /// these two-byte packets come to roughly 3kbps of perfectly valid,
-    /// perfectly silent Opus — which looks, to every byte counter downstream,
-    /// like a working stream. A whole debugging session was spent on the
-    /// difference. If this test starts failing because silence got expensive,
-    /// that reasoning needs revisiting.
+    /// In-band FEC ends that signature, and the way it ends it is the point of
+    /// this test. With FEC on and a loss budget of 10%, libopus switches this
+    /// stream from CELT to SILK/hybrid -- SILK's FEC is the one that
+    /// reconstructs a lost frame from the next -- and codes an LBRR copy in
+    /// every frame. The same silence now costs about 60 bytes, roughly
+    /// 48 kbps. A silent stream is no longer cheap, so byte counts that assume
+    /// it is need revisiting; and the encoder really is doing what was asked.
     #[test]
-    fn silence_costs_almost_nothing_to_encode() {
-        let config = config("/nonexistent");
-        let encoder = MsEncoder::create_surround(&config).expect("encoder");
+    fn in_band_fec_is_what_a_silent_stream_costs() {
+        let mut plain_config = config("/nonexistent");
+        plain_config.fec_expected_loss = 0;
+        let plain = MsEncoder::create_surround(&plain_config).expect("encoder");
+        let protected = MsEncoder::create_surround(&config("/nonexistent")).expect("encoder");
         let mut buf = vec![0u8; 4000];
 
         // Past the encoder's warm-up, where the first packets are larger.
         for _ in 0..10 {
-            encoder
+            plain
+                .encode_float(&silence(), FRAME_SIZE, &mut buf)
+                .expect("encode");
+            protected
                 .encode_float(&silence(), FRAME_SIZE, &mut buf)
                 .expect("encode");
         }
 
-        let len = encoder
+        let unprotected_len = plain
             .encode_float(&silence(), FRAME_SIZE, &mut buf)
             .expect("encode");
+        let fec_len = protected
+            .encode_float(&silence(), FRAME_SIZE, &mut buf)
+            .expect("encode");
+
         assert!(
-            len <= 8,
-            "silence took {len} bytes; the ~3kbps silent-stream signature no \
-             longer holds and the diagnostics that rely on it are wrong"
+            unprotected_len <= 8,
+            "silence without FEC took {unprotected_len} bytes; the ~3kbps \
+             silent-stream signature the diagnostics rely on no longer holds"
+        );
+        assert!(
+            fec_len >= unprotected_len * 4,
+            "silence under FEC took {fec_len} bytes against {unprotected_len} \
+             without it; the loss budget is not buying any redundancy"
+        );
+        // And it stays inside the stream's own budget: 128 kbps at 100 packets
+        // a second is 160 bytes a frame.
+        assert!(
+            fec_len <= 160,
+            "a silent frame took {fec_len} bytes, past the whole stream's budget"
         );
     }
 
     /// The other half of the above: real audio must cost real bytes, or the
     /// test before this one would pass on a permanently broken encoder.
     #[test]
-    fn a_tone_costs_far_more_than_silence() {
+    fn a_tone_costs_more_than_silence() {
         let config = config("/nonexistent");
         // One encoder each. Opus codes a stream, not isolated frames, so
         // feeding both signals to one encoder makes every "silent" frame the
@@ -336,8 +479,11 @@ mod tests {
                 .expect("encode");
         }
 
+        // Not the 4x it was without FEC: every frame already carries an LBRR
+        // copy, so silence is no longer almost free. The signal being coded is
+        // still visible in the bytes, which is what this has to catch.
         assert!(
-            loud > quiet * 4,
+            loud > quiet * 3 / 2,
             "a tone encoded to {loud} bytes against {quiet} for silence; the \
              encoder is not responding to its input"
         );
@@ -416,5 +562,126 @@ mod tests {
         Decoder::new().decode(frame.data);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The FEC setting is read back through Opus, not from what was written to
+    /// it: the setter accepting a value says nothing about what the encoder
+    /// kept, and FEC is invisible in the output until something is lost.
+    #[test]
+    fn the_encoder_reports_in_band_fec_enabled() {
+        let encoder = MsEncoder::create_surround(&config("/nonexistent")).expect("encoder");
+        assert_eq!(
+            encoder.inband_fec().expect("read back"),
+            1,
+            "the encoder is not sending in-band FEC"
+        );
+        assert_eq!(
+            encoder.packet_loss_perc().expect("read back"),
+            10,
+            "the encoder was not told how much loss to add redundancy for"
+        );
+    }
+
+    /// The loss budget is not a constant inside the encoder: it is what the
+    /// caller configured, and a budget of zero means FEC costs nothing.
+    #[test]
+    fn the_loss_budget_follows_the_configuration() {
+        let mut quiet = config("/nonexistent");
+        quiet.fec_expected_loss = 0;
+        let encoder = MsEncoder::create_surround(&quiet).expect("encoder");
+        assert_eq!(encoder.packet_loss_perc().expect("read back"), 0);
+        assert_eq!(
+            encoder.inband_fec().expect("read back"),
+            1,
+            "FEC stays on at zero expected loss, where it costs nothing"
+        );
+
+        let mut lossy = config("/nonexistent");
+        lossy.fec_expected_loss = 25;
+        let encoder = MsEncoder::create_surround(&lossy).expect("encoder");
+        assert_eq!(encoder.packet_loss_perc().expect("read back"), 25);
+    }
+
+    fn socket_path(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "neswire-{}-{}-{}.sock",
+            name,
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    /// The hub parses every datagram on the audio socket, so the stream has to
+    /// describe itself once and then never again -- and describe itself before
+    /// there is anything to decode.
+    ///
+    /// The real `run` is used rather than `send_frame`, because the ordering is
+    /// a property of the send loop and not of one packet.
+    #[test]
+    fn the_config_frame_is_sent_once_before_the_first_audio_frame() {
+        let path = socket_path("config");
+        let listener = UnixDatagram::bind(&path).expect("bind");
+
+        let (tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(4);
+        let config = config(path.to_str().expect("utf-8 path"));
+        let expected = AudioConfig::default();
+        let handle = std::thread::spawn(move || run(config, rx));
+
+        tx.send(tone(0)).expect("frame");
+        drop(tx);
+        handle
+            .join()
+            .expect("encoder thread")
+            .expect("encoder ran to completion");
+
+        let mut buf = vec![0u8; 65536];
+
+        // First: the config, and it is the stream the defaults describe.
+        let n = listener.recv(&mut buf).expect("config datagram");
+        let sent = AudioConfig::decode(&buf[..n]).expect("first datagram was not an audio config");
+        assert_eq!(
+            sent, expected,
+            "the hub was told a different stream than the encoder produces"
+        );
+
+        // Second: one Opus frame in the unchanged STREAM_AUDIO format.
+        let n = listener.recv(&mut buf).expect("audio frame");
+        let frame = decode_ipc_frame(&buf[..n]).expect("frame after the config");
+        assert_eq!(frame.stream_type, STREAM_AUDIO);
+        assert_eq!(frame.codec, CODEC_OPUS);
+        Decoder::new().decode(frame.data);
+
+        // Third: nothing. A config after the first packet would be a stream
+        // changing under the hub, and more than one frame means the sender is
+        // not the loop this test claims to cover.
+        listener
+            .set_nonblocking(true)
+            .expect("non-blocking listener");
+        assert_eq!(
+            listener.recv(&mut buf).map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::WouldBlock),
+            "a third datagram was sent"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A surround sink cannot be described by a stereo config, and a wrong
+    /// description is worse than none: a hub would announce stereo over six
+    /// channels.
+    #[test]
+    fn a_stream_the_config_cannot_describe_is_not_described() {
+        assert!(stream_config(&config("/nonexistent")).is_some());
+
+        for channels in [1u32, 6, 8] {
+            let mut surround = config("/nonexistent");
+            surround.channels = channels;
+            assert!(
+                stream_config(&surround).is_none(),
+                "{channels} channels was described as stereo"
+            );
+        }
     }
 }

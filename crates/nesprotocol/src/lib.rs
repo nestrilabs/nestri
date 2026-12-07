@@ -3,6 +3,7 @@
 // can drift from each other silently.
 
 pub mod attach;
+pub mod audio_ipc;
 pub mod datagram;
 pub mod delay;
 pub mod gamepad;

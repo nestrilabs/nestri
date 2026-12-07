@@ -17,13 +17,19 @@ struct Args {
     #[arg(long, env = "NESWIRE_CHANNELS", default_value_t = 2)]
     channels: u32,
 
-    /// Packet duration in ms (5, 10..)
-    #[arg(long, env = "NESWIRE_PACKET_DURATION_MS", default_value_t = 5)]
+    /// Packet duration in ms: 10 ms is Opus's sweet spot for latency, and the
+    /// duration every v4 client is told to expect.
+    #[arg(long, env = "NESWIRE_PACKET_DURATION_MS", default_value_t = 10)]
     packet_duration_ms: u32,
 
-    /// Bitrate per channel in kbps
+    /// Bitrate per channel in kbps. 64 per channel is 128 kbps in total for
+    /// stereo, which is what a v4 client is told.
     #[arg(long, env = "NESWIRE_BITRATE_PER_CHANNEL", default_value_t = 64)]
     bitrate_per_channel: u32,
+
+    /// Packet loss to optimise in-band FEC for, in percent
+    #[arg(long, env = "NESWIRE_FEC_EXPECTED_LOSS", default_value_t = 10)]
+    fec_expected_loss: u8,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -44,6 +50,8 @@ fn main() -> anyhow::Result<()> {
         frame_size,
         ipc_path: args.ipc_path,
         bitrate_per_channel: args.bitrate_per_channel,
+        frame_duration_us: args.packet_duration_ms * 1000,
+        fec_expected_loss: args.fec_expected_loss,
     };
 
     std::thread::spawn(move || {
