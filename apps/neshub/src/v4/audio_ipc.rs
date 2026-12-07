@@ -32,13 +32,13 @@
 //!
 //! # When the socket closes
 //!
-//! A zero-length read ends the loop: the smallest thing this socket could
-//! carry (a 20-byte IPC header) is longer than zero bytes, so an empty datagram
-//! describes nothing and loses nothing by being treated as the end. A receive
-//! error stops the reader too. A datagram peer that merely disconnects is not
-//! observable from this end — the socket simply waits — so the compositor path
-//! also passes a stop signal and aborts the task at shutdown. Either way the
-//! loop returns its counts instead of panicking.
+//! A `SOCK_DGRAM` socket has no end-of-file: a peer that disconnects is not
+//! observable from this end and a zero-length `recv` is an empty datagram, not
+//! a close. An empty datagram is therefore counted as malformed and skipped
+//! like any other datagram that cannot be part of the stream; it is never a
+//! shutdown. Shutdown is the caller's stop signal, which is the only way this
+//! reader ends on an idle socket. A receive error stops the reader too. Either
+//! way the loop returns its counts instead of panicking.
 
 use std::io;
 use std::path::Path;
@@ -88,8 +88,8 @@ pub struct AudioFrame {
     /// This reader's count of accepted frames, from zero.
     ///
     /// The IPC frame has no sequence of its own, so the sequence is assigned
-    /// here, in arrival order. It restarts when the encoder sends a new stream
-    /// description, because that is a new stream.
+    /// here, in arrival order. It restarts at every accepted stream
+    /// description, because that is the encoder stating its stream anew.
     pub frame_seq: u64,
 }
 
@@ -181,27 +181,16 @@ impl AudioIpcReader {
         }
     }
 
-    /// Read until the socket closes or the host loop goes away.
+    /// Read until `stop` resolves, the socket fails, or the host loop goes away.
     ///
-    /// Returns what it accepted and refused so the caller can log a stream that
-    /// ended without a picture of why.
-    // The compositor path stops through `run_until`; this is the form for a
-    // reader whose only stop is the socket or the host loop, which is what the
-    // tests and a future embedding use.
-    #[allow(dead_code)]
-    pub async fn run(self, events: mpsc::Sender<AudioEvent>) -> AudioIpcStats {
-        self.run_until(events, std::future::pending::<()>()).await
-    }
-
-    /// Read until `stop` resolves, the socket ends, or the host loop goes away.
-    ///
-    /// A datagram socket has no peer-close notification: the peer can vanish
-    /// and the reader's `recv` simply waits. Shutdown is therefore the caller's
-    /// decision, made through `stop`; resolving it drops the reader's socket
-    /// and returns the counts. A zero-length read ends the loop too, and a
-    /// receive error does as well. The host aborts the task as a backstop, but
-    /// the signal is what lets it stop between two datagrams and log what it
-    /// saw.
+    /// A datagram socket has no peer-close notification and no end-of-file:
+    /// the peer can vanish, or send a zero-length datagram, and the reader's
+    /// `recv` simply returns zero bytes or waits. Shutdown is therefore the
+    /// caller's decision, made through `stop`; resolving it drops the reader's
+    /// socket and returns the counts. A zero-length datagram is counted as
+    /// malformed and skipped, never treated as the end. A receive error ends
+    /// the loop too. The host aborts the task as a backstop, but the signal is
+    /// what lets it stop between two datagrams and log what it saw.
     pub async fn run_until<F>(mut self, events: mpsc::Sender<AudioEvent>, stop: F) -> AudioIpcStats
     where
         F: std::future::Future<Output = ()>,
@@ -217,12 +206,11 @@ impl AudioIpcReader {
                 }
             };
             match received {
-                // A zero-length read is how an ended socket reports itself.
-                // The smallest part of this stream is a 20-byte header, so an
-                // empty datagram describes nothing and is the same end.
+                // On `AF_UNIX`/`SOCK_DGRAM` a zero-length read is an empty
+                // datagram, not the peer closing; the socket keeps working
+                // after it, so count it and keep reading.
                 Ok(0) => {
-                    tracing::info!("the audio IPC closed");
-                    break;
+                    self.reject_malformed(0, "an empty datagram");
                 }
                 Ok(n) => {
                     let Some(event) = self.admit(&buf[..n]) else {
@@ -373,10 +361,11 @@ impl AudioIpcReader {
             self.reject_config("the described stream is not 48 kHz stereo");
             return None;
         }
-        // A repeated description is the same stream; one that differs is an
-        // encoder restart on the same socket, and its sequence starts over.
+        // Every accepted description restarts the sequence: the encoder has
+        // (re)stated its stream, so the next packet is its first. The log line
+        // is for a stream that differs; a repeat is the same stream restated.
+        self.next_frame_seq = 0;
         if self.config != Some(config) {
-            self.next_frame_seq = 0;
             tracing::info!(
                 sample_rate = config.sample_rate,
                 channels = config.channels,
@@ -393,10 +382,12 @@ impl AudioIpcReader {
 
     fn reject_config(&mut self, reason: &'static str) {
         self.stats.rejected_config += 1;
-        tracing::warn!(
-            rejected = self.stats.rejected_config,
-            "refusing an audio stream description: {reason}"
-        );
+        let rejected = self.stats.rejected_config;
+        if rejected == 1 || rejected.is_multiple_of(LOG_INTERVAL) {
+            tracing::warn!(rejected, "refusing an audio stream description: {reason}");
+        } else {
+            tracing::debug!(rejected, "refusing an audio stream description: {reason}");
+        }
     }
 
     fn reject_malformed(&mut self, len: usize, reason: &'static str) {
@@ -448,28 +439,42 @@ mod tests {
         encode_ipc_frame(STREAM_AUDIO, codec, 0, timestamp_ms, 0, 0, payload)
     }
 
-    /// Run the reader in a task, send `datagrams`, then end the stream with a
-    /// zero-length datagram. Datagram delivery is ordered, so the reader has
-    /// parsed every earlier datagram before it sees the end; that is what makes
-    /// the counts and the event list deterministic without a separate stop
-    /// channel.
+    /// Run the reader in a task, send `datagrams`, wait for the `expected`
+    /// events they produce, then end the reader through its stop signal.
+    ///
+    /// Datagram delivery is ordered and the reader handles each datagram
+    /// without awaiting between the `recv` and the event it produces, so
+    /// seeing the last expected event means every earlier datagram was handled
+    /// and the counts are final. The stop signal is the only shutdown: a
+    /// datagram socket never reports a closed peer, and a zero-length datagram
+    /// is just another rejected datagram.
     async fn drain(
         reader: AudioIpcReader,
         sender: UnixDatagram,
         datagrams: Vec<Vec<u8>>,
+        expected_events: usize,
     ) -> (Vec<AudioEvent>, AudioIpcStats) {
         let (tx, mut rx) = mpsc::channel(AUDIO_EVENT_QUEUE);
-        let task = tokio::spawn(reader.run(tx));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(reader.run_until(tx, async move {
+            let _ = stop_rx.await;
+        }));
         for datagram in datagrams {
             sender.send(&datagram).await.expect("send");
         }
-        sender.send(&[]).await.expect("end the stream");
-        drop(sender);
+        let mut events = Vec::with_capacity(expected_events);
+        for _ in 0..expected_events {
+            let event = timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("the reader produces the expected events")
+                .expect("the reader is still running");
+            events.push(event);
+        }
+        stop_tx.send(()).expect("the reader is still running");
         let stats = timeout(Duration::from_secs(5), task)
             .await
-            .expect("the reader stops when the socket closes")
+            .expect("a stopped reader ends")
             .expect("the reader task does not panic");
-        let mut events = Vec::new();
         while let Ok(event) = rx.try_recv() {
             events.push(event);
         }
@@ -489,6 +494,7 @@ mod tests {
                 audio_frame(CODEC_OPUS, 0, OPUS),
                 audio_frame(CODEC_OPUS, 10, &[0x11, 0x22]),
             ],
+            3,
         )
         .await;
 
@@ -526,6 +532,7 @@ mod tests {
                 AudioConfig::default().encode(),
                 audio_frame(CODEC_OPUS, 10, OPUS),
             ],
+            2,
         )
         .await;
 
@@ -559,6 +566,7 @@ mod tests {
                 audio_frame(CODEC_H264, 0, OPUS),
                 audio_frame(CODEC_OPUS, 10, OPUS),
             ],
+            2,
         )
         .await;
 
@@ -584,6 +592,7 @@ mod tests {
                 encode_ipc_frame(STREAM_VIDEO, CODEC_H264, 0, 0, 64, 64, OPUS),
                 audio_frame(CODEC_OPUS, 10, OPUS),
             ],
+            2,
         )
         .await;
 
@@ -594,7 +603,8 @@ mod tests {
 
     /// v4's wire describes 48 kHz stereo. A well-formed description of another
     /// rate names a stream this host cannot carry, so it is refused and its
-    /// frames stay unconfigured.
+    /// frames stay unconfigured — the description after it is the one that
+    /// takes effect, which is also the fence this test waits on.
     #[tokio::test]
     async fn a_description_of_another_rate_is_refused() {
         let (reader, sender) = pair();
@@ -610,12 +620,21 @@ mod tests {
         let (events, stats) = drain(
             reader,
             sender,
-            vec![other_rate.encode(), audio_frame(CODEC_OPUS, 0, OPUS)],
+            vec![
+                other_rate.encode(),
+                audio_frame(CODEC_OPUS, 0, OPUS),
+                AudioConfig::default().encode(),
+            ],
+            1,
         )
         .await;
 
-        assert!(events.is_empty(), "no description was admitted");
-        assert_eq!(stats.configs, 0);
+        assert_eq!(
+            events,
+            vec![AudioEvent::Config(AudioConfig::default())],
+            "only the 48 kHz description after the refused one was admitted"
+        );
+        assert_eq!(stats.configs, 1);
         assert_eq!(stats.rejected_config, 1);
         assert_eq!(stats.rejected_before_config, 1);
     }
@@ -635,12 +654,17 @@ mod tests {
         let (events, stats) = drain(
             reader,
             sender,
-            vec![surround.encode(), audio_frame(CODEC_OPUS, 0, OPUS)],
+            vec![
+                surround.encode(),
+                audio_frame(CODEC_OPUS, 0, OPUS),
+                AudioConfig::default().encode(),
+            ],
+            1,
         )
         .await;
 
-        assert!(events.is_empty());
-        assert_eq!(stats.configs, 0);
+        assert_eq!(events, vec![AudioEvent::Config(AudioConfig::default())]);
+        assert_eq!(stats.configs, 1);
         assert_eq!(stats.rejected_config, 1);
         assert_eq!(stats.rejected_before_config, 1);
     }
@@ -661,6 +685,7 @@ mod tests {
                 audio_frame(CODEC_OPUS, 0, &[]),
                 whole,
             ],
+            2,
         )
         .await;
 
@@ -692,6 +717,7 @@ mod tests {
                 b"not an ipc frame".to_vec(),
                 audio_frame(CODEC_OPUS, 0, OPUS),
             ],
+            2,
         )
         .await;
 
@@ -705,7 +731,7 @@ mod tests {
     /// socket is dropped, and the task returns its counts instead of waiting
     /// forever on a socket no encoder owns.
     #[tokio::test]
-    async fn closing_the_socket_ends_the_reader() {
+    async fn a_stop_signal_ends_the_reader() {
         let (reader, sender) = pair();
         let (tx, mut rx) = mpsc::channel(AUDIO_EVENT_QUEUE);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
@@ -722,7 +748,6 @@ mod tests {
             .await
             .expect("the description arrives")
             .expect("the reader is running");
-        drop(sender);
         stop_tx.send(()).expect("the reader is still running");
 
         let stats = timeout(Duration::from_secs(5), task)
@@ -733,31 +758,53 @@ mod tests {
         assert_eq!(stats.frames, 0);
     }
 
-    /// A zero-length read is the other end of the same rule: it ends the loop
-    /// instead of being counted as an empty datagram forever.
+    /// On `AF_UNIX`/`SOCK_DGRAM` a zero-length read is an empty datagram, not
+    /// the peer closing: it is counted as malformed and skipped, and the
+    /// reader keeps delivering the datagrams that follow it.
     #[tokio::test]
-    async fn a_zero_length_read_ends_the_reader() {
+    async fn a_zero_length_datagram_is_counted_and_skipped() {
         let (reader, sender) = pair();
-        let (tx, _rx) = mpsc::channel(AUDIO_EVENT_QUEUE);
-        let task = tokio::spawn(reader.run(tx));
-        sender.send(&[]).await.expect("end the stream");
+        let (events, stats) = drain(
+            reader,
+            sender,
+            vec![
+                AudioConfig::default().encode(),
+                Vec::new(),
+                audio_frame(CODEC_OPUS, 0, OPUS),
+            ],
+            2,
+        )
+        .await;
 
-        let stats = timeout(Duration::from_secs(5), task)
-            .await
-            .expect("a zero-length read ends the reader")
-            .expect("the reader task does not panic");
-        assert_eq!(stats, AudioIpcStats::default());
+        assert_eq!(
+            events.len(),
+            2,
+            "the description and the packet after the empty datagram"
+        );
+        assert_eq!(stats.rejected_malformed, 1);
+        assert_eq!(stats.frames, 1);
+        assert!(
+            matches!(&events[1], AudioEvent::Frame(frame) if frame.frame_seq == 0),
+            "the frame after the empty datagram still arrives"
+        );
     }
 
-    /// The channel is bounded and the reader never waits on a full one: frames
-    /// beyond the capacity are counted and dropped, and the delivered plus the
-    /// dropped equal the packets admitted.
+    /// The channel is bounded and the reader never waits on a full one for a
+    /// frame: frames beyond the capacity are counted and dropped, and the
+    /// delivered plus the dropped equal the packets admitted.
+    ///
+    /// A second description is control (see the next test), so it is used as
+    /// the fence: it can only be delivered after every frame before it was
+    /// handled, which makes the drop count final without a sleep.
     #[tokio::test]
     async fn a_full_event_channel_drops_frames_and_stays_bounded() {
         let (reader, sender) = pair();
         let capacity = 2;
         let (tx, mut rx) = mpsc::channel(capacity);
-        let task = tokio::spawn(reader.run(tx));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(reader.run_until(tx, async move {
+            let _ = stop_rx.await;
+        }));
 
         sender
             .send(&AudioConfig::default().encode())
@@ -770,27 +817,34 @@ mod tests {
                 .await
                 .expect("send");
         }
-        sender.send(&[]).await.expect("end the stream");
-        drop(sender);
-
-        let stats = timeout(Duration::from_secs(5), task)
+        sender
+            .send(&AudioConfig::default().encode())
             .await
-            .expect("the reader does not block on a full channel")
-            .expect("the reader task does not panic");
+            .expect("send the fence description");
 
-        assert_eq!(stats.configs, 1);
-        assert_eq!(stats.frames, u64::from(total));
         let mut delivered_frames = 0;
         let mut delivered_configs = 0;
-        while let Ok(event) = rx.try_recv() {
+        while delivered_configs < 2 {
+            let event = timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("the fence description is delivered")
+                .expect("the reader is still running");
             match event {
                 AudioEvent::Config(_) => delivered_configs += 1,
                 AudioEvent::Frame(_) => delivered_frames += 1,
             }
         }
-        assert_eq!(delivered_configs, 1, "control is never dropped");
+        stop_tx.send(()).expect("the reader is still running");
+        let stats = timeout(Duration::from_secs(5), task)
+            .await
+            .expect("a stopped reader ends")
+            .expect("the reader task does not panic");
+
+        assert_eq!(stats.configs, 2);
+        assert_eq!(stats.frames, u64::from(total));
+        assert_eq!(delivered_configs, 2, "control is never dropped");
         assert!(
-            delivered_configs + delivered_frames <= capacity,
+            delivered_frames <= capacity,
             "the channel never held more than its capacity"
         );
         assert_eq!(
@@ -799,6 +853,77 @@ mod tests {
             "every admitted frame was delivered or counted as dropped"
         );
         assert!(stats.dropped_full > 0, "this test needs a full channel");
+    }
+
+    /// The description is control: when the channel is full the reader waits
+    /// for room with `send().await` instead of dropping it, so a full queue
+    /// costs frames but never the description that makes them playable.
+    #[tokio::test]
+    async fn a_full_event_channel_still_delivers_a_description() {
+        let (reader, sender) = pair();
+        let capacity = 1;
+        let (tx, mut rx) = mpsc::channel(capacity);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(reader.run_until(tx, async move {
+            let _ = stop_rx.await;
+        }));
+
+        sender
+            .send(&AudioConfig::default().encode())
+            .await
+            .expect("send");
+        // Enough frames that the reader is filling the channel and dropping
+        // while the test is still reading: each read frees one slot, so at
+        // most one frame can be delivered per read and the drop count cannot
+        // be zero.
+        let total = 1_000u32;
+        for n in 0..total {
+            sender
+                .send(&audio_frame(CODEC_OPUS, n * 10, OPUS))
+                .await
+                .expect("send");
+        }
+        let twenty_ms = AudioConfig {
+            frame_duration_us: 20_000,
+            ..AudioConfig::default()
+        };
+        sender.send(&twenty_ms.encode()).await.expect("send");
+
+        let mut delivered_frames = 0;
+        let mut delivered_configs = 0;
+        let second = loop {
+            let event = timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("the description survives a full channel")
+                .expect("the reader is still running");
+            match event {
+                AudioEvent::Config(config) => {
+                    delivered_configs += 1;
+                    if delivered_configs == 2 {
+                        break config;
+                    }
+                }
+                AudioEvent::Frame(_) => delivered_frames += 1,
+            }
+        };
+        assert_eq!(
+            second, twenty_ms,
+            "send().await preserved the description the full channel would have dropped"
+        );
+        stop_tx.send(()).expect("the reader is still running");
+        let stats = timeout(Duration::from_secs(5), task)
+            .await
+            .expect("a stopped reader ends")
+            .expect("the reader task does not panic");
+
+        assert_eq!(stats.configs, 2);
+        assert_eq!(stats.frames, u64::from(total));
+        assert!(stats.dropped_full > 0, "this test needs a full channel");
+        assert_eq!(
+            delivered_frames as u64 + stats.dropped_full,
+            u64::from(total),
+            "every admitted frame was delivered or counted as dropped"
+        );
     }
 
     /// A new description on the same socket is an encoder restart: the
@@ -820,6 +945,7 @@ mod tests {
                 twenty_ms.encode(),
                 audio_frame(CODEC_OPUS, 0, OPUS),
             ],
+            4,
         )
         .await;
 
@@ -843,5 +969,40 @@ mod tests {
         );
         assert_eq!(stats.configs, 2);
         assert_eq!(stats.frames, 2);
+    }
+
+    /// Every accepted description restarts the sequence, including a repeat of
+    /// the same one: the encoder restating its stream starts the stream over.
+    #[tokio::test]
+    async fn a_repeated_description_also_restarts_the_sequence() {
+        let (reader, sender) = pair();
+        let (events, stats) = drain(
+            reader,
+            sender,
+            vec![
+                AudioConfig::default().encode(),
+                audio_frame(CODEC_OPUS, 0, OPUS),
+                audio_frame(CODEC_OPUS, 10, OPUS),
+                AudioConfig::default().encode(),
+                audio_frame(CODEC_OPUS, 0, OPUS),
+            ],
+            5,
+        )
+        .await;
+
+        let sequences: Vec<u64> = events
+            .iter()
+            .filter_map(|event| match event {
+                AudioEvent::Frame(frame) => Some(frame.frame_seq),
+                AudioEvent::Config(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            sequences,
+            vec![0, 1, 0],
+            "the repeated description starts the sequence over"
+        );
+        assert_eq!(stats.configs, 2);
+        assert_eq!(stats.frames, 3);
     }
 }

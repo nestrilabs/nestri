@@ -816,11 +816,20 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
     layer_capture.abort();
     let _ = std::fs::remove_file(&layer_socket);
     // The audio reader bound this path; stop it and remove what it bound. The
-    // stop signal lets the reader return its counts between two datagrams; the
-    // aborts are the backstop for a task parked in a read.
-    if let Some((reader, forward, stop)) = audio {
+    // stop signal lets the reader return its counts between two datagrams, so
+    // wait briefly for it to finish before aborting a task that may still be
+    // parked in a read.
+    if let Some((mut reader, forward, stop)) = audio {
         let _ = stop.send(());
-        reader.abort();
+        match tokio::time::timeout(std::time::Duration::from_millis(500), &mut reader).await {
+            Ok(Ok(stats)) => tracing::info!(
+                frames = stats.frames,
+                dropped_full = stats.dropped_full,
+                "the audio IPC reader stopped"
+            ),
+            Ok(Err(error)) => tracing::warn!("the audio IPC reader ended: {error}"),
+            Err(_) => reader.abort(),
+        }
         forward.abort();
         let _ = std::fs::remove_file(&audio_socket);
     }
