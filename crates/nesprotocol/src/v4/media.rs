@@ -273,7 +273,7 @@ pub struct MediaHeader {
     /// Authoritative for the role: `< K` is a data packet, `>= K` a repair
     /// packet, with `K` taken from the FEC extension.
     pub packet_index: u16,
-    /// `K + R`: the frame's data plus repair packet count. Never zero.
+    /// `K + R`: its group's data plus repair packet count. Never zero.
     pub packet_count: u16,
     /// When the sender handed the packet to the transport, in microseconds.
     pub sent_us: u64,
