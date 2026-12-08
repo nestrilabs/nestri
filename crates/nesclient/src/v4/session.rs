@@ -16,6 +16,7 @@ use nesprotocol::v4::errors::{
     ENCODE_FAILED, ENCODER_BUDGET_EXHAUSTED, ENCODER_REFUSED, HANDSHAKE_REQUIRED, INVALID_BITRATE,
     INVALID_PROFILE, PROFILE_LOCKED, UNKNOWN_WINDOW, UNSUPPORTED_WIRE_VERSION,
 };
+use nesprotocol::v4::fec::FecParams;
 use nesprotocol::v4::ids::{StreamId, WIRE_VERSION, WindowId};
 use nesprotocol::v4::input::{CONTROL_RELEASE_RELEASED, InputMode, KeyInput, PointerInput};
 use nesprotocol::v4::media::{
@@ -218,6 +219,49 @@ pub struct Subscription {
     pub requested_kbps: u32,
 }
 
+/// One FEC interval: the data packets of one frame in one FEC group.
+///
+/// Packet indexes restart at zero for every FEC group, and a frame's groups are
+/// numbered, so the missing-run tracker walks one interval at a time and only
+/// compares indexes that belong together. A packet with no FEC extension is an
+/// unprotected interval of its own: its group is `None`, which no wire group
+/// value can equal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BurstInterval {
+    /// The frame these packet indexes belong to.
+    frame_seq: u32,
+    /// The FEC group they belong to; `None` for a packet with no extension.
+    group: Option<u32>,
+    /// `K`, the data packet count the group announced. Indexes at or past it
+    /// are repair packets and are not part of a missing run.
+    data_packets: u16,
+    /// The highest data index seen in this interval.
+    last_index: u16,
+}
+
+/// Whether `a` is newer than `b` in wrapping `frame_seq`/`group` space.
+///
+/// Sequence numbers are 32-bit and wrap. Comparing as signed differences puts
+/// `0` after `u32::MAX` and treats a late packet from the previous frame as old
+/// instead of "4 billion frames away". Half the space is the horizon: the
+/// client never has that many frames in flight.
+fn is_newer(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b) as i32 > 0
+}
+
+/// Whether `next` can be a later FEC group than `current` within one frame.
+///
+/// Groups are serial numbers like frames, so the same half-space rule orders
+/// them. An interval that switches between protected and unprotected packets
+/// has no common numbering; the switch is treated as a later interval so it
+/// closes the one being walked rather than silently dropping packets.
+fn group_is_later(current: Option<u32>, next: Option<u32>) -> bool {
+    match (current, next) {
+        (Some(current), Some(next)) => is_newer(next, current),
+        _ => true,
+    }
+}
+
 /// One assigned stream and what it has delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamState {
@@ -235,10 +279,12 @@ pub struct StreamState {
     pub frames: u64,
     /// The last `frame_seq` counted, so a multi-packet frame counts once.
     pub last_frame_seq: Option<u32>,
-    /// The longest consecutive run of missing packet indexes since the last
-    /// report, in packets.
+    /// The longest consecutive run of missing data packet indexes since the
+    /// last report, in packets.
     ///
-    /// Building a report reads this and starts the next interval at zero.
+    /// Repair packets are not counted: they carry no frame payload of their
+    /// own, so losing them is not a run a decoder has to wait out. Building a
+    /// report reads this and starts the next interval at zero.
     pub longest_burst: u16,
     /// Frames abandoned because a FEC group could not be completed.
     ///
@@ -246,56 +292,100 @@ pub struct StreamState {
     /// it through [`ClientSession::note_unrecoverable_frame`]; until then it
     /// stays zero.
     pub unrecoverable_frames: u64,
-    /// The frame whose packet indexes the burst tracker is walking.
-    burst_frame_seq: Option<u32>,
-    /// The highest packet index seen in that frame.
-    burst_last_index: Option<u16>,
-    /// The packet count that frame announced, for its closing tail gap.
-    burst_packet_count: u16,
+    /// The FEC interval whose data packet indexes the burst tracker is walking.
+    ///
+    /// `None` until a data packet has been seen, and therefore also after an
+    /// interval closes: a group that only ever sent repair packets leaves no
+    /// interval behind, so its loss is never reported as a run.
+    burst: Option<BurstInterval>,
 }
 
 impl StreamState {
-    /// Account one received packet in the missing-run tracker.
+    /// Account one received data packet in the missing-run tracker.
     ///
-    /// Packet indexes are scoped to a frame, so a new `frame_seq` closes the
-    /// previous frame: any of its announced packets past the highest index
-    /// seen are a missing tail. Within one frame, a packet above the highest
-    /// index seen leaves a run of `index - last - 1` packets behind it.
-    /// Duplicates and reordered packets below that high-water mark do not
-    /// grow a run, because the packets they would fill were already counted
-    /// as missing.
-    fn note_packet(&mut self, header: &MediaHeader) {
-        if self.burst_frame_seq != Some(header.frame_seq) {
-            self.close_burst_frame();
-            self.burst_frame_seq = Some(header.frame_seq);
-            self.burst_last_index = Some(header.packet_index);
-            self.burst_packet_count = header.packet_count;
-            // The first packet seen mid-frame leaves its prefix missing.
-            self.longest_burst = self.longest_burst.max(header.packet_index);
+    /// Packet indexes are scoped to a FEC interval — one frame in one FEC
+    /// group, or one unprotected frame — so the tracker only opens, advances
+    /// and closes whole intervals. Closing an interval counts the data packets
+    /// it announced past the highest index seen as one missing tail. Within an
+    /// interval, a data packet above the highest index seen leaves a run of
+    /// `index - last - 1` packets behind it. Duplicates and reordered packets
+    /// below that high-water mark do not grow a run, because the packets they
+    /// would fill were already counted as missing.
+    ///
+    /// Only data packets count. `packet_index >= data_packets` is a repair
+    /// packet and is ignored: a frame whose data all arrived reports no burst
+    /// however many repairs were lost, and a group whose first arrival is a
+    /// repair packet opens no interval at all.
+    ///
+    /// Frames and groups are serial numbers. A packet from an older frame is
+    /// ignored, because closing the current interval on a straggler would
+    /// report the newer frame as finished and fabricate its tail. Within one
+    /// frame a newer group closes the interval being walked and an older group
+    /// is ignored for the same reason.
+    fn note_packet(&mut self, header: &MediaHeader, fec: Option<&FecParams>) {
+        let data_packets = fec.map_or(header.packet_count, |fec| fec.data_packets);
+        if header.packet_index >= data_packets {
             return;
         }
 
-        match self.burst_last_index {
-            Some(last) if header.packet_index > last => {
-                let missing = header.packet_index - last - 1;
-                self.longest_burst = self.longest_burst.max(missing);
-                self.burst_last_index = Some(header.packet_index);
-            }
-            Some(_) => {}
-            None => self.burst_last_index = Some(header.packet_index),
-        }
-        self.burst_packet_count = header.packet_count;
-    }
-
-    /// Close the tracked frame, counting the announced packets that never
-    /// arrived after its highest received index.
-    fn close_burst_frame(&mut self) {
-        let (Some(_), Some(last)) = (self.burst_frame_seq, self.burst_last_index) else {
+        let group = fec.map(|fec| fec.group);
+        let Some(current) = self.burst else {
+            self.open_burst(header, group, data_packets);
             return;
         };
-        let tail = self
-            .burst_packet_count
-            .saturating_sub(last.saturating_add(1));
+
+        if current.frame_seq != header.frame_seq {
+            if !is_newer(header.frame_seq, current.frame_seq) {
+                return;
+            }
+            self.close_burst();
+            self.open_burst(header, group, data_packets);
+            return;
+        }
+
+        if current.group != group {
+            if !group_is_later(current.group, group) {
+                return;
+            }
+            self.close_burst();
+            self.open_burst(header, group, data_packets);
+            return;
+        }
+
+        if header.packet_index <= current.last_index {
+            return;
+        }
+        let missing = header.packet_index - current.last_index - 1;
+        self.longest_burst = self.longest_burst.max(missing);
+        self.burst = Some(BurstInterval {
+            last_index: header.packet_index,
+            ..current
+        });
+    }
+
+    /// Start walking a new interval at the packet that opened it.
+    ///
+    /// A first data packet above index zero leaves its prefix missing: the
+    /// packets before it in this group were never seen.
+    fn open_burst(&mut self, header: &MediaHeader, group: Option<u32>, data_packets: u16) {
+        self.longest_burst = self.longest_burst.max(header.packet_index);
+        self.burst = Some(BurstInterval {
+            frame_seq: header.frame_seq,
+            group,
+            data_packets,
+            last_index: header.packet_index,
+        });
+    }
+
+    /// Close the tracked interval, counting its announced data packets that
+    /// never arrived after its highest received index.
+    fn close_burst(&mut self) {
+        let Some(interval) = self.burst.take() else {
+            return;
+        };
+        let tail = interval
+            .data_packets
+            .saturating_sub(interval.last_index.saturating_add(1));
         self.longest_burst = self.longest_burst.max(tail);
     }
 }
@@ -840,30 +930,19 @@ impl ClientSession {
             self.retired_stream_routes += 1;
         }
 
-        let (
-            datagrams,
-            bytes,
-            frames,
-            last_frame_seq,
-            longest_burst,
-            unrecoverable_frames,
-            burst_frame_seq,
-            burst_last_index,
-            burst_packet_count,
-        ) = match self.streams.get(&stream) {
-            Some(existing) => (
-                existing.datagrams,
-                existing.bytes,
-                existing.frames,
-                existing.last_frame_seq,
-                existing.longest_burst,
-                existing.unrecoverable_frames,
-                existing.burst_frame_seq,
-                existing.burst_last_index,
-                existing.burst_packet_count,
-            ),
-            None => (0, 0, 0, None, 0, 0, None, None, 0),
-        };
+        let (datagrams, bytes, frames, last_frame_seq, longest_burst, unrecoverable_frames, burst) =
+            match self.streams.get(&stream) {
+                Some(existing) => (
+                    existing.datagrams,
+                    existing.bytes,
+                    existing.frames,
+                    existing.last_frame_seq,
+                    existing.longest_burst,
+                    existing.unrecoverable_frames,
+                    existing.burst,
+                ),
+                None => (0, 0, 0, None, 0, 0, None),
+            };
 
         if let Some(window) = stream_window
             && let Some(subscription) = self.subscriptions.get_mut(&window)
@@ -892,9 +971,7 @@ impl ClientSession {
                 last_frame_seq,
                 longest_burst,
                 unrecoverable_frames,
-                burst_frame_seq,
-                burst_last_index,
-                burst_packet_count,
+                burst,
             },
         );
     }
@@ -950,18 +1027,24 @@ impl ClientSession {
         // arithmetic on the header and the extension — no group state is
         // created here. The extension area was already validated as a TLV list
         // by `decode_media_header`, so this scan only looks for the tag and
-        // collects nothing.
-        if let Some(value) = fec_extension_value(datagram.extensions) {
-            let Ok(fec) = decode_fec_extension(value) else {
-                self.ignored_media_datagrams += 1;
-                return Ok(Vec::new());
-            };
-            let group_packets = u32::from(fec.data_packets) + u32::from(fec.repair_packets);
-            if group_packets > 256 || u32::from(header.packet_count) != group_packets {
-                self.ignored_media_datagrams += 1;
-                return Ok(Vec::new());
+        // collects nothing. The decoded parameters are kept: the burst tracker
+        // needs the group and the data-packet split, which the header alone
+        // cannot give.
+        let fec = match fec_extension_value(datagram.extensions) {
+            Some(value) => {
+                let Ok(fec) = decode_fec_extension(value) else {
+                    self.ignored_media_datagrams += 1;
+                    return Ok(Vec::new());
+                };
+                let group_packets = u32::from(fec.data_packets) + u32::from(fec.repair_packets);
+                if group_packets > 256 || u32::from(header.packet_count) != group_packets {
+                    self.ignored_media_datagrams += 1;
+                    return Ok(Vec::new());
+                }
+                Some(fec)
             }
-        }
+            None => None,
+        };
 
         let extensions = datagram.extensions.to_vec();
         let data = datagram.payload.to_vec();
@@ -971,7 +1054,7 @@ impl ClientSession {
         };
         state.datagrams += 1;
         state.bytes += data.len() as u64;
-        state.note_packet(&header);
+        state.note_packet(&header, fec.as_ref());
         if state.last_frame_seq != Some(header.frame_seq) {
             state.frames += 1;
             state.last_frame_seq = Some(header.frame_seq);
@@ -1492,6 +1575,34 @@ mod tests {
         datagram_from(audio_header(stream), &[], payload)
     }
 
+    /// A FEC group a datagram can announce: `K` data packets, `R` repairs.
+    fn fec_group(data_packets: u16, repair_packets: u16, group: u32) -> FecParams {
+        FecParams {
+            scheme_id: FEC_SCHEME_RS,
+            data_packets,
+            repair_packets,
+            group,
+        }
+    }
+
+    /// One packet of one FEC group: the header counts `K + R`, the extension
+    /// names the split and the group.
+    fn datagram_fec_packet(
+        stream: StreamId,
+        frame_seq: u32,
+        fec: FecParams,
+        packet_index: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut header = video_header(stream);
+        header.frame_seq = frame_seq;
+        header.packet_index = packet_index;
+        header.packet_count = fec.data_packets + fec.repair_packets;
+        let mut extensions = Vec::new();
+        encode_fec_extension(&mut extensions, &fec);
+        datagram_from(header, &extensions, payload)
+    }
+
     fn control_bytes(message: &ControlMessage) -> Vec<u8> {
         let envelope = message.encode().expect("message encodes");
         let mut bytes = Vec::new();
@@ -1514,6 +1625,15 @@ mod tests {
             .handle(ClientInput::MediaDatagram(bytes))
             .expect("a media datagram never ends the session")
             .outputs
+    }
+
+    /// The burst one stream reports, and the interval restart that a report
+    /// performs.
+    fn reported_burst(session: &mut ClientSession) -> u16 {
+        match session.report(0) {
+            ClientOutput::Feedback(report) => report.samples[0].longest_burst,
+            other => panic!("expected a report, got {other:?}"),
+        }
     }
 
     fn key(window: WindowId) -> KeyInput {
@@ -2641,6 +2761,251 @@ mod tests {
         assert_eq!(
             second.samples[0].received_packets, 3,
             "received packets stay cumulative"
+        );
+    }
+
+    #[test]
+    fn a_fec_group_that_lost_packets_reports_its_run_and_its_neighbours_do_not() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        // Frame 1 is two groups of four data packets with one repair each.
+        // Group 0 arrives whole; group 1 loses data indexes 1 and 2 and keeps
+        // its repair. The repair is not data, so group 1's tail is not a run.
+        for index in 0..4 {
+            media(
+                &mut session,
+                datagram_fec_packet(9, 1, fec_group(4, 1, 0), index, b"g0"),
+            );
+        }
+        media(
+            &mut session,
+            datagram_fec_packet(9, 1, fec_group(4, 1, 0), 4, b"r0"),
+        );
+        media(
+            &mut session,
+            datagram_fec_packet(9, 1, fec_group(4, 1, 1), 0, b"g1"),
+        );
+        media(
+            &mut session,
+            datagram_fec_packet(9, 1, fec_group(4, 1, 1), 3, b"g1"),
+        );
+        media(
+            &mut session,
+            datagram_fec_packet(9, 1, fec_group(4, 1, 1), 4, b"r1"),
+        );
+
+        assert_eq!(
+            reported_burst(&mut session),
+            2,
+            "group 1 lost exactly data indexes 1 and 2, and no group counts the other's packets"
+        );
+    }
+
+    #[test]
+    fn losing_every_repair_packet_is_not_a_missing_run() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        // Frame 1 announces four data packets and two repairs; every data
+        // packet arrives and both repairs are lost. The decoder has the whole
+        // frame, so the loss is not a burst.
+        for index in 0..4 {
+            media(
+                &mut session,
+                datagram_fec_packet(9, 1, fec_group(4, 2, 0), index, b"d"),
+            );
+        }
+        // Frame 2's first packet closes frame 1.
+        media(
+            &mut session,
+            datagram_fec_packet(9, 2, fec_group(4, 1, 0), 0, b"next"),
+        );
+
+        assert_eq!(
+            reported_burst(&mut session),
+            0,
+            "missing repair packets are not missing data packets"
+        );
+    }
+
+    #[test]
+    fn a_group_whose_data_all_arrived_reports_no_burst() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        for index in 0..5 {
+            media(&mut session, datagram_packet(9, 1, index, 5, b"p"));
+        }
+        // The next frame closes frame 1's interval at its last data index.
+        media(&mut session, datagram_packet(9, 2, 0, 1, b"next"));
+
+        assert_eq!(
+            reported_burst(&mut session),
+            0,
+            "a whole frame leaves nothing missing"
+        );
+    }
+
+    #[test]
+    fn a_group_that_lost_its_tail_counts_the_tail() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        // Group 0 of frame 1 announced four data packets and one repair;
+        // indexes 0 and 1 arrived. Frame 2 proves the group is over, so 2 and
+        // 3 are one run of two.
+        media(
+            &mut session,
+            datagram_fec_packet(9, 1, fec_group(4, 1, 0), 0, b"d0"),
+        );
+        media(
+            &mut session,
+            datagram_fec_packet(9, 1, fec_group(4, 1, 0), 1, b"d1"),
+        );
+        media(
+            &mut session,
+            datagram_fec_packet(9, 2, fec_group(4, 1, 0), 0, b"next"),
+        );
+
+        assert_eq!(
+            reported_burst(&mut session),
+            2,
+            "the group's missing data tail is a run"
+        );
+    }
+
+    #[test]
+    fn a_group_that_only_sent_repairs_is_not_a_run() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        // Frame 1's group 0 arrives whole. Group 1 loses every data packet and
+        // keeps only its repair: no data packet was seen, so the group has no
+        // interval and contributes no run. Its loss belongs to `lost_packets`.
+        for index in 0..4 {
+            media(
+                &mut session,
+                datagram_fec_packet(9, 1, fec_group(4, 1, 0), index, b"g0"),
+            );
+        }
+        media(
+            &mut session,
+            datagram_fec_packet(9, 1, fec_group(4, 1, 1), 4, b"r1"),
+        );
+        media(
+            &mut session,
+            datagram_fec_packet(9, 2, fec_group(4, 1, 0), 0, b"next"),
+        );
+
+        assert_eq!(
+            reported_burst(&mut session),
+            0,
+            "repair-only loss is not a run of missing data"
+        );
+    }
+
+    #[test]
+    fn a_late_packet_from_the_previous_frame_does_not_move_the_current_burst() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        // Frame 1 completes, frame 2 completes, and only then does frame 1's
+        // last packet turn up. Measuring it would close frame 2 early and
+        // report its (already present) tail as missing.
+        for index in 0..4 {
+            media(
+                &mut session,
+                datagram_fec_packet(9, 1, fec_group(4, 1, 0), index, b"f1"),
+            );
+        }
+        for index in 0..4 {
+            media(
+                &mut session,
+                datagram_fec_packet(9, 2, fec_group(4, 1, 0), index, b"f2"),
+            );
+        }
+        media(
+            &mut session,
+            datagram_fec_packet(9, 1, fec_group(4, 1, 0), 3, b"late"),
+        );
+
+        assert_eq!(
+            reported_burst(&mut session),
+            0,
+            "a straggler from an older frame is not part of the current interval"
+        );
+    }
+
+    #[test]
+    fn a_late_packet_from_an_earlier_group_does_not_close_the_current_one() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        // Frame 1's group 0 completes, then group 1 shows indexes 0 and 1 of
+        // four. Group 0's last packet arrives late: it must not close group 1,
+        // which still has two data packets outstanding.
+        for index in 0..4 {
+            media(
+                &mut session,
+                datagram_fec_packet(9, 1, fec_group(4, 1, 0), index, b"g0"),
+            );
+        }
+        media(
+            &mut session,
+            datagram_fec_packet(9, 1, fec_group(4, 1, 1), 0, b"g1"),
+        );
+        media(
+            &mut session,
+            datagram_fec_packet(9, 1, fec_group(4, 1, 1), 1, b"g1"),
+        );
+        media(
+            &mut session,
+            datagram_fec_packet(9, 1, fec_group(4, 1, 0), 3, b"late"),
+        );
+
+        assert_eq!(
+            reported_burst(&mut session),
+            0,
+            "the earlier group's straggler must not fabricate a tail in group 1"
+        );
+
+        // Group 1 is still being walked, so frame 2 closes it and its tail of
+        // two is measured exactly once.
+        media(
+            &mut session,
+            datagram_fec_packet(9, 2, fec_group(4, 1, 0), 0, b"next"),
+        );
+        assert_eq!(
+            reported_burst(&mut session),
+            2,
+            "the current interval survived the straggler and closes with its own tail"
+        );
+    }
+
+    #[test]
+    fn a_frame_without_a_fec_extension_still_tracks_its_data_indexes() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        // No extension: the header's packet count is the data count, so index 4
+        // of five announces indexes 2 and 3 missing.
+        media(&mut session, datagram_packet(9, 1, 0, 5, b"p0"));
+        media(&mut session, datagram_packet(9, 1, 1, 5, b"p1"));
+        media(&mut session, datagram_packet(9, 1, 4, 5, b"p4"));
+
+        assert_eq!(
+            reported_burst(&mut session),
+            2,
+            "an unprotected frame has no repair packets and one interval"
         );
     }
 

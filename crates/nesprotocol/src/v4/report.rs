@@ -162,13 +162,16 @@ pub struct StreamSample {
     ///
     /// Counts every datagram that carried this stream, data and repair alike.
     pub received_packets: u64,
-    /// The longest consecutive run of missing packet indexes since the last
-    /// report, in packets.
+    /// The longest consecutive run of missing data packet indexes since the
+    /// last report, in packets.
     ///
-    /// A run is measured within one frame: `frame_seq` scopes the packet
-    /// indexes, so the count never spans two frames. Unlike the cumulative
-    /// counters, this is an interval measurement and building a report resets
-    /// it.
+    /// A run is measured within one FEC interval — one frame in one FEC group,
+    /// or one unprotected frame — because packet indexes restart for every
+    /// group, so the count never spans two intervals. Repair packets are not
+    /// counted: they carry no frame data, so losing them is not a run a decoder
+    /// waits out, and a group whose data packets were never seen at all leaves
+    /// no interval behind to measure. Unlike the cumulative counters, this is
+    /// an interval measurement and building a report resets it.
     pub longest_burst: u16,
     /// Frames abandoned because a FEC group could not be completed.
     ///
