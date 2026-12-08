@@ -70,6 +70,8 @@ const ANNOUNCED_FEC: FecParams = FecParams {
     data_packets: 224,
     repair_packets: 32,
     group: 0,
+    group_count: 1,
+    group_index: 0,
 };
 
 fn profile(codec_id: u16, initial_bitrate_kbps: u32) -> ClientProfile {
@@ -932,6 +934,8 @@ fn assert_fec_and_extensions(
         data_packets: 2,
         repair_packets: 1,
         group: 4,
+        group_count: 1,
+        group_index: 0,
     };
     let a_repair = encode_repair(&a_payloads, 1).expect("one repair shard for A");
     assert_eq!(a_repair.len(), 1);
@@ -1012,6 +1016,8 @@ fn assert_fec_and_extensions(
         data_packets: 2,
         repair_packets: 1,
         group: 9,
+        group_count: 1,
+        group_index: 0,
     };
     assert_ne!(a_fec, b_fec, "each client's group is its own");
     let b_repair = encode_repair(&b_payloads, 1).expect("one repair shard for B");

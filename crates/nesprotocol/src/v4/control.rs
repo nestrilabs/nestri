@@ -1753,6 +1753,8 @@ mod tests {
                 data_packets: 24,
                 repair_packets: 4,
                 group: 0,
+                group_count: 1,
+                group_index: 0,
             },
         })
     }

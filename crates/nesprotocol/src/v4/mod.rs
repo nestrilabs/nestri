@@ -239,6 +239,15 @@ pub enum WireError {
     #[error("packet index {index} is not below the frame's packet count {count}")]
     PacketIndexPastCount { index: u16, count: u16 },
 
+    /// A FEC group index at or past the frame's group count. A packet that
+    /// names no group of its own cannot be placed in the frame.
+    #[error("FEC group index {index} is not below the frame's group count {count}")]
+    FecGroupIndexPastCount { index: u8, count: u8 },
+
+    /// A FEC group wider than the 256 shards GF(2^8) can address.
+    #[error("FEC group of {data} data + {repair} repair packets exceeds the 256-shard limit")]
+    FecGroupTooLarge { data: u16, repair: u16 },
+
     /// A packet marked as both a data packet and a repair packet. The two roles
     /// are disjoint, and a receiver that had to pick one would mis-place the
     /// packet in its FEC group.
@@ -249,7 +258,7 @@ pub enum WireError {
     #[error("media extension declares {len} bytes but only {got} remain after the header")]
     TruncatedMediaExtension { len: usize, got: usize },
 
-    /// The per-frame FEC extension is not the fixed ten-byte value.
+    /// The per-frame FEC extension is not the fixed twelve-byte value.
     #[error("FEC extension is {len} bytes; the value is {expected}")]
     BadFecExtensionLength { len: usize, expected: usize },
 

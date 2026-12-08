@@ -9,6 +9,11 @@
 //! over. `R = 0` is the normal case on a clean path and does no codec work at
 //! all: no repair packets are produced, so nothing is sent.
 //!
+//! A frame too large for one group is cut into several independent groups.
+//! Every group has its own `K`/`R` and its own `group_index`, and all groups
+//! of one frame share `group_count` and `frame_seq`; a loss in one group does
+//! not affect another.
+//!
 //! # Short packets
 //!
 //! Packets in a frame are not all the same size — the last one usually is
@@ -32,11 +37,19 @@
 //! ```
 //!
 //! `MEDIA_HEADER_LEN` is the media layer's fixed 24-byte header and `ext_len`
-//! is the extension area the packet carries: 14 bytes for a protected packet
-//! (`media::FEC_EXT_LEN`, the FEC TLV header plus its 10-byte value), zero when
+//! is the extension area the packet carries: 16 bytes for a protected packet
+//! (`media::FEC_EXT_LEN`, the FEC TLV header plus its 12-byte value), zero when
 //! it carries no extension. Both are public so the packetiser can subtract them;
 //! so is the prefix. Leaving the extension out of the subtraction makes every
 //! protected datagram over the path MTU by exactly that many bytes.
+//!
+//! # Repair policy
+//!
+//! [`repair_packets`] turns one measured report into the `R` for one group. It
+//! is a pure function of the data-packet count, the loss fraction and the
+//! longest burst; it consults no clock and keeps no state. Zero measured loss
+//! and zero burst yield zero repair packets, which is the normal case on a
+//! clean path.
 //!
 //! The data shards handed to [`encode_repair`] and returned by [`recover`] are
 //! bare payloads; the prefix is internal to this module. A receiver passes the
@@ -54,7 +67,17 @@ use thiserror::Error;
 pub const FEC_SCHEME_RS: u16 = 1;
 
 /// The largest group GF(2^8) can address: 256 shards in total.
-const MAX_SHARDS: usize = 256;
+///
+/// `data + repair` in one group may not exceed this, and the media layer
+/// refuses a FEC extension that claims it does.
+pub const MAX_SHARDS: usize = 256;
+
+/// The most repair packets one group may carry.
+///
+/// A transport ceiling, not a wire limit: the descriptor's `repair_packets`
+/// is the negotiated maximum, and the policy no longer asks for more than
+/// this however large the measured loss is.
+pub const MAX_REPAIR_PACKETS: u16 = 32;
 
 /// Bytes every shard reserves ahead of its payload for the little-endian
 /// `u32` payload length.
@@ -65,23 +88,76 @@ const MAX_SHARDS: usize = 256;
 /// the path. See the module docs for the exact budget.
 pub const FEC_PREFIX_LEN: usize = 4;
 
-/// The FEC parameters carried by a stream descriptor.
+/// The FEC parameters carried by a stream descriptor and by each packet's
+/// [`FEC_EXT_TAG`](super::media::FEC_EXT_TAG) extension.
 ///
 /// The negotiated `scheme_id` and the maximum `data_packets`/`repair_packets`
-/// live there. Per-frame K/R and the group id travel in the media layer's
-/// Task 5 `FEC_EXT_TAG` extension; that layout belongs to the media layer, and
-/// this module does not assume one.
+/// live there. Per-frame K/R, the group id and the frame's group split travel
+/// in the media layer's `FEC_EXT_TAG` extension; that layout belongs to the
+/// media layer, and this module does not assume one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FecParams {
     /// Which scheme produced the repair packets; [`FEC_SCHEME_RS`] today.
     pub scheme_id: u16,
-    /// `K`: how many data packets the frame was cut into.
+    /// `K`: how many data packets the group was cut into.
     pub data_packets: u16,
     /// `R`: how many repair packets were computed. Zero means none were sent.
     pub repair_packets: u16,
     /// Which of this stream's FEC groups the packets belong to; repeated in
     /// each packet's `FEC_EXT_TAG` extension.
     pub group: u32,
+    /// How many FEC groups this frame was cut into. At least 1.
+    ///
+    /// A frame that fits one group carries `group_count = 1`.
+    pub group_count: u8,
+    /// Which of those groups this packet belongs to. Below `group_count`.
+    pub group_index: u8,
+}
+
+/// One frame's measured loss, in the form the repair policy consumes.
+///
+/// The values come from the latest receiver report: `loss_ppm` is the measured
+/// loss fraction in parts per million and `burst` is the longest consecutive
+/// missing run, in packets, over the same report window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FecInput {
+    /// `K`: how many data packets the group carries.
+    pub data_packets: u16,
+    /// Measured loss, in parts per million (0..=1_000_000).
+    pub loss_ppm: u32,
+    /// The longest consecutive missing run over the window, in packets.
+    pub burst: u16,
+}
+
+/// How many repair packets one group of `input.data_packets` should carry.
+///
+/// Zero measured loss and zero burst mean zero repair packets: a clean path
+/// pays neither bytes nor codec work. Otherwise the count is
+/// `ceil(K * loss_ppm / 1e6 + burst)`, at least 1, capped by
+/// [`MAX_REPAIR_PACKETS`], the descriptor's `ceiling`, and the report window's
+/// `budget_cap` (the number of repair packets the 25% byte budget still
+/// allows). A cap of zero therefore yields zero even on a lossy path: the
+/// budget has no repair bytes left to spend.
+///
+/// Pure: no clock, no I/O, no global state, so the same measurement always
+/// yields the same repair count.
+pub fn repair_packets(input: FecInput, ceiling: u16, budget_cap: u16) -> u16 {
+    const PPM: u64 = 1_000_000;
+
+    // Unprotected, or a path with nothing measured wrong: no parity at all.
+    if input.data_packets == 0 || (input.loss_ppm == 0 && input.burst == 0) {
+        return 0;
+    }
+
+    // A loss fraction above 100% is not a measurement. Clamping keeps the
+    // arithmetic in range and the count no larger than "every packet is lost".
+    let loss_ppm = u64::from(input.loss_ppm.min(PPM as u32));
+    let numerator = u64::from(input.data_packets) * loss_ppm + u64::from(input.burst) * PPM;
+    let repair = numerator
+        .div_ceil(PPM)
+        .clamp(1, u64::from(MAX_REPAIR_PACKETS));
+
+    repair.min(u64::from(ceiling)).min(u64::from(budget_cap)) as u16
 }
 
 /// Why a frame's FEC group could not be encoded or repaired.
@@ -590,6 +666,83 @@ mod tests {
                 expected: 4,
                 got: 3,
             })
+        );
+    }
+
+    fn policy_input(data_packets: u16, loss_ppm: u32, burst: u16) -> FecInput {
+        FecInput {
+            data_packets,
+            loss_ppm,
+            burst,
+        }
+    }
+
+    #[test]
+    fn a_clean_path_gets_no_repair_packets() {
+        assert_eq!(
+            repair_packets(policy_input(1000, 0, 0), 32, 32),
+            0,
+            "zero loss and zero burst is zero repair"
+        );
+        // No data packets is no group, whatever the measurement says.
+        assert_eq!(repair_packets(policy_input(0, 500_000, 4), 32, 32), 0);
+    }
+
+    #[test]
+    fn a_small_group_still_gets_one_repair_packet() {
+        assert_eq!(
+            repair_packets(policy_input(1, 1, 0), 32, 32),
+            1,
+            "any measured loss protects the smallest group"
+        );
+        assert_eq!(
+            repair_packets(policy_input(10, 50_000, 0), 32, 32),
+            1,
+            "5% of ten packets rounds up to one"
+        );
+    }
+
+    #[test]
+    fn the_rate_term_rounds_up_exactly_at_the_boundary() {
+        // 7 * 142857 / 1e6 = 0.999999, which is still one repair packet.
+        assert_eq!(repair_packets(policy_input(7, 142_857, 0), 32, 32), 1);
+        // 7 * 142858 / 1e6 = 1.000006, which is two.
+        assert_eq!(repair_packets(policy_input(7, 142_858, 0), 32, 32), 2);
+    }
+
+    #[test]
+    fn a_burst_adds_to_the_rate_term() {
+        assert_eq!(
+            repair_packets(policy_input(2, 0, 5), 32, 32),
+            5,
+            "a burst larger than K is carried in full"
+        );
+        assert_eq!(
+            repair_packets(policy_input(100, 10_000, 3), 32, 32),
+            4,
+            "1% of 100 is one, plus the three-packet burst"
+        );
+    }
+
+    #[test]
+    fn the_twenty_five_percent_ceiling_and_descriptor_caps_bind() {
+        let saturated = policy_input(1000, 1_000_000, 0);
+        assert_eq!(repair_packets(saturated, 32, 32), 32);
+        assert_eq!(repair_packets(saturated, 8, 32), 8, "descriptor ceiling");
+        assert_eq!(repair_packets(saturated, 32, 3), 3, "window budget");
+        assert_eq!(
+            repair_packets(saturated, 0, 32),
+            0,
+            "a cap of zero protects nothing"
+        );
+    }
+
+    #[test]
+    fn an_absurd_measurement_saturates_instead_of_overflowing() {
+        assert_eq!(
+            repair_packets(policy_input(u16::MAX, u32::MAX, u16::MAX), 32, 32),
+            32,
+            "a loss fraction over 100% is clamped, not multiplied out of range"
         );
     }
 }

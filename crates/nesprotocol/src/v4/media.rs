@@ -59,12 +59,12 @@
 //! payload_max = MAX_MEDIA_DATAGRAM_BYTES - MEDIA_HEADER_LEN - ext_len - FEC_PREFIX_LEN
 //! ```
 //!
-//! With a [`FEC_EXT_TAG`] extension `ext_len` is [`FEC_EXT_LEN`] (14 bytes: the
-//! 4-byte TLV header and the 10-byte value), so a protected packet's payload is
-//! `1150 - 24 - 14 - 4`. Cutting data packets to `budget - MEDIA_HEADER_LEN`
-//! alone, or leaving the extension out of the subtraction, makes every repair
-//! datagram larger than the budget — and it is dropped precisely under the loss
-//! it exists to repair.
+//! With a [`FEC_EXT_TAG`] extension `ext_len` is [`FEC_EXT_LEN`] (16 bytes: the
+//! 4-byte TLV header and the 12-byte value), so a protected packet's payload is
+//! `1150 - 24 - 16 - 4 = 1106`, [`MAX_MEDIA_PAYLOAD_PROTECTED`]. Cutting data
+//! packets to `budget - MEDIA_HEADER_LEN` alone, or leaving the extension out of
+//! the subtraction, makes every repair datagram larger than the budget — and it
+//! is dropped precisely under the loss it exists to repair.
 //!
 //! The budget is [`MAX_MEDIA_DATAGRAM_BYTES`], not the path MTU. QUIC's initial
 //! path MTU is 1200 bytes and its own framing takes about 38 of them, so 1150
@@ -93,16 +93,17 @@
 //! Zero stream id, a packet index at or past the frame's packet count, a packet
 //! marked both data and repair, a version or kind byte the wire does not define,
 //! an extension area that runs past the datagram or is not a TLV list, a FEC
-//! extension that is not exactly ten bytes, a nonzero reserved FEC group in a
-//! video descriptor, and a video descriptor that describes no picture (zero
-//! width, height or FPS). Zero is refused wherever it names nothing; an unknown
-//! nonzero codec or FEC scheme id is carried through, because the wire's job is
-//! to move IDs and the session layer's job is to decide which of them it
-//! implements.
+//! extension that is not exactly twelve bytes or that describes no group (zero
+//! scheme, data packets or group count; a group index at or past its count; more
+//! than 256 shards), a nonzero reserved FEC group in a video descriptor, and a
+//! video descriptor that describes no picture (zero width, height or FPS). Zero
+//! is refused wherever it names nothing; an unknown nonzero codec or FEC scheme
+//! id is carried through, because the wire's job is to move IDs and the session
+//! layer's job is to decide which of them it implements.
 
 use super::WireError;
 use super::audio::{self, AudioStreamDescriptor};
-use super::fec::FecParams;
+use super::fec::{FEC_PREFIX_LEN, FecParams};
 use super::ids::{SessionId, StreamId, WindowId};
 use super::wire::{Tlv, find_tlv, put_tlv, read_tlvs, validate_tlvs};
 
@@ -141,12 +142,28 @@ pub const MEDIA_HEADER_LEN: usize = 24;
 /// caller sizes to.
 pub const MAX_MEDIA_DATAGRAM_BYTES: usize = 1150;
 
-/// The largest video payload one datagram may carry in Plan 2A.
+/// The largest video payload one unprotected datagram may carry.
 ///
-/// The header is the whole subtraction while FEC is absent. When FEC lands, its
-/// extension and the repair packet's prefix come out of the same
-/// [`MAX_MEDIA_DATAGRAM_BYTES`] budget, exactly as the module docs describe.
+/// The header is the whole subtraction while the packet carries no FEC
+/// extension. A protected packet spends the FEC extension and the repair
+/// packet's prefix from the same [`MAX_MEDIA_DATAGRAM_BYTES`] budget, so it is
+/// limited to [`MAX_MEDIA_PAYLOAD_PROTECTED`] instead.
 pub const MAX_MEDIA_PAYLOAD: usize = MAX_MEDIA_DATAGRAM_BYTES - MEDIA_HEADER_LEN;
+
+/// The largest payload one FEC-protected datagram may carry.
+///
+/// A protected packet spends its fixed header, the [`FEC_EXT_LEN`]-byte FEC
+/// extension and the FEC module's [`FEC_PREFIX_LEN`] shard prefix before any
+/// payload:
+///
+/// ```text
+/// 1150 - 24 - 16 - 4 = 1106
+/// ```
+///
+/// A sender that cuts data packets to [`MAX_MEDIA_PAYLOAD`] while writing a
+/// FEC extension produces repair datagrams over the path budget.
+pub const MAX_MEDIA_PAYLOAD_PROTECTED: usize =
+    MAX_MEDIA_DATAGRAM_BYTES - MEDIA_HEADER_LEN - FEC_EXT_LEN - FEC_PREFIX_LEN;
 
 /// Which media stream a packet belongs to.
 ///
@@ -208,26 +225,29 @@ pub const FLAG_EXTENSION_PRESENT: u8 = 0x08;
 /// never a control field. A packet without this tag is unprotected.
 pub const FEC_EXT_TAG: u16 = 0x8000;
 
-/// The FEC extension's value: `scheme(2) + data(2) + repair(2) + group(4)`.
-pub const FEC_EXTENSION_LEN: usize = 10;
+/// The FEC extension's value:
+/// `scheme(2) + data(2) + repair(2) + group(4) + group_count(1) + group_index(1)`.
+pub const FEC_EXTENSION_LEN: usize = 12;
 
 /// The FEC extension's whole size in a datagram: the 4-byte TLV header plus the
 /// [`FEC_EXTENSION_LEN`]-byte value.
 ///
 /// A sender subtracts this from the path MTU along with [`MEDIA_HEADER_LEN`] and
 /// the FEC module's [`FEC_PREFIX_LEN`](super::fec::FEC_PREFIX_LEN); see the
-/// module docs for the budget. A protected datagram carries 14 bytes of
+/// module docs for the budget. A protected datagram carries 16 bytes of
 /// extension before its payload, and leaving them out of the subtraction is how
 /// every protected packet ends up over the path MTU.
 pub const FEC_EXT_LEN: usize = 4 + FEC_EXTENSION_LEN;
 
 /// One media datagram's fixed header.
 ///
-/// `packet_count` is `K + R`, and `packet_index` is authoritative for the
-/// split: indices `0..K` are data and `K..K+R` are repair. The `FLAG_FEC_*`
-/// bits only restate that; see the module docs. The header alone does not say
-/// whether a packet is protected — that is the presence of a [`FEC_EXT_TAG`]
-/// extension, not a field here.
+/// `packet_count` is `K + R` for the packet's own FEC group, and `packet_index`
+/// is authoritative for the split: indices `0..K` are data and `K..K+R` are
+/// repair. A frame split across groups has one `K + R` per group, named by the
+/// FEC extension's `group_index`/`group_count`; `frame_seq` is shared. The
+/// `FLAG_FEC_*` bits only restate the role; see the module docs. The header
+/// alone does not say whether a packet is protected — that is the presence of a
+/// [`FEC_EXT_TAG`] extension, not a field here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MediaHeader {
     /// [`MEDIA_VERSION`] for this build.
@@ -477,9 +497,11 @@ pub fn encode_fec_extension(out: &mut Vec<u8>, fec: &FecParams) {
 ///
 /// # Errors
 ///
-/// A value of any other length, and a scheme or data-packet count of zero:
-/// either names no FEC group. An unknown nonzero scheme id is carried through;
-/// whether this build implements it is the session layer's refusal to make.
+/// A value of any other length; a scheme, data-packet count or group count of
+/// zero; a group index at or past its group count; and a group whose
+/// `data + repair` exceeds the 256 shards Reed-Solomon addresses. An unknown
+/// nonzero scheme id is carried through; whether this build implements it is
+/// the session layer's refusal to make.
 pub fn decode_fec_extension(value: &[u8]) -> Result<FecParams, WireError> {
     if value.len() != FEC_EXTENSION_LEN {
         return Err(WireError::BadFecExtensionLength {
@@ -492,40 +514,69 @@ pub fn decode_fec_extension(value: &[u8]) -> Result<FecParams, WireError> {
     let data_packets = u16::from_le_bytes([value[2], value[3]]);
     let repair_packets = u16::from_le_bytes([value[4], value[5]]);
     let group = u32::from_le_bytes([value[6], value[7], value[8], value[9]]);
-    validate_fec(scheme_id, data_packets)?;
+    let group_count = value[10];
+    let group_index = value[11];
 
-    Ok(FecParams {
+    let fec = FecParams {
         scheme_id,
         data_packets,
         repair_packets,
         group,
-    })
+        group_count,
+        group_index,
+    };
+    validate_fec(&fec)?;
+    Ok(fec)
 }
 
-/// `scheme(2) + data(2) + repair(2) + group(4)`, the one encoding shared by the
-/// per-frame extension and a video descriptor's FEC field.
+/// `scheme(2) + data(2) + repair(2) + group(4) + group_count(1) + group_index(1)`,
+/// the one encoding shared by the per-frame extension and a video descriptor's
+/// FEC field.
 fn fec_value(fec: &FecParams) -> [u8; FEC_EXTENSION_LEN] {
     let mut value = [0u8; FEC_EXTENSION_LEN];
     value[0..2].copy_from_slice(&fec.scheme_id.to_le_bytes());
     value[2..4].copy_from_slice(&fec.data_packets.to_le_bytes());
     value[4..6].copy_from_slice(&fec.repair_packets.to_le_bytes());
     value[6..10].copy_from_slice(&fec.group.to_le_bytes());
+    value[10] = fec.group_count;
+    value[11] = fec.group_index;
     value
 }
 
-/// Refuse an FEC group that names no scheme or no data packets.
+/// Refuse an FEC group that names nothing or that the field cannot address.
 ///
 /// Zero parity is legal — a group with no repair packets is an unprotected
-/// frame — but zero scheme or zero data packets describes no group at all.
-fn validate_fec(scheme_id: u16, data_packets: u16) -> Result<(), WireError> {
-    if scheme_id == 0 {
+/// frame — but zero scheme, zero data packets, or a zero group count describes
+/// no group at all. A group index at or past the group count cannot be one
+/// packet of that frame, and `data + repair` may not exceed the 256-shard
+/// order of GF(2^8).
+fn validate_fec(fec: &FecParams) -> Result<(), WireError> {
+    if fec.scheme_id == 0 {
         return Err(WireError::ZeroMediaField {
             field: "fec scheme_id",
         });
     }
-    if data_packets == 0 {
+    if fec.data_packets == 0 {
         return Err(WireError::ZeroMediaField {
             field: "fec data_packets",
+        });
+    }
+    if fec.group_count == 0 {
+        return Err(WireError::ZeroMediaField {
+            field: "fec group_count",
+        });
+    }
+    if fec.group_index >= fec.group_count {
+        return Err(WireError::FecGroupIndexPastCount {
+            index: fec.group_index,
+            count: fec.group_count,
+        });
+    }
+    let shards = u32::from(fec.data_packets) + u32::from(fec.repair_packets);
+    if shards > super::fec::MAX_SHARDS as u32 {
+        return Err(WireError::FecGroupTooLarge {
+            data: fec.data_packets,
+            repair: fec.repair_packets,
         });
     }
     Ok(())
@@ -721,7 +772,7 @@ fn validate_video(video: &VideoStreamDescriptor) -> Result<(), WireError> {
         return Err(WireError::ZeroStreamId);
     }
     check_picture(video.width, video.height, video.fps)?;
-    validate_fec(video.fec.scheme_id, video.fec.data_packets)?;
+    validate_fec(&video.fec)?;
     check_reserved_group(video.fec.group)
 }
 
@@ -823,7 +874,7 @@ fn u64_field(tlvs: &[Tlv<'_>], tag: u16, field: &'static str) -> Result<u64, Wir
 mod tests {
     use super::*;
     use crate::v4::audio::{CODEC_OPUS, ChannelLayout};
-    use crate::v4::fec::{FEC_PREFIX_LEN, FEC_SCHEME_RS};
+    use crate::v4::fec::{FEC_SCHEME_RS, MAX_SHARDS};
     use crate::v4::wire::{put_tlv, read_tlvs};
 
     fn sample_header() -> MediaHeader {
@@ -868,6 +919,9 @@ mod tests {
                 // Reserved in a descriptor: the group id is per frame and lives
                 // in each packet's extension, never in the stream's profile.
                 group: 0,
+                // The descriptor announces a ceiling, not a split: one group.
+                group_count: 1,
+                group_index: 0,
             },
         }
     }
@@ -920,6 +974,14 @@ mod tests {
             "the payload is the budget less the fixed header"
         );
         assert_eq!(MAX_MEDIA_PAYLOAD, 1126);
+        // A protected packet also spends the FEC extension and the shard
+        // prefix from the same budget: 1150 - 24 - 16 - 4 = 1106.
+        assert_eq!(FEC_EXT_LEN, 16);
+        assert_eq!(MAX_MEDIA_PAYLOAD_PROTECTED, 1106);
+        assert_eq!(
+            MAX_MEDIA_PAYLOAD_PROTECTED + MEDIA_HEADER_LEN + FEC_EXT_LEN + FEC_PREFIX_LEN,
+            MAX_MEDIA_DATAGRAM_BYTES
+        );
         // 1150 leaves 12 bytes under the ~1162 a 1200-byte initial path MTU
         // can carry, and 50 under the MTU itself.
         assert_eq!(1162 - MAX_MEDIA_DATAGRAM_BYTES, 12);
@@ -970,6 +1032,8 @@ mod tests {
             data_packets: 4,
             repair_packets: 1,
             group: 7,
+            group_count: 2,
+            group_index: 1,
         };
         let mut extensions = Vec::new();
         encode_fec_extension(&mut extensions, &fec);
@@ -1067,20 +1131,22 @@ mod tests {
             data_packets: 6,
             repair_packets: 2,
             group: 0xDEAD_BEEF,
+            group_count: 3,
+            group_index: 2,
         };
         let mut extensions = Vec::new();
         encode_fec_extension(&mut extensions, &fec);
         assert_eq!(extensions.len(), FEC_EXT_LEN);
-        assert_eq!(FEC_EXT_LEN, 14, "a TLV header plus the ten-byte value");
+        assert_eq!(FEC_EXT_LEN, 16, "a TLV header plus the twelve-byte value");
         // The budget the module docs state, pinned: a protected datagram spends
         // the header and the extension before its payload, and the repair
         // packet adds the FEC prefix on top of that.
-        assert_eq!(MEDIA_HEADER_LEN + FEC_EXT_LEN, 24 + 14);
-        assert_eq!(MEDIA_HEADER_LEN + FEC_EXT_LEN + FEC_PREFIX_LEN, 42);
+        assert_eq!(MEDIA_HEADER_LEN + FEC_EXT_LEN, 24 + 16);
+        assert_eq!(MEDIA_HEADER_LEN + FEC_EXT_LEN + FEC_PREFIX_LEN, 44);
         assert_eq!(
             &extensions[..4],
-            &[0x00, 0x80, 0x0A, 0x00],
-            "tag 0x8000 little-endian, then a 10-byte value"
+            &[0x00, 0x80, 0x0C, 0x00],
+            "tag 0x8000 little-endian, then a 12-byte value"
         );
 
         // The last two packets of an 8-packet protected frame: K = 6, R = 2.
@@ -1151,7 +1217,13 @@ mod tests {
             find_tlv(&video_tlvs, TAG_VIDEO_FEC)
                 .expect("FEC is present")
                 .len(),
-            FEC_EXTENSION_LEN
+            FEC_EXTENSION_LEN,
+            "the descriptor FEC field is the same twelve-byte value"
+        );
+        assert_eq!(
+            &find_tlv(&video_tlvs, TAG_VIDEO_FEC).expect("FEC is present")[10..12],
+            &[1, 0],
+            "a descriptor describes one whole group, not a split"
         );
         assert_eq!(
             decode_stream_descriptor(&video_body).expect("decodes"),
@@ -1340,8 +1412,8 @@ mod tests {
     }
 
     #[test]
-    fn a_fec_extension_must_be_exactly_ten_bytes() {
-        for len in [0usize, 1, 9, 11, 14] {
+    fn a_fec_extension_must_be_exactly_twelve_bytes() {
+        for len in [0usize, 1, 9, 10, 11, 13, 14] {
             assert_eq!(
                 decode_fec_extension(&vec![0u8; len]),
                 Err(WireError::BadFecExtensionLength {
@@ -1353,6 +1425,8 @@ mod tests {
         }
 
         let mut value = [0u8; FEC_EXTENSION_LEN];
+        // One group is the smallest frame that names a group at all.
+        value[10] = 1;
 
         // Scheme 0 names no scheme, and a group of no data packets repairs
         // nothing; both are structural zeros, refused here rather than left to
@@ -1382,12 +1456,92 @@ mod tests {
         value[4..6].copy_from_slice(&0u16.to_le_bytes());
         let fec = decode_fec_extension(&value).expect("zero parity is a legal group");
         assert_eq!(fec.repair_packets, 0);
+        assert_eq!(fec.group_count, 1);
+        assert_eq!(fec.group_index, 0);
 
         // An unknown nonzero scheme is carried through: the wire moves ids,
         // the session decides which it implements.
         value[0..2].copy_from_slice(&0x4242u16.to_le_bytes());
         let fec = decode_fec_extension(&value).expect("unknown schemes are carried");
         assert_eq!(fec.scheme_id, 0x4242);
+    }
+
+    #[test]
+    fn a_fec_extension_refuses_an_impossible_group() {
+        assert_eq!(MAX_SHARDS, 256, "the field's order, pinned");
+        let valid = FecParams {
+            scheme_id: FEC_SCHEME_RS,
+            data_packets: 4,
+            repair_packets: 1,
+            group: 0,
+            group_count: 2,
+            group_index: 1,
+        };
+        let mut value = fec_value(&valid);
+        assert_eq!(decode_fec_extension(&value), Ok(valid));
+
+        // A frame with no groups has no packets to place.
+        value[10] = 0;
+        assert_eq!(
+            decode_fec_extension(&value),
+            Err(WireError::ZeroMediaField {
+                field: "fec group_count"
+            })
+        );
+
+        // The last legal index is count - 1.
+        value[10] = 2;
+        value[11] = 2;
+        assert_eq!(
+            decode_fec_extension(&value),
+            Err(WireError::FecGroupIndexPastCount { index: 2, count: 2 })
+        );
+        value[11] = 3;
+        assert_eq!(
+            decode_fec_extension(&value),
+            Err(WireError::FecGroupIndexPastCount { index: 3, count: 2 })
+        );
+
+        // 224 data + 32 repair is exactly the 256-shard field; one more
+        // repair packet is not addressable.
+        value[11] = 1;
+        value[2..4].copy_from_slice(&224u16.to_le_bytes());
+        value[4..6].copy_from_slice(&32u16.to_le_bytes());
+        assert!(
+            decode_fec_extension(&value).is_ok(),
+            "a full 256-shard group is legal"
+        );
+        value[4..6].copy_from_slice(&33u16.to_le_bytes());
+        assert_eq!(
+            decode_fec_extension(&value),
+            Err(WireError::FecGroupTooLarge {
+                data: 224,
+                repair: 33
+            })
+        );
+    }
+
+    #[test]
+    fn a_video_descriptor_refuses_a_group_that_names_no_group() {
+        let mut video = sample_video();
+        video.fec.group_count = 0;
+        let mut body = Vec::new();
+        assert_eq!(
+            encode_stream_descriptor(&mut body, &StreamDescriptor::Video(video)),
+            Err(WireError::ZeroMediaField {
+                field: "fec group_count"
+            })
+        );
+        assert!(body.is_empty(), "a refused descriptor appends nothing");
+
+        // From bytes: a descriptor FEC field whose index is past its count.
+        let mut forged = encoded_descriptor(&StreamDescriptor::Video(sample_video()));
+        let at = value_offset(&forged, TAG_VIDEO_FEC) + 11;
+        forged[at] = 1;
+        assert_eq!(
+            decode_stream_descriptor(&forged),
+            Err(WireError::FecGroupIndexPastCount { index: 1, count: 1 })
+        );
     }
 
     #[test]
@@ -1515,6 +1669,8 @@ mod tests {
                 data_packets: 3,
                 repair_packets: 1,
                 group: 2,
+                group_count: 1,
+                group_index: 0,
             },
         );
         put_tlv(&mut extensions, 0x8001, &[0xCC]);

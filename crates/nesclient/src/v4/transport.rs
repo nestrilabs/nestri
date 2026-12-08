@@ -794,6 +794,8 @@ mod tests {
                 data_packets: 1,
                 repair_packets: 0,
                 group: 0,
+                group_count: 1,
+                group_index: 0,
             },
         })
     }

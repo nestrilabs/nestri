@@ -411,6 +411,8 @@ const DESCRIPTOR_FEC: FecParams = FecParams {
     data_packets: 224,
     repair_packets: 32,
     group: 0,
+    group_count: 1,
+    group_index: 0,
 };
 
 /// The host's window catalog, clients and encode sessions.

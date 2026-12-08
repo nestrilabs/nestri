@@ -2628,6 +2628,8 @@ mod tests {
                 data_packets: 1,
                 repair_packets: 0,
                 group: 0,
+                group_count: 1,
+                group_index: 0,
             },
         })
     }
@@ -2888,6 +2890,8 @@ mod tests {
                 data_packets: 1,
                 repair_packets: 0,
                 group: 0,
+                group_count: 1,
+                group_index: 0,
             },
         });
         session_control(
@@ -3318,6 +3322,8 @@ mod tests {
                 data_packets: 2,
                 repair_packets: 1,
                 group: 1,
+                group_count: 1,
+                group_index: 0,
             },
         );
         assert!(

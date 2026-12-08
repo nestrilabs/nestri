@@ -1472,6 +1472,8 @@ mod tests {
                 data_packets: 16,
                 repair_packets: 0,
                 group: 0,
+                group_count: 1,
+                group_index: 0,
             },
         })
     }
@@ -1582,6 +1584,9 @@ mod tests {
             data_packets,
             repair_packets,
             group,
+            // These tests send one group per frame.
+            group_count: 1,
+            group_index: 0,
         }
     }
 
@@ -2005,6 +2010,8 @@ mod tests {
             data_packets: 4,
             repair_packets: 1,
             group: 7,
+            group_count: 2,
+            group_index: 1,
         };
         let mut extensions = Vec::new();
         encode_fec_extension(&mut extensions, &fec);
@@ -2060,6 +2067,8 @@ mod tests {
             data_packets: 2,
             repair_packets: 1,
             group: 3,
+            group_count: 1,
+            group_index: 0,
         };
         let mut extensions = Vec::new();
         encode_fec_extension(&mut extensions, &fec);
