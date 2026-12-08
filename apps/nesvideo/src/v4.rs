@@ -1142,10 +1142,20 @@ impl AssemblyOutput {
 }
 
 /// One FEC group's shard slots while its frame is in flight.
+///
+/// The group is allocated by the first packet naming its `group_index`, and
+/// from that packet it owns its own `K` and `R`. The host cuts a frame into
+/// groups of at most 224 data packets, so the last group of a 225-packet frame
+/// is legally `K = 1` after `K = 224`; only a packet that contradicts *this*
+/// group's own shape is malformed.
 struct FecGroup {
     /// The wire group id the first packet named. Every packet in this
     /// `(frame_seq, group_index)` slot must repeat it.
-    group: Option<u32>,
+    group: u32,
+    /// Data packets this group announced: packet index `0..data_packets`.
+    data_packets: u16,
+    /// Repair packets this group announced: packet index `K..K + R`.
+    repair_packets: u16,
     /// Data shard slots: packet index `0..K`.
     data: Vec<Option<Vec<u8>>>,
     /// Repair shard slots: packet index `K..K + R`.
@@ -1157,15 +1167,32 @@ struct FecGroup {
 }
 
 impl FecGroup {
-    fn new(data_packets: usize, repair_packets: usize) -> Self {
+    fn new(group: u32, data_packets: u16, repair_packets: u16) -> Self {
         Self {
-            group: None,
-            data: vec![None; data_packets],
-            repair: vec![None; repair_packets],
+            group,
+            data_packets,
+            repair_packets,
+            data: vec![None; usize::from(data_packets)],
+            repair: vec![None; usize::from(repair_packets)],
             received_data: 0,
             received_repair: 0,
             complete: false,
         }
+    }
+
+    /// Whether this packet's extension describes this group's shape.
+    ///
+    /// Only packets of the same `group_index` are compared: two groups of one
+    /// frame may legally differ in `K` and `R`.
+    fn agrees_with(&self, fec: &FecParams) -> bool {
+        self.group == fec.group
+            && self.data_packets == fec.data_packets
+            && self.repair_packets == fec.repair_packets
+    }
+
+    /// Data packets this group announced but never received on the wire.
+    fn missing_data(&self) -> u64 {
+        u64::from(self.data_packets).saturating_sub(self.received_data as u64)
     }
 
     /// Complete the group if its parity can fill the remaining data slots.
@@ -1174,11 +1201,11 @@ impl FecGroup {
     /// present is the normal completion and does no codec work; a group with
     /// missing data but no repair yet stays open, because the next arrival
     /// may be the repair that makes it recoverable.
-    fn finish(&mut self, data_packets: u16, repair_packets: u16) -> u64 {
+    fn finish(&mut self) -> u64 {
         if self.complete {
             return 0;
         }
-        let data = usize::from(data_packets);
+        let data = usize::from(self.data_packets);
         if self.received_data == data {
             self.complete = true;
             return 0;
@@ -1196,7 +1223,7 @@ impl FecGroup {
         // leaves every received packet exactly as it arrived.
         let mut shards: Vec<Option<Vec<u8>>> = self.data.clone();
         shards.extend(self.repair.iter().cloned());
-        match recover(&mut shards, data_packets, repair_packets) {
+        match recover(&mut shards, self.data_packets, self.repair_packets) {
             Ok(rebuilt) => {
                 for (slot, recovered) in self.data.iter_mut().zip(shards.into_iter().take(data)) {
                     *slot = recovered;
@@ -1210,21 +1237,20 @@ impl FecGroup {
 }
 
 /// One protected frame while its groups are still arriving.
+///
+/// Only `group_count` is frame-scoped. The host may shrink the last group of a
+/// split frame, so every group owns its `K` and `R` and is compared only with
+/// itself; the frame's data total is the sum of those per-group shapes.
 struct FecFrame {
     seq: u32,
     /// When the last accepted packet of this frame arrived. The deadline is
     /// measured from here, so a frame still streaming in never expires.
     last_packet: Instant,
-    /// The frame-wide shape every packet of this frame must agree with.
+    /// The frame-wide group count every packet of this frame must agree with.
     group_count: u8,
-    data_packets: u16,
-    repair_packets: u16,
-    groups: Vec<FecGroup>,
-    /// Data packets this frame announced: `group_count * data_packets`.
-    data_total: u64,
-    /// Data packets actually stored from the wire, duplicates excluded.
-    /// Recovered shards are not counted here: they are loss, not reception.
-    received_data: u64,
+    /// Groups by `group_index`; `None` until the first packet of that group
+    /// arrives and fixes its shape.
+    groups: Vec<Option<FecGroup>>,
     /// Every payload and repair byte held for this frame.
     bytes: usize,
     /// The assembled access unit once every group is complete.
@@ -1232,34 +1258,29 @@ struct FecFrame {
 }
 
 impl FecFrame {
-    fn new(seq: u32, fec: &FecParams, now: Instant) -> Self {
-        let data_packets = usize::from(fec.data_packets);
-        let repair_packets = usize::from(fec.repair_packets);
+    fn new(seq: u32, group_count: u8, now: Instant) -> Self {
         Self {
             seq,
             last_packet: now,
-            group_count: fec.group_count,
-            data_packets: fec.data_packets,
-            repair_packets: fec.repair_packets,
-            groups: (0..fec.group_count)
-                .map(|_| FecGroup::new(data_packets, repair_packets))
-                .collect(),
-            data_total: u64::from(fec.group_count) * u64::from(fec.data_packets),
-            received_data: 0,
+            group_count,
+            groups: (0..group_count).map(|_| None).collect(),
             bytes: 0,
             ready: None,
         }
     }
 
-    /// Whether this packet's extension describes the frame already opened.
-    fn agrees_with(&self, fec: &FecParams) -> bool {
+    /// Whether this packet belongs to the frame already opened.
+    ///
+    /// `group_count` is frame-wide; the packet's `K` and `R` are not, so they
+    /// are checked against the group it names in [`Self::push_protected`].
+    fn shares_frame(&self, fec: &FecParams) -> bool {
         self.group_count == fec.group_count
-            && self.data_packets == fec.data_packets
-            && self.repair_packets == fec.repair_packets
     }
 
     fn complete(&self) -> bool {
-        self.groups.iter().all(|group| group.complete)
+        self.groups
+            .iter()
+            .all(|group| group.as_ref().is_some_and(|group| group.complete))
     }
 
     /// Take the whole access unit, groups in `group_index` order.
@@ -1269,6 +1290,7 @@ impl FecFrame {
     fn take_unit(&mut self) -> Option<Vec<u8>> {
         let mut unit = Vec::with_capacity(self.bytes);
         for group in &mut self.groups {
+            let group = group.as_mut()?;
             for slot in &mut group.data {
                 unit.extend_from_slice(slot.take()?.as_slice());
             }
@@ -1280,8 +1302,14 @@ impl FecFrame {
     ///
     /// At completion this is exactly the number [`recover`] rebuilt; when the
     /// frame is abandoned it is every data packet the decoder will never see.
+    /// It sums each allocated group's own `K`; a group whose first packet
+    /// never arrived announced no shape, so its data cannot be counted.
     fn missing_data(&self) -> u64 {
-        self.data_total.saturating_sub(self.received_data)
+        self.groups
+            .iter()
+            .flatten()
+            .map(FecGroup::missing_data)
+            .sum()
     }
 
     fn expired(&self, now: Instant) -> bool {
@@ -1381,14 +1409,17 @@ fn abandon_frame(
 /// A protected frame carries a [`FEC_EXT_TAG`] extension and is buffered by
 /// `(frame_seq, group_index)`. Each group has `K` data slots and `R` repair
 /// slots; the header's `packet_index` is group-local, so a data packet lands at
-/// its index and a repair packet at `packet_index - K`. A group with every data
-/// packet completes directly. A group missing data with at least one repair
-/// present is passed to [`recover`], and only the recovered bare payloads fill
-/// the slots. A frame is delivered once every group is complete, groups in
-/// `group_index` order and packets in index order; a frame with an incomplete
-/// group and no packet for [`FEC_FRAME_DEADLINE`] is abandoned and never
-/// decoded. Every accepted packet restarts that deadline, so a slowly arriving
-/// keyframe is never cut off while it is still making progress.
+/// its index and a repair packet at `packet_index - K`. The host cuts a frame
+/// into groups of at most 224 data packets, so the last group may be smaller:
+/// `K` and `R` belong to the group, and only `group_count` is compared across
+/// the frame. A group with every data packet completes directly. A group
+/// missing data with at least one repair present is passed to [`recover`], and
+/// only the recovered bare payloads fill the slots. A frame is delivered once
+/// every group is complete, groups in `group_index` order and packets in index
+/// order; a frame with an incomplete group and no packet for
+/// [`FEC_FRAME_DEADLINE`] is abandoned and never decoded. Every accepted
+/// packet restarts that deadline, so a slowly arriving keyframe is never cut
+/// off while it is still making progress.
 ///
 /// Out-of-order delivery means a datagram from an older frame can arrive after
 /// a newer one has started. That late datagram is ignored: it must not reset
@@ -1669,17 +1700,19 @@ impl FrameAssembler {
                 {
                     abandon_frame(state, oldest, stream, &mut out);
                 }
-                state.fec_frames.push(FecFrame::new(seq, fec, now));
+                state
+                    .fec_frames
+                    .push(FecFrame::new(seq, fec.group_count, now));
                 note_newest(&mut state.newest_seq, seq);
                 state.fec_frames.len() - 1
             }
         };
 
-        // `data_packets`, `repair_packets` and `group_count` are frame-wide.
-        // A packet that disagrees proves the frame cannot be assembled from
-        // one shape, so the whole frame is dropped rather than mixing shards.
-        if !state.fec_frames[position].agrees_with(fec) {
-            abandon_frame(state, position, stream, &mut out);
+        // `group_count` is the only frame-wide shape: a packet that disagrees
+        // describes a different frame and cannot share these groups. It is
+        // malformed and dropped; the frame already assembling stays.
+        if !state.fec_frames[position].shares_frame(fec) {
+            out.malformed_packets = 1;
             return out;
         }
 
@@ -1695,16 +1728,25 @@ impl FrameAssembler {
                 return out;
             }
 
-            let group = &mut frame.groups[usize::from(fec.group_index)];
-            // The group id is an equality token for this slot. A packet that
-            // names another group cannot share its shards.
-            match group.group {
-                Some(expected) if expected != fec.group => {
-                    out.malformed_packets = 1;
-                    return out;
-                }
-                None => group.group = Some(fec.group),
-                _ => {}
+            // The first packet of this `group_index` allocates the group and
+            // fixes its `K` and `R`. A later packet of the same group that
+            // disagrees is malformed and dropped; another group of the same
+            // frame may carry a different shape.
+            let slot = usize::from(fec.group_index);
+            if frame.groups[slot].is_none() {
+                frame.groups[slot] = Some(FecGroup::new(
+                    fec.group,
+                    fec.data_packets,
+                    fec.repair_packets,
+                ));
+            }
+            let group = frame.groups[slot]
+                .as_mut()
+                .expect("the group was just allocated");
+            let data_packets = usize::from(group.data_packets);
+            if !group.agrees_with(fec) {
+                out.malformed_packets = 1;
+                return out;
             }
             let duplicate = if index < data_packets {
                 if group.data[index].is_some() {
@@ -1729,11 +1771,8 @@ impl FrameAssembler {
             // An accepted packet restarts the quiet-time deadline. A keyframe
             // still streaming in is never abandoned mid-arrival.
             frame.last_packet = now;
-            if index < data_packets {
-                frame.received_data += 1;
-            }
             frame.bytes += data.len();
-            out.repaired_packets += group.finish(frame.data_packets, frame.repair_packets);
+            out.repaired_packets += group.finish();
 
             if frame.complete() {
                 frame.ready = frame.take_unit();
@@ -2290,6 +2329,25 @@ impl Counters {
     }
 }
 
+/// Build the receiver report for one cadence tick, if there is anything to say.
+///
+/// The host's FEC controller measures loss from these samples, so they must
+/// leave the client once a second; this core owns no timer, so the run loop
+/// drives the cadence. `sample_seq` advances for every report that carries a
+/// sample, so a connection not yet assigned a stream spends no sequence
+/// number; a send that then fails leaves a gap the host's monotonic check
+/// accepts. Building a report does not reset the cumulative counters, so
+/// consecutive samples stay cumulative and the host subtracts them.
+fn receiver_report(session: &mut ClientSession, sample_seq: &mut u64) -> Option<ClientOutput> {
+    match session.report(*sample_seq) {
+        ClientOutput::Feedback(report) if report.samples.is_empty() => None,
+        output => {
+            *sample_seq += 1;
+            Some(output)
+        }
+    }
+}
+
 /// Forget everything keyed by the previous stream when a new subscription
 /// replaces the old one.
 fn reset_stream_state(
@@ -2659,6 +2717,9 @@ pub(crate) async fn run_session(
     // the status poll are independent: this one changes no decision, it only
     // reports the counters the session already keeps.
     let mut counters = Counters::default();
+    // The sequence on the receiver report the host measures loss from. The
+    // same one-second tick that logs also sends it.
+    let mut sample_seq: u64 = 0;
     let mut counters_tick = tokio::time::interval(Duration::from_secs(1));
     counters_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first tick completes immediately; consume it before waiting.
@@ -2716,6 +2777,18 @@ pub(crate) async fn run_session(
             }
             _ = counters_tick.tick() => {
                 counters.log(&client.session, &decode_counts, selected);
+                // The host's FEC controller applies repair from these samples;
+                // without a production sender it stays at R = 0. A send that
+                // fails is logged and skipped: a broken feedback path must not
+                // take the video path down with it.
+                if let Some(output) = receiver_report(&mut client.session, &mut sample_seq)
+                    && let Err(error) = client.send(vec![output]).await
+                {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "v4 receiver report could not be sent; continuing"
+                    );
+                }
             }
             idr = idr_rx.recv() => {
                 if idr.is_none() {
@@ -3285,7 +3358,9 @@ mod tests {
             .all(|state| state.in_flight.is_none() && state.fec_frames.is_empty())
     }
 
-    /// One group's parameters, all groups of a frame sharing the first four.
+    /// One group's parameters. `group_count` is frame-wide; `data_packets` and
+    /// `repair_packets` belong to this `group_index` alone and may differ from
+    /// another group of the same frame.
     fn fec_group(
         data_packets: u16,
         repair_packets: u16,
@@ -3914,6 +3989,52 @@ mod tests {
         );
     }
 
+    /// The production cadence emits one sample per assigned stream and spends a
+    /// sequence number only on a report it actually sends, so the host sees an
+    /// unbroken sequence and an unassigned connection reports nothing.
+    #[test]
+    fn the_report_cadence_emits_one_sample_per_stream_and_increments_seq() {
+        let mut session = ClientSession::new(test_profile());
+        let mut sample_seq = 0u64;
+        assert!(
+            receiver_report(&mut session, &mut sample_seq).is_none(),
+            "a session with no assigned stream has nothing to report"
+        );
+        assert_eq!(sample_seq, 0, "an unsent report spends no sequence number");
+
+        session_control(
+            &mut session,
+            ControlMessage::WindowOpened(catalog_window(V4_WINDOW, true)),
+        );
+        session.select(V4_WINDOW);
+        session_control(
+            &mut session,
+            ControlMessage::StreamAssigned {
+                window: V4_WINDOW,
+                stream: 7,
+                descriptor: video(CODEC_ID_H264),
+            },
+        );
+
+        let first = receiver_report(&mut session, &mut sample_seq).expect("a report is due");
+        match first {
+            ClientOutput::Feedback(report) => {
+                assert_eq!(report.sample_seq, 0);
+                assert_eq!(report.samples.len(), 1, "one sample per assigned stream");
+                assert_eq!(report.samples[0].stream_id, 7);
+            }
+            other => panic!("expected a report, got {other:?}"),
+        }
+        assert_eq!(sample_seq, 1);
+
+        let second = receiver_report(&mut session, &mut sample_seq).expect("the next tick reports");
+        match second {
+            ClientOutput::Feedback(report) => assert_eq!(report.sample_seq, 1),
+            other => panic!("expected a report, got {other:?}"),
+        }
+        assert_eq!(sample_seq, 2);
+    }
+
     /// A frame split across datagrams reaches the decoder as one access unit,
     /// in packet order, even when the pieces arrive out of order.
     #[test]
@@ -4147,34 +4268,118 @@ mod tests {
         }
     }
 
-    /// `data_packets`, `repair_packets` and `group_count` are frame-wide. A
-    /// packet that disagrees drops the whole frame instead of mixing shards.
+    /// A packet that disagrees with *its own group's* shape is malformed and
+    /// dropped: it fills no slot and does not take the frame down. The group
+    /// keeps the shape its first packet announced.
     #[test]
-    fn a_frame_whose_packets_disagree_about_its_shape_is_dropped() {
+    fn a_packet_that_disagrees_with_its_own_group_is_dropped_not_slotted() {
         let mut assembler = FrameAssembler::default();
         let now = Instant::now();
-        let two_groups = fec_group(2, 1, 7, 2, 0);
-        let one_group = fec_group(2, 1, 7, 1, 0);
+        let group = fec_group(2, 1, 7, 1, 0);
 
-        let out = push_fec(&mut assembler, &fec_packet(8, 0, &two_groups, b"a"), now);
+        let out = push_fec(&mut assembler, &fec_packet(8, 0, &group, b"a"), now);
         assert!(out.abandoned.is_empty());
-        let out = push_fec(&mut assembler, &fec_packet(8, 1, &one_group, b"b"), now);
+        assert_eq!(out.malformed_packets, 0);
+
+        // Same `group_index`, different K: a different shape cannot share the
+        // slots the first packet allocated.
+        let wider = fec_group(3, 1, 7, 1, 0);
+        let out = push_fec(&mut assembler, &fec_packet(8, 2, &wider, b"c"), now);
         assert_eq!(
-            out.abandoned,
-            vec![AbandonedFrame { stream: 7, seq: 8 }],
-            "the disagreement drops the frame, not just the packet"
+            out.malformed_packets, 1,
+            "the packet contradicts its group and is dropped"
         );
-        assert!(out.frames.is_empty());
-        assert!(no_frame_in_flight(&assembler));
+        assert!(
+            out.abandoned.is_empty(),
+            "only the packet is bad; the frame stays"
+        );
 
-        // A different K is the same disagreement, and the dropped frame stays
-        // dropped.
-        let mut mismatch = fec_group(2, 1, 7, 2, 0);
-        let out = push_fec(&mut assembler, &fec_packet(9, 0, &mismatch, b"a"), now);
+        // A packet naming another group id in the same slot is the same
+        // refusal.
+        let other_id = fec_group(2, 1, 9, 1, 0);
+        let out = push_fec(&mut assembler, &fec_packet(8, 1, &other_id, b"b"), now);
+        assert_eq!(out.malformed_packets, 1);
+
+        // `group_count` is frame-wide: a packet that disagrees describes a
+        // different frame and is dropped the same way.
+        let split = fec_group(2, 1, 7, 2, 0);
+        let out = push_fec(&mut assembler, &fec_packet(8, 1, &split, b"b"), now);
+        assert_eq!(out.malformed_packets, 1);
         assert!(out.abandoned.is_empty());
-        mismatch.data_packets = 3;
-        let out = push_fec(&mut assembler, &fec_packet(9, 2, &mismatch, b"c"), now);
-        assert_eq!(out.abandoned, vec![AbandonedFrame { stream: 7, seq: 9 }]);
+
+        // The frame still completes with its own shape and is delivered: the
+        // malformed packets left no marks.
+        let out = push_fec(&mut assembler, &fec_packet(8, 1, &group, b"b"), now);
+        assert!(out.abandoned.is_empty());
+        assert_eq!(
+            out.frames,
+            vec![AssembledFrame {
+                stream: 7,
+                seq: 8,
+                data: b"ab".to_vec(),
+            }]
+        );
+        assert!(no_frame_in_flight(&assembler));
+    }
+
+    /// The host's real split shape: a 225-data-packet frame is `K=224, R=23`
+    /// then `K=1, R=1`. The smaller last group may arrive first, and its K must
+    /// not become the frame's: both groups complete and join in `group_index`
+    /// order.
+    #[test]
+    fn a_frame_over_224_data_packets_completes_with_group_local_k_and_r() {
+        const GROUP0: usize = 224;
+        let group0 = (0..GROUP0)
+            .map(|index| vec![index as u8, (index >> 8) as u8, b'g', b'0'])
+            .collect::<Vec<_>>();
+        let group1 = vec![b'g', b'1'];
+        let fec0 = fec_group(GROUP0 as u16, 23, 33 * 256, 2, 0);
+        let fec1 = fec_group(1, 1, 33 * 256 + 1, 2, 1);
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+        let mut delivered = Vec::new();
+
+        // The small last group arrives first. Under a frame-wide K it would
+        // fix the frame at one data packet and abandon everything below.
+        let out = push_fec(&mut assembler, &fec_packet(33, 0, &fec1, &group1), now);
+        assert!(out.frames.is_empty());
+        assert!(out.abandoned.is_empty());
+        assert_eq!(out.malformed_packets, 0);
+
+        let mut expected = Vec::new();
+        for (index, payload) in group0.iter().enumerate() {
+            expected.extend_from_slice(payload);
+            let out = push_fec(
+                &mut assembler,
+                &fec_packet(33, index as u16, &fec0, payload),
+                now,
+            );
+            assert!(
+                out.abandoned.is_empty(),
+                "a 224-packet group is not a shape disagreement"
+            );
+            assert_eq!(
+                out.malformed_packets, 0,
+                "the smaller group does not shrink the larger one"
+            );
+            delivered.extend(out.frames);
+            assert_eq!(
+                delivered.is_empty(),
+                index + 1 < GROUP0,
+                "the frame is delivered only by its last data packet"
+            );
+        }
+        expected.extend_from_slice(&group1);
+
+        assert_eq!(
+            delivered,
+            vec![AssembledFrame {
+                stream: 7,
+                seq: 33,
+                data: expected,
+            }],
+            "all 225 data packets join in group then packet order"
+        );
         assert!(no_frame_in_flight(&assembler));
     }
 
@@ -4250,14 +4455,20 @@ mod tests {
 
     /// A hole is abandoned by the next datagram that arrives, not 100 ms later
     /// on the status tick. The complete frame behind it is delivered in the
-    /// same push, and the hole's missing data is counted.
+    /// same push, and the hole's missing data is counted from the group that
+    /// announced it.
     #[test]
     fn a_hole_expires_on_the_next_packet_without_the_status_tick() {
         let mut assembler = FrameAssembler::default();
         let now = Instant::now();
-        // Frame 5 promises two groups but only ever sends one.
-        let split = fec_group(1, 0, 7, 2, 0);
-        let out = push_fec(&mut assembler, &fec_packet(5, 0, &split, b"partial"), now);
+        // Frame 5 promises two groups. Its first group announces K=2 but only
+        // packet 0 arrives; its second group is complete.
+        let split0 = fec_group(2, 0, 7, 2, 0);
+        let split1 = fec_group(1, 0, 7, 2, 1);
+        let out = push_fec(&mut assembler, &fec_packet(5, 0, &split0, b"partial"), now);
+        assert!(out.frames.is_empty());
+        assert!(out.abandoned.is_empty());
+        let out = push_fec(&mut assembler, &fec_packet(5, 0, &split1, b"tail"), now);
         assert!(out.frames.is_empty());
         assert!(out.abandoned.is_empty());
 
