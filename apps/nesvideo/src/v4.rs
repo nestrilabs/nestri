@@ -37,7 +37,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use nesclient::NestriTicket;
@@ -47,9 +47,10 @@ use nesclient::v4::{
 use nesprotocol::v4::codec::{CODEC_ID_AV1, CODEC_ID_H264, CODEC_ID_H265, CODEC_ID_PYROWAVE};
 use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile, ControlMessage, WindowInfo};
 use nesprotocol::v4::errors::{CAPTURE_UNAVAILABLE, PROFILE_LOCKED};
+use nesprotocol::v4::fec::{FecParams, recover};
 use nesprotocol::v4::ids::{StreamId, WindowId};
 use nesprotocol::v4::input::{CONTROL_RELEASE_RELEASED, KeyAction, PointerKind};
-use nesprotocol::v4::media::{FEC_EXT_TAG, MediaHeader, StreamDescriptor};
+use nesprotocol::v4::media::{FEC_EXT_TAG, MediaHeader, StreamDescriptor, decode_fec_extension};
 use nesprotocol::v4::wire::{encode_envelope, find_tlv, read_tlvs};
 use nesrecon::VideoCodec;
 use tokio::sync::mpsc;
@@ -112,6 +113,23 @@ pub const V4_DEFAULT_BITRATE_KBPS: u32 = 10_000;
 /// so a hostile or broken peer can otherwise make one frame reserve tens of
 /// megabytes. A 4K keyframe is well under this.
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// How long a protected frame may wait for a missing group or packet.
+///
+/// A repair packet normally arrives within one frame interval, so a frame
+/// still incomplete after this long is not going to finish. The deadline is
+/// why an unrecoverable frame is abandoned without a retransmission and why
+/// the client's buffered protected frames stay bounded. It is not a FEC-rate
+/// control: no repair decision in this client consults a clock.
+const FEC_FRAME_DEADLINE: Duration = Duration::from_millis(100);
+
+/// The most protected frames buffered per stream.
+///
+/// A completed frame is held only until the frames ahead of it complete or
+/// expire, so a handful is enough for reordering. Beyond this the oldest
+/// frame is abandoned and counted, which keeps one stream from pinning memory
+/// when its peer keeps starting frames it never finishes.
+const FEC_MAX_PENDING_FRAMES: usize = 8;
 
 /// What the v4 path needs from the command line and the ticket.
 #[derive(Debug, Clone)]
@@ -1018,38 +1036,280 @@ fn notice_refusal(session: &mut ClientSession, selected: Option<WindowId>) -> Op
     apply_refusal(session, status, selected)
 }
 
-/// Whether a frame carries a FEC shape this 2A assembler cannot place.
+/// The FEC parameters a datagram's extension area carries.
 ///
-/// Without a FEC extension, `packet_count` is `K`: every packet is a data
-/// packet. With one, `packet_count` is `K + R` and indices `>= K` are repair
-/// packets, which this slot-by-index assembler cannot tell apart from data.
-/// 2A sends neither, so a frame shaped that way is dropped instead of being
-/// filled forever or concatenated with parity bytes. Plan 3's FEC reassembly
-/// replaces this.
-fn frame_is_fec_shaped(header: &MediaHeader, extensions: &[u8]) -> bool {
-    if header.is_repair() {
-        return true;
-    }
+/// `Absent` is an unprotected packet: the direct slot assembler handles it
+/// exactly as it did before FEC, byte for byte. `Malformed` means the area
+/// names the FEC tag but its value cannot describe a group; such a packet has
+/// no place in any frame and is counted rather than slotted.
+enum FecExtension {
+    Absent,
+    Malformed,
+    Present(FecParams),
+}
+
+/// Read the one [`FEC_EXT_TAG`] extension, if the area carries it.
+///
+/// The session has already validated the area as a TLV list and refused a FEC
+/// extension that disagrees with its header, so `Malformed` here only protects
+/// direct callers and a future reshape of that path. Any other extension tag
+/// leaves the packet unprotected: 2A's direct path carries those unchanged.
+fn fec_extension(extensions: &[u8]) -> FecExtension {
     if extensions.is_empty() {
-        return false;
+        return FecExtension::Absent;
     }
-    read_tlvs(extensions)
-        .ok()
-        .is_some_and(|tlvs| find_tlv(&tlvs, FEC_EXT_TAG).is_some())
+    let Ok(tlvs) = read_tlvs(extensions) else {
+        return FecExtension::Malformed;
+    };
+    let Some(value) = find_tlv(&tlvs, FEC_EXT_TAG) else {
+        return FecExtension::Absent;
+    };
+    match decode_fec_extension(value) {
+        Ok(fec) => FecExtension::Present(fec),
+        Err(_) => FecExtension::Malformed,
+    }
+}
+
+/// One frame the assembler hands to the decoder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssembledFrame {
+    /// The stream the frame's datagrams named.
+    pub stream: StreamId,
+    /// The frame this unit is, in wrapping order.
+    pub seq: u32,
+    /// The whole access unit, groups and packets in order.
+    pub data: Vec<u8>,
+}
+
+/// One frame that can never be delivered and must not be decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbandonedFrame {
+    /// The stream the frame was arriving on.
+    pub stream: StreamId,
+    /// The frame's sequence number.
+    pub seq: u32,
+}
+
+/// What one datagram, or one deadline sweep, produced.
+///
+/// `frames` are complete access units in `frame_seq` order, `abandoned` are
+/// frames whose deadline passed or whose shape contradicted itself,
+/// `repaired_packets` counts data packets rebuilt by [`recover`] and
+/// `malformed_packets` counts packets outside the group they claimed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AssemblyOutput {
+    /// Complete frames, oldest first.
+    pub frames: Vec<AssembledFrame>,
+    /// Frames that will never be delivered.
+    pub abandoned: Vec<AbandonedFrame>,
+    /// Data packets rebuilt by Reed-Solomon recovery.
+    pub repaired_packets: u64,
+    /// Packets that named an index outside their group or a broken extension.
+    pub malformed_packets: u64,
+}
+
+/// One FEC group's shard slots while its frame is in flight.
+struct FecGroup {
+    /// The wire group id the first packet named. Every packet in this
+    /// `(frame_seq, group_index)` slot must repeat it.
+    group: Option<u32>,
+    /// Data shard slots: packet index `0..K`.
+    data: Vec<Option<Vec<u8>>>,
+    /// Repair shard slots: packet index `K..K + R`.
+    repair: Vec<Option<Vec<u8>>>,
+    received_data: usize,
+    received_repair: usize,
+    /// Every data packet is present, either received or recovered.
+    complete: bool,
+}
+
+impl FecGroup {
+    fn new(data_packets: usize, repair_packets: usize) -> Self {
+        Self {
+            group: None,
+            data: vec![None; data_packets],
+            repair: vec![None; repair_packets],
+            received_data: 0,
+            received_repair: 0,
+            complete: false,
+        }
+    }
+
+    /// Complete the group if its parity can fill the remaining data slots.
+    ///
+    /// Returns the number of data packets recovered. Every data packet
+    /// present is the normal completion and does no codec work; a group with
+    /// missing data but no repair yet stays open, because the next arrival
+    /// may be the repair that makes it recoverable.
+    fn finish(&mut self, data_packets: u16, repair_packets: u16) -> u64 {
+        if self.complete {
+            return 0;
+        }
+        let data = usize::from(data_packets);
+        if self.received_data == data {
+            self.complete = true;
+            return 0;
+        }
+        if self.received_repair == 0 {
+            return 0;
+        }
+        let missing = data - self.received_data;
+        if missing > self.received_repair {
+            return 0;
+        }
+
+        // `recover` only mutates its caller's slots on success, and the
+        // caller's slots are this group's. Work on a copy so a refused group
+        // leaves every received packet exactly as it arrived.
+        let mut shards: Vec<Option<Vec<u8>>> = self.data.clone();
+        shards.extend(self.repair.iter().cloned());
+        match recover(&mut shards, data_packets, repair_packets) {
+            Ok(rebuilt) => {
+                for (slot, recovered) in self.data.iter_mut().zip(shards.into_iter().take(data)) {
+                    *slot = recovered;
+                }
+                self.complete = true;
+                rebuilt as u64
+            }
+            Err(_) => 0,
+        }
+    }
+}
+
+/// One protected frame while its groups are still arriving.
+struct FecFrame {
+    seq: u32,
+    created: Instant,
+    /// The frame-wide shape every packet of this frame must agree with.
+    group_count: u8,
+    data_packets: u16,
+    repair_packets: u16,
+    groups: Vec<FecGroup>,
+    /// Every payload and repair byte held for this frame.
+    bytes: usize,
+    /// The assembled access unit once every group is complete.
+    ready: Option<Vec<u8>>,
+}
+
+impl FecFrame {
+    fn new(seq: u32, fec: &FecParams, now: Instant) -> Self {
+        let data_packets = usize::from(fec.data_packets);
+        let repair_packets = usize::from(fec.repair_packets);
+        Self {
+            seq,
+            created: now,
+            group_count: fec.group_count,
+            data_packets: fec.data_packets,
+            repair_packets: fec.repair_packets,
+            groups: (0..fec.group_count)
+                .map(|_| FecGroup::new(data_packets, repair_packets))
+                .collect(),
+            bytes: 0,
+            ready: None,
+        }
+    }
+
+    /// Whether this packet's extension describes the frame already opened.
+    fn agrees_with(&self, fec: &FecParams) -> bool {
+        self.group_count == fec.group_count
+            && self.data_packets == fec.data_packets
+            && self.repair_packets == fec.repair_packets
+    }
+
+    fn complete(&self) -> bool {
+        self.groups.iter().all(|group| group.complete)
+    }
+
+    /// Take the whole access unit, groups in `group_index` order.
+    ///
+    /// `None` if any data slot is missing, which is why a caller only reaches
+    /// this with every group complete.
+    fn take_unit(&mut self) -> Option<Vec<u8>> {
+        let mut unit = Vec::with_capacity(self.bytes);
+        for group in &mut self.groups {
+            for slot in &mut group.data {
+                unit.extend_from_slice(slot.take()?.as_slice());
+            }
+        }
+        Some(unit)
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.created) >= FEC_FRAME_DEADLINE
+    }
+}
+
+/// The index of the oldest frame, in wrapping `frame_seq` order.
+fn oldest_frame(frames: &[FecFrame]) -> Option<usize> {
+    let mut oldest = 0;
+    for index in 1..frames.len() {
+        if is_newer(frames[oldest].seq, frames[index].seq) {
+            oldest = index;
+        }
+    }
+    (!frames.is_empty()).then_some(oldest)
+}
+
+/// Keep `newest` at the newest sequence accepted, in wrapping order.
+fn note_newest(newest: &mut Option<u32>, seq: u32) {
+    match *newest {
+        Some(current) if !is_newer(seq, current) => {}
+        _ => *newest = Some(seq),
+    }
+}
+
+/// Deliver complete frames from the front of the pending list, oldest first.
+///
+/// A frame that is complete but newer than an incomplete one waits: the
+/// decoder must see access units in `frame_seq` order, and delivering past a
+/// hole would show a picture whose references are missing. `last_delivered`
+/// makes a repeated delivery impossible.
+fn drain_ready(
+    frames: &mut Vec<FecFrame>,
+    last_delivered: &mut Option<u32>,
+    stream: StreamId,
+    out: &mut AssemblyOutput,
+) {
+    loop {
+        let Some(oldest) = oldest_frame(frames) else {
+            return;
+        };
+        if frames[oldest].ready.is_none() {
+            return;
+        }
+        let mut frame = frames.remove(oldest);
+        let data = frame.ready.take().expect("the oldest frame is ready");
+        *last_delivered = Some(frame.seq);
+        out.frames.push(AssembledFrame {
+            stream,
+            seq: frame.seq,
+            data,
+        });
+    }
 }
 
 /// Puts one frame's datagrams back together.
 ///
 /// The host cuts each encoded frame to the media MTU, so a keyframe is many
-/// datagrams and the decoder needs the access unit whole. One frame is in
-/// flight per stream; a newer `frame_seq` retires the older one, because a
-/// client that fell behind wants the freshest picture rather than a complete
-/// stale one.
+/// datagrams and the decoder needs the access unit whole. An unprotected
+/// frame takes exactly the old slot-by-index path: `packet_count` is `K`, every
+/// packet is data, and a newer `frame_seq` retires the older one.
+///
+/// A protected frame carries a [`FEC_EXT_TAG`] extension and is buffered by
+/// `(frame_seq, group_index)`. Each group has `K` data slots and `R` repair
+/// slots; the header's `packet_index` is group-local, so a data packet lands at
+/// its index and a repair packet at `packet_index - K`. A group with every data
+/// packet completes directly. A group missing data with at least one repair
+/// present is passed to [`recover`], and only the recovered bare payloads fill
+/// the slots. A frame is delivered once every group is complete, groups in
+/// `group_index` order and packets in index order; a frame that still has an
+/// incomplete group after [`FEC_FRAME_DEADLINE`] is abandoned and never
+/// decoded.
 ///
 /// Out-of-order delivery means a datagram from an older frame can arrive after
 /// a newer one has started. That late datagram is ignored: it must not reset
 /// the newer frame's slots or deliver a picture the client has moved past. The
-/// newest accepted sequence and the last delivered unit are tracked per stream
+/// last delivered unit and the newest accepted sequence are tracked per stream
 /// with a wrapping comparison, so duplicates of a delivered frame are dropped
 /// rather than sent to the decoder twice.
 ///
@@ -1064,13 +1324,21 @@ pub struct FrameAssembler {
 
 #[derive(Default)]
 struct StreamAssembly {
-    /// The frame currently collecting packets, if any.
+    /// The unprotected frame currently collecting packets, if any.
     in_flight: Option<PartialFrame>,
-    /// The newest `frame_seq` accepted for this stream.
+    /// The newest `frame_seq` accepted for this stream, protected or not.
     newest_seq: Option<u32>,
     /// The last `frame_seq` handed to the decoder. Anything at or behind this
     /// is a duplicate and is dropped.
     last_delivered: Option<u32>,
+    /// Protected frames still awaiting groups or packets.
+    fec_frames: Vec<FecFrame>,
+    /// The newest protected frame abandoned without delivery.
+    ///
+    /// A late packet for a frame dropped at its deadline or for a shape
+    /// disagreement must not open a second copy of it: only the packets that
+    /// are still buffered could complete it, and they are gone.
+    fec_abandoned: Option<u32>,
 }
 
 struct PartialFrame {
@@ -1081,38 +1349,16 @@ struct PartialFrame {
 }
 
 impl FrameAssembler {
-    /// Abandon whatever frame is being assembled for `stream`.
-    ///
-    /// Used when 2A cannot place a frame (a repair packet or an FEC-shaped
-    /// header): the slots would otherwise wait for packets that will never
-    /// arrive, and a later packet of the same frame would look like progress.
-    fn discard(&mut self, stream: StreamId) {
-        if let Some(state) = self.streams.get_mut(&stream) {
-            state.in_flight = None;
-        }
-    }
-
     /// Add one datagram, returning the whole frame when it is complete.
+    ///
+    /// This is the unprotected path, unchanged: no FEC extension, every packet
+    /// a data packet, `packet_count` slots. A caller with an extension area
+    /// calls [`Self::push_datagram`].
     pub fn push(&mut self, header: &MediaHeader, data: &[u8]) -> Option<Vec<u8>> {
         let seq = header.frame_seq;
         let index = usize::from(header.packet_index);
         let count = usize::from(header.packet_count);
         let state = self.streams.entry(header.stream_id).or_default();
-
-        // 2A guard. The host sends no FEC: every packet is a data packet and
-        // `packet_count` is K, not K+R. A repair packet is therefore not a
-        // piece of an access unit — concatenating it would corrupt the picture
-        // — and a FEC-shaped frame is dropped rather than filling K slots
-        // forever. Plan 3's FEC reassembly replaces this guard.
-        if header.is_repair() {
-            tracing::warn!(
-                stream = header.stream_id,
-                seq,
-                "v4: repair packet in a 2A stream; dropping the frame"
-            );
-            state.in_flight = None;
-            return None;
-        }
 
         // A duplicate of a unit already shown, or a datagram from an older
         // frame, is not progress. `<= last_delivered` in wrapping order.
@@ -1175,6 +1421,261 @@ impl FrameAssembler {
             unit.extend_from_slice(&packet?);
         }
         Some(unit)
+    }
+
+    /// Add one datagram, protected or not, at a caller-supplied time.
+    ///
+    /// An unprotected datagram takes [`Self::push`] exactly. A protected one is
+    /// slotted into its `(frame_seq, group_index)` group and may complete a
+    /// frame; `now` starts that frame's deadline and is the only clock the
+    /// protected path reads.
+    pub fn push_datagram(
+        &mut self,
+        header: &MediaHeader,
+        extensions: &[u8],
+        data: &[u8],
+        now: Instant,
+    ) -> AssemblyOutput {
+        match fec_extension(extensions) {
+            FecExtension::Absent if !header.is_repair() => self.push_unprotected(header, data),
+            FecExtension::Absent | FecExtension::Malformed => AssemblyOutput {
+                malformed_packets: 1,
+                ..AssemblyOutput::default()
+            },
+            FecExtension::Present(fec) => self.push_protected(header, &fec, data, now),
+        }
+    }
+
+    /// Abandon protected frames whose deadline has passed.
+    ///
+    /// Complete frames are still delivered: a frame held behind an incomplete
+    /// older one is not lost when that older frame expires. Callers should
+    /// sweep at least once per [`FEC_FRAME_DEADLINE`] so a stream that stopped
+    /// sending does not keep its buffered frames forever.
+    pub fn expire(&mut self, now: Instant) -> AssemblyOutput {
+        let mut out = AssemblyOutput::default();
+        for (&stream, state) in self.streams.iter_mut() {
+            let mut index = 0;
+            while index < state.fec_frames.len() {
+                let frame = &state.fec_frames[index];
+                if frame.ready.is_none() && frame.expired(now) {
+                    let abandoned = state.fec_frames.remove(index);
+                    note_newest(&mut state.fec_abandoned, abandoned.seq);
+                    out.abandoned.push(AbandonedFrame {
+                        stream,
+                        seq: abandoned.seq,
+                    });
+                } else {
+                    index += 1;
+                }
+            }
+            drain_ready(
+                &mut state.fec_frames,
+                &mut state.last_delivered,
+                stream,
+                &mut out,
+            );
+        }
+        out
+    }
+
+    /// The direct unprotected path, plus the ordering it imposes on FEC.
+    fn push_unprotected(&mut self, header: &MediaHeader, data: &[u8]) -> AssemblyOutput {
+        let mut out = AssemblyOutput::default();
+        let stream = header.stream_id;
+        let seq = header.frame_seq;
+
+        // Protected frames that are complete and at the front of the stream
+        // belong before this frame, whichever shape this one has. Deliver them
+        // first so a switch from protected to unprotected does not discard a
+        // picture that was already whole.
+        if let Some(state) = self.streams.get_mut(&stream) {
+            drain_ready(
+                &mut state.fec_frames,
+                &mut state.last_delivered,
+                stream,
+                &mut out,
+            );
+        }
+
+        let Some(unit) = self.push(header, data) else {
+            return out;
+        };
+        out.frames.push(AssembledFrame {
+            stream,
+            seq,
+            data: unit,
+        });
+
+        // A protected frame at or behind an unprotected one that has just been
+        // delivered can never be delivered itself: the decoder has moved past
+        // it. Drop it now rather than waiting for its deadline.
+        if let Some(state) = self.streams.get_mut(&stream) {
+            let mut index = 0;
+            while index < state.fec_frames.len() {
+                if is_newer(state.fec_frames[index].seq, seq) {
+                    index += 1;
+                } else {
+                    let abandoned = state.fec_frames.remove(index);
+                    out.abandoned.push(AbandonedFrame {
+                        stream,
+                        seq: abandoned.seq,
+                    });
+                }
+            }
+            drain_ready(
+                &mut state.fec_frames,
+                &mut state.last_delivered,
+                stream,
+                &mut out,
+            );
+        }
+        out
+    }
+
+    /// Slot one protected packet into its group and complete what it finishes.
+    fn push_protected(
+        &mut self,
+        header: &MediaHeader,
+        fec: &FecParams,
+        data: &[u8],
+        now: Instant,
+    ) -> AssemblyOutput {
+        let mut out = AssemblyOutput::default();
+        let stream = header.stream_id;
+        let seq = header.frame_seq;
+        let data_packets = usize::from(fec.data_packets);
+        let repair_packets = usize::from(fec.repair_packets);
+        let group_packets = data_packets + repair_packets;
+        let index = usize::from(header.packet_index);
+
+        // The header and extension must describe one group, and the packet
+        // must fall inside it. The session already refused the first case; a
+        // direct caller gets the same refusal here.
+        if usize::from(header.packet_count) != group_packets
+            || fec.group_index >= fec.group_count
+            || index >= group_packets
+        {
+            out.malformed_packets = 1;
+            return out;
+        }
+
+        let state = self.streams.entry(stream).or_default();
+        // A packet from a frame already shown is a duplicate, not a new frame.
+        if let Some(delivered) = state.last_delivered
+            && !is_newer(seq, delivered)
+        {
+            return out;
+        }
+        // Nor may a packet resurrect a frame this assembler already gave up
+        // on: its buffered groups are gone, so it could never be delivered.
+        if let Some(abandoned) = state.fec_abandoned
+            && !is_newer(seq, abandoned)
+        {
+            return out;
+        }
+
+        let position = match state.fec_frames.iter().position(|frame| frame.seq == seq) {
+            Some(position) => position,
+            None => {
+                // A frame older than one already started has been retired.
+                if let Some(newest) = state.newest_seq
+                    && is_newer(newest, seq)
+                {
+                    return out;
+                }
+                if state.fec_frames.len() >= FEC_MAX_PENDING_FRAMES
+                    && let Some(oldest) = oldest_frame(&state.fec_frames)
+                {
+                    let abandoned = state.fec_frames.remove(oldest);
+                    note_newest(&mut state.fec_abandoned, abandoned.seq);
+                    out.abandoned.push(AbandonedFrame {
+                        stream,
+                        seq: abandoned.seq,
+                    });
+                }
+                state.fec_frames.push(FecFrame::new(seq, fec, now));
+                note_newest(&mut state.newest_seq, seq);
+                state.fec_frames.len() - 1
+            }
+        };
+
+        // `data_packets`, `repair_packets` and `group_count` are frame-wide.
+        // A packet that disagrees proves the frame cannot be assembled from
+        // one shape, so the whole frame is dropped rather than mixing shards.
+        if !state.fec_frames[position].agrees_with(fec) {
+            let abandoned = state.fec_frames.remove(position);
+            note_newest(&mut state.fec_abandoned, abandoned.seq);
+            out.abandoned.push(AbandonedFrame {
+                stream,
+                seq: abandoned.seq,
+            });
+            return out;
+        }
+
+        {
+            let frame = &mut state.fec_frames[position];
+            // A complete frame waiting for an older one is closed to new
+            // shards: its data slots were taken into the unit.
+            if frame.ready.is_some() {
+                return out;
+            }
+            if frame.bytes + data.len() > MAX_FRAME_BYTES {
+                let abandoned = state.fec_frames.remove(position);
+                note_newest(&mut state.fec_abandoned, abandoned.seq);
+                out.abandoned.push(AbandonedFrame {
+                    stream,
+                    seq: abandoned.seq,
+                });
+                return out;
+            }
+
+            let group = &mut frame.groups[usize::from(fec.group_index)];
+            // The group id is an equality token for this slot. A packet that
+            // names another group cannot share its shards.
+            match group.group {
+                Some(expected) if expected != fec.group => {
+                    out.malformed_packets = 1;
+                    return out;
+                }
+                None => group.group = Some(fec.group),
+                _ => {}
+            }
+            let duplicate = if index < data_packets {
+                if group.data[index].is_some() {
+                    true
+                } else {
+                    group.data[index] = Some(data.to_vec());
+                    group.received_data += 1;
+                    false
+                }
+            } else if group.repair[index - data_packets].is_some() {
+                true
+            } else {
+                group.repair[index - data_packets] = Some(data.to_vec());
+                group.received_repair += 1;
+                false
+            };
+            // Duplicates are ignored: the slot already holds the bytes, and
+            // counting them again would make one packet look like two.
+            if duplicate {
+                return out;
+            }
+            frame.bytes += data.len();
+            out.repaired_packets += group.finish(frame.data_packets, frame.repair_packets);
+
+            if frame.complete() {
+                frame.ready = frame.take_unit();
+            }
+        }
+
+        drain_ready(
+            &mut state.fec_frames,
+            &mut state.last_delivered,
+            stream,
+            &mut out,
+        );
+        out
     }
 }
 
@@ -1639,11 +2140,15 @@ struct Counters {
     /// Totals this loop owns: units handed to the decoder, and the ones it lost.
     submitted: u64,
     refused: u64,
-    fec_shaped: u64,
+    /// Packets dropped for an index outside their group or a broken FEC
+    /// extension. Recovery itself is counted in the session, so the delivered
+    /// and unrecoverable totals come from the stream state.
+    fec_malformed: u64,
     /// The values already reported, for the deltas of the loop-owned totals.
     reported_submitted: u64,
     reported_refused: u64,
-    reported_fec: u64,
+    reported_fec_malformed: u64,
+    reported_unrecoverable: u64,
 }
 
 impl Counters {
@@ -1663,9 +2168,16 @@ impl Counters {
         let stream = selected
             .and_then(|window| session.subscription(window))
             .and_then(|subscription| subscription.stream);
-        let (datagrams, bytes, frames) = stream
+        let (datagrams, bytes, frames, unrecoverable) = stream
             .and_then(|stream| session.stream(stream))
-            .map(|state| (state.datagrams, state.bytes, state.frames))
+            .map(|state| {
+                (
+                    state.datagrams,
+                    state.bytes,
+                    state.frames,
+                    state.unrecoverable_frames,
+                )
+            })
             .unwrap_or_default();
         let ignored = session.ignored_media_datagrams();
 
@@ -1681,7 +2193,10 @@ impl Counters {
             decoder_overwritten = overwritten.saturating_sub(self.overwritten),
             decoder_discarded = discarded.saturating_sub(self.discarded),
             decoder_channel_full = self.refused.saturating_sub(self.reported_refused),
-            fec_shaped_dropped = self.fec_shaped.saturating_sub(self.reported_fec),
+            fec_unrecoverable = unrecoverable.saturating_sub(self.reported_unrecoverable),
+            fec_malformed = self
+                .fec_malformed
+                .saturating_sub(self.reported_fec_malformed),
             ignored_datagrams = ignored.saturating_sub(self.ignored),
             frames_total = frames,
             datagrams_total = datagrams,
@@ -1699,7 +2214,8 @@ impl Counters {
         self.discarded = discarded;
         self.reported_submitted = self.submitted;
         self.reported_refused = self.refused;
-        self.reported_fec = self.fec_shaped;
+        self.reported_fec_malformed = self.fec_malformed;
+        self.reported_unrecoverable = unrecoverable;
     }
 }
 
@@ -1708,13 +2224,53 @@ impl Counters {
 fn reset_stream_state(
     assembler: &mut FrameAssembler,
     announced_stream: &mut Option<StreamId>,
-    fec_shaped_streams: &mut HashSet<StreamId>,
     skipped_streams: &mut HashSet<StreamId>,
 ) {
     *assembler = FrameAssembler::default();
     *announced_stream = None;
-    fec_shaped_streams.clear();
     skipped_streams.clear();
+}
+
+/// Hand assembled access units to the decoder.
+///
+/// Every abandoned frame is counted against its stream before anything is
+/// delivered, so the report sees it even on the run that ends. `known_codec`
+/// is the codec resolved for the datagram's stream; a deadline sweep passes
+/// `None` and resolves it from the session. Returns the terminal reason when
+/// the decoder channel has closed.
+fn deliver_assembled(
+    session: &mut ClientSession,
+    counters: &mut Counters,
+    encoded_tx: &mpsc::Sender<(Vec<u8>, VideoCodec)>,
+    output: AssemblyOutput,
+    known_codec: Option<VideoCodec>,
+) -> Result<(), String> {
+    for abandoned in &output.abandoned {
+        session.note_unrecoverable_frame(abandoned.stream);
+    }
+    counters.fec_malformed += output.malformed_packets;
+    for frame in output.frames {
+        let codec = known_codec.or_else(|| {
+            session
+                .stream(frame.stream)
+                .and_then(|state| codec_of_descriptor(&state.descriptor))
+        });
+        let Some(codec) = codec else {
+            // The stream's codec is skipped for the whole session; its
+            // frames were never going to decode.
+            continue;
+        };
+        match encoded_tx.try_send((frame.data, codec)) {
+            Ok(()) => counters.submitted += 1,
+            // Newest-wins: a full channel means the decoder is behind, and
+            // the next frame is fresher.
+            Err(mpsc::error::TrySendError::Full(_)) => counters.refused += 1,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err("the v4 decoder is gone".to_owned());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Re-subscribe a window at the picture size its catalog entry names.
@@ -2016,8 +2572,10 @@ pub(crate) async fn run_session(
     }
 
     // A refusal is consumed once by `notice_refusal`; a later poll with no new
-    // refusal does nothing. The tick changes no rate, FEC or profile decision;
-    // it only observes the session's own next status.
+    // refusal does nothing. The tick changes no FEC rate or profile decision;
+    // besides observing the session's own next status it sweeps protected
+    // frames past their reassembly deadline, which is a bound rather than an
+    // adaptation.
     let mut status_tick = tokio::time::interval(Duration::from_millis(100));
     status_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The first tick completes immediately; consume it before waiting.
@@ -2043,7 +2601,6 @@ pub(crate) async fn run_session(
     // assignment is still inside the same failure episode.
     let mut assigned = false;
     // Warn once per stream, not once per datagram.
-    let mut fec_shaped_streams: HashSet<StreamId> = HashSet::new();
     let mut skipped_streams: HashSet<StreamId> = HashSet::new();
 
     let end = 'session: loop {
@@ -2067,6 +2624,20 @@ pub(crate) async fn run_session(
                     break 'session SessionEnd::Terminal {
                         reason: format!("the v4 host refused the window: {message}"),
                     };
+                }
+                // Protected frames that are still incomplete after the
+                // deadline can never be decoded. Sweep here as well as on
+                // arrival so a stream that stopped sending does not keep its
+                // buffer, and deliver any complete frame the sweep unblocks.
+                let output = assembler.expire(Instant::now());
+                if let Err(reason) = deliver_assembled(
+                    &mut client.session,
+                    &mut counters,
+                    &encoded_tx,
+                    output,
+                    None,
+                ) {
+                    break 'session SessionEnd::Terminal { reason };
                 }
             }
             _ = counters_tick.tick() => {
@@ -2157,23 +2728,6 @@ pub(crate) async fn run_session(
                 }
                 match event {
                     Ok(V4Event::Frame { stream, header, data, extensions, .. }) => {
-                        // 2A has no repair packets and no FEC extension. A
-                        // frame shaped that way cannot be slotted by index
-                        // alone; drop it rather than fill slots that will
-                        // never arrive or concatenate parity into the unit.
-                        if frame_is_fec_shaped(&header, &extensions) {
-                            if fec_shaped_streams.insert(stream) {
-                                tracing::warn!(
-                                    stream,
-                                    seq = header.frame_seq,
-                                    "v4: frame carries repair/FEC metadata; 2A cannot \
-                                     place it, dropping the frame"
-                                );
-                            }
-                            counters.fec_shaped += 1;
-                            assembler.discard(stream);
-                            continue 'session;
-                        }
                         let descriptor = client
                             .session
                             .stream(stream)
@@ -2206,18 +2760,21 @@ pub(crate) async fn run_session(
                                 "v4 stream assigned"
                             );
                         }
-                        if let Some(unit) = assembler.push(&header, &data) {
-                            match encoded_tx.try_send((unit, codec)) {
-                                Ok(()) => counters.submitted += 1,
-                                // Newest-wins: a full channel means the decoder
-                                // is behind, and the next frame is fresher.
-                                Err(mpsc::error::TrySendError::Full(_)) => counters.refused += 1,
-                                Err(mpsc::error::TrySendError::Closed(_)) => {
-                                    break 'session SessionEnd::Terminal {
-                                        reason: "the v4 decoder is gone".to_owned(),
-                                    };
-                                }
-                            }
+                        let output =
+                            assembler.push_datagram(&header, &extensions, &data, Instant::now());
+                        if output.repaired_packets > 0 {
+                            let _ = client
+                                .session
+                                .note_repaired_packets(stream, output.repaired_packets);
+                        }
+                        if let Err(reason) = deliver_assembled(
+                            &mut client.session,
+                            &mut counters,
+                            &encoded_tx,
+                            output,
+                            Some(codec),
+                        ) {
+                            break 'session SessionEnd::Terminal { reason };
                         }
                     }
                     Ok(V4Event::Catalog(message)) => match message {
@@ -2265,7 +2822,6 @@ pub(crate) async fn run_session(
                                         reset_stream_state(
                                             &mut assembler,
                                             &mut announced_stream,
-                                            &mut fec_shaped_streams,
                                             &mut skipped_streams,
                                         );
                                     }
@@ -2350,7 +2906,6 @@ pub(crate) async fn run_session(
                                     reset_stream_state(
                                         &mut assembler,
                                         &mut announced_stream,
-                                        &mut fec_shaped_streams,
                                         &mut skipped_streams,
                                     );
                                 }
@@ -2393,7 +2948,6 @@ pub(crate) async fn run_session(
                                     reset_stream_state(
                                         &mut assembler,
                                         &mut announced_stream,
-                                        &mut fec_shaped_streams,
                                         &mut skipped_streams,
                                     );
                                 }
@@ -2435,7 +2989,6 @@ pub(crate) async fn run_session(
                                     reset_stream_state(
                                         &mut assembler,
                                         &mut announced_stream,
-                                        &mut fec_shaped_streams,
                                         &mut skipped_streams,
                                     );
                                 }
@@ -2608,8 +3161,10 @@ async fn drive_session(
 mod tests {
     use super::*;
     use nesprotocol::v4::codec::{CODEC_ID_AV1, CODEC_ID_H264, CODEC_ID_H265, CODEC_ID_PYROWAVE};
-    use nesprotocol::v4::fec::{FEC_SCHEME_RS, FecParams};
-    use nesprotocol::v4::media::{StreamDescriptor, VideoStreamDescriptor, encode_fec_extension};
+    use nesprotocol::v4::fec::{FEC_SCHEME_RS, FecParams, encode_repair};
+    use nesprotocol::v4::media::{
+        FLAG_FEC_REPAIR, StreamDescriptor, VideoStreamDescriptor, encode_fec_extension,
+    };
 
     fn video(codec_id: u16) -> StreamDescriptor {
         StreamDescriptor::Video(VideoStreamDescriptor {
@@ -2653,7 +3208,49 @@ mod tests {
         assembler
             .streams
             .values()
-            .all(|state| state.in_flight.is_none())
+            .all(|state| state.in_flight.is_none() && state.fec_frames.is_empty())
+    }
+
+    /// One group's parameters, all groups of a frame sharing the first four.
+    fn fec_group(
+        data_packets: u16,
+        repair_packets: u16,
+        group: u32,
+        group_count: u8,
+        group_index: u8,
+    ) -> FecParams {
+        FecParams {
+            scheme_id: FEC_SCHEME_RS,
+            data_packets,
+            repair_packets,
+            group,
+            group_count,
+            group_index,
+        }
+    }
+
+    /// One datagram of a protected frame: header, FEC extension, payload.
+    fn fec_packet(
+        seq: u32,
+        index: u16,
+        fec: &FecParams,
+        data: &[u8],
+    ) -> (MediaHeader, Vec<u8>, Vec<u8>) {
+        let mut header = header(seq, index, fec.data_packets + fec.repair_packets);
+        if index >= fec.data_packets {
+            header.flags = FLAG_FEC_REPAIR;
+        }
+        let mut extensions = Vec::new();
+        encode_fec_extension(&mut extensions, fec);
+        (header, extensions, data.to_vec())
+    }
+
+    fn push_fec(
+        assembler: &mut FrameAssembler,
+        packet: &(MediaHeader, Vec<u8>, Vec<u8>),
+        now: Instant,
+    ) -> AssemblyOutput {
+        assembler.push_datagram(&packet.0, &packet.1, &packet.2, now)
     }
 
     fn catalog_window_at(id: WindowId, primary: bool, width: u32, height: u32) -> WindowInfo {
@@ -3295,42 +3892,325 @@ mod tests {
         assert!(no_frame_in_flight(&assembler));
     }
 
-    /// 2A has no repair packets. A repair packet is not a piece of an access
-    /// unit, so it abandons the frame rather than being concatenated into it.
+    /// An unprotected frame takes the direct path unchanged: slots by packet
+    /// index, one byte-identical unit, no FEC state.
     #[test]
-    fn a_repair_packet_is_refused_rather_than_assembled() {
+    fn an_unprotected_datagram_is_byte_identical_to_the_direct_path() {
         let mut assembler = FrameAssembler::default();
-        assert_eq!(assembler.push(&header(1, 0, 2), b"a"), None);
-        let mut repair = header(1, 1, 2);
-        repair.flags = nesprotocol::v4::media::FLAG_FEC_REPAIR;
-        assert_eq!(assembler.push(&repair, b"parity"), None);
+        let now = Instant::now();
+        let out = assembler.push_datagram(&header(1, 0, 3), &[], b"abc", now);
+        assert!(out.frames.is_empty());
+        let out = assembler.push_datagram(&header(1, 2, 3), &[], b"ghi", now);
+        assert!(out.frames.is_empty());
+        let out = assembler.push_datagram(&header(1, 1, 3), &[], b"def", now);
+        assert_eq!(
+            out.frames,
+            vec![AssembledFrame {
+                stream: 7,
+                seq: 1,
+                data: b"abcdefghi".to_vec(),
+            }]
+        );
+        assert!(out.abandoned.is_empty());
+        assert_eq!(out.repaired_packets, 0);
+        assert!(no_frame_in_flight(&assembler));
+    }
+
+    /// One lost data packet in one group is rebuilt from its repair packet,
+    /// and the group's data arrive in packet order, not arrival order.
+    #[test]
+    fn a_lost_data_packet_is_recovered_from_one_group() {
+        let data = vec![b"alpha".to_vec(), b"beta".to_vec(), b"gamma".to_vec()];
+        let repairs = encode_repair(&data, 1).expect("encode_repair");
+        let fec = fec_group(3, 1, 7, 1, 0);
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+
+        // p0 and p1 are lost until the repair arrives; p2 and the repair alone
+        // cannot fill two holes.
+        for (index, payload) in [(2u16, data[2].as_slice()), (3u16, repairs[0].as_slice())] {
+            let out = push_fec(&mut assembler, &fec_packet(1, index, &fec, payload), now);
+            assert!(out.frames.is_empty());
+            assert!(out.abandoned.is_empty());
+        }
+        // p0 closes one hole and pair with the repair rebuilds p1.
+        let out = push_fec(
+            &mut assembler,
+            &fec_packet(1, 0, &fec, data[0].as_slice()),
+            now,
+        );
+        assert_eq!(out.repaired_packets, 1);
+        assert!(out.abandoned.is_empty());
+        assert_eq!(
+            out.frames,
+            vec![AssembledFrame {
+                stream: 7,
+                seq: 1,
+                data: b"alphabetagamma".to_vec(),
+            }],
+            "the recovered bare payloads join in packet order"
+        );
+        assert!(no_frame_in_flight(&assembler));
+    }
+
+    /// Two groups each lose one data packet. Recovery is per group, and the
+    /// completed frame joins groups in `group_index` order even though group 1
+    /// arrived first.
+    #[test]
+    fn a_split_frame_recovers_each_group_and_joins_them_in_order() {
+        let group0 = vec![b"g0p0".to_vec(), b"g0p1".to_vec()];
+        let group1 = vec![b"g1p0".to_vec(), b"g1p1".to_vec()];
+        let repairs0 = encode_repair(&group0, 1).expect("group 0 repair");
+        let repairs1 = encode_repair(&group1, 1).expect("group 1 repair");
+        let fec0 = fec_group(2, 1, 7, 2, 0);
+        let fec1 = fec_group(2, 1, 7, 2, 1);
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+        let mut repaired = 0u64;
+
+        // Group 1 first: p0 plus its repair recovers p1. Group 0 then p1 plus
+        // its repair recovers p0.
+        for packet in [
+            fec_packet(4, 0, &fec1, group1[0].as_slice()),
+            fec_packet(4, 2, &fec1, repairs1[0].as_slice()),
+            fec_packet(4, 1, &fec0, group0[1].as_slice()),
+        ] {
+            let out = push_fec(&mut assembler, &packet, now);
+            repaired += out.repaired_packets;
+            assert!(out.frames.is_empty(), "a group is still incomplete");
+            assert!(out.abandoned.is_empty());
+        }
+        let out = push_fec(
+            &mut assembler,
+            &fec_packet(4, 2, &fec0, repairs0[0].as_slice()),
+            now,
+        );
+        repaired += out.repaired_packets;
+        assert_eq!(repaired, 2, "one packet per group was rebuilt");
+        assert_eq!(
+            out.frames,
+            vec![AssembledFrame {
+                stream: 7,
+                seq: 4,
+                data: b"g0p0g0p1g1p0g1p1".to_vec(),
+            }],
+            "groups join by group_index, packets by index"
+        );
+        assert!(no_frame_in_flight(&assembler));
+    }
+
+    /// A frame whose second group never arrives is abandoned at its deadline
+    /// and never delivered from its first group alone.
+    #[test]
+    fn a_frame_with_a_lost_group_is_abandoned_and_never_delivered() {
+        let group0 = vec![b"a".to_vec(), b"b".to_vec()];
+        let repairs0 = encode_repair(&group0, 1).expect("group 0 repair");
+        let fec0 = fec_group(2, 1, 7, 2, 0);
+        let fec1 = fec_group(2, 1, 7, 2, 1);
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+
+        for packet in [
+            fec_packet(5, 0, &fec0, group0[0].as_slice()),
+            fec_packet(5, 1, &fec0, group0[1].as_slice()),
+            fec_packet(5, 2, &fec0, repairs0[0].as_slice()),
+        ] {
+            let out = push_fec(&mut assembler, &packet, now);
+            assert!(
+                out.frames.is_empty(),
+                "group 0 alone is not the access unit"
+            );
+        }
+
+        let early = assembler.expire(now + Duration::from_millis(1));
+        assert!(early.abandoned.is_empty(), "the deadline has not passed");
+        let late = assembler.expire(now + FEC_FRAME_DEADLINE);
+        assert_eq!(late.abandoned, vec![AbandonedFrame { stream: 7, seq: 5 }]);
+        assert!(late.frames.is_empty());
+        assert!(no_frame_in_flight(&assembler));
+
+        // A late packet from the abandoned frame cannot open it again and
+        // deliver a picture with group 0's bytes missing.
+        let resurrect = push_fec(&mut assembler, &fec_packet(5, 0, &fec1, b"c"), now);
+        assert!(resurrect.frames.is_empty());
+        assert!(no_frame_in_flight(&assembler));
+    }
+
+    /// Duplicate and reordered packets fill their slots once; the frame is
+    /// delivered exactly once and a replay of it delivers nothing.
+    #[test]
+    fn duplicate_and_reordered_packets_deliver_one_complete_frame() {
+        let data = vec![b"one".to_vec(), b"two".to_vec(), b"three".to_vec()];
+        let fec = fec_group(3, 0, 7, 1, 0);
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+        let mut units = Vec::new();
+
+        for packet in [
+            fec_packet(6, 0, &fec, data[0].as_slice()),
+            fec_packet(6, 0, &fec, data[0].as_slice()),
+            fec_packet(6, 2, &fec, data[2].as_slice()),
+            fec_packet(6, 1, &fec, data[1].as_slice()),
+        ] {
+            let out = push_fec(&mut assembler, &packet, now);
+            assert!(out.abandoned.is_empty());
+            units.extend(out.frames.into_iter().map(|frame| frame.data));
+        }
+        assert_eq!(units, vec![b"onetwothree".to_vec()]);
+        assert!(no_frame_in_flight(&assembler));
+
+        // Every packet again: the frame was already shown.
+        for index in 0..3u16 {
+            let out = push_fec(
+                &mut assembler,
+                &fec_packet(6, index, &fec, data[usize::from(index)].as_slice()),
+                now,
+            );
+            assert!(
+                out.frames.is_empty(),
+                "a delivered frame is never shown twice"
+            );
+        }
+    }
+
+    /// `data_packets`, `repair_packets` and `group_count` are frame-wide. A
+    /// packet that disagrees drops the whole frame instead of mixing shards.
+    #[test]
+    fn a_frame_whose_packets_disagree_about_its_shape_is_dropped() {
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+        let two_groups = fec_group(2, 1, 7, 2, 0);
+        let one_group = fec_group(2, 1, 7, 1, 0);
+
+        let out = push_fec(&mut assembler, &fec_packet(8, 0, &two_groups, b"a"), now);
+        assert!(out.abandoned.is_empty());
+        let out = push_fec(&mut assembler, &fec_packet(8, 1, &one_group, b"b"), now);
+        assert_eq!(
+            out.abandoned,
+            vec![AbandonedFrame { stream: 7, seq: 8 }],
+            "the disagreement drops the frame, not just the packet"
+        );
+        assert!(out.frames.is_empty());
+        assert!(no_frame_in_flight(&assembler));
+
+        // A different K is the same disagreement, and the dropped frame stays
+        // dropped.
+        let mut mismatch = fec_group(2, 1, 7, 2, 0);
+        let out = push_fec(&mut assembler, &fec_packet(9, 0, &mismatch, b"a"), now);
+        assert!(out.abandoned.is_empty());
+        mismatch.data_packets = 3;
+        let out = push_fec(&mut assembler, &fec_packet(9, 2, &mismatch, b"c"), now);
+        assert_eq!(out.abandoned, vec![AbandonedFrame { stream: 7, seq: 9 }]);
+        assert!(no_frame_in_flight(&assembler));
+    }
+
+    /// A complete frame waits for an older incomplete one; when the older
+    /// frame expires, the complete one is delivered rather than discarded.
+    #[test]
+    fn a_complete_frame_is_delivered_once_the_older_one_expires() {
+        let fec = fec_group(1, 0, 7, 1, 0);
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+
+        // Frame 5 is one group with two groups promised: it can never finish.
+        let split = fec_group(1, 0, 7, 2, 0);
+        let out = push_fec(&mut assembler, &fec_packet(5, 0, &split, b"partial"), now);
+        assert!(out.frames.is_empty());
+        // Frame 6 is complete but must not overtake frame 5.
+        let out = push_fec(&mut assembler, &fec_packet(6, 0, &fec, b"next"), now);
         assert!(
-            no_frame_in_flight(&assembler),
-            "the frame is abandoned, not completed with parity in it"
+            out.frames.is_empty(),
+            "a complete frame waits behind an older pending one"
+        );
+
+        let out = assembler.expire(now + FEC_FRAME_DEADLINE);
+        assert_eq!(out.abandoned, vec![AbandonedFrame { stream: 7, seq: 5 }]);
+        assert_eq!(
+            out.frames,
+            vec![AssembledFrame {
+                stream: 7,
+                seq: 6,
+                data: b"next".to_vec(),
+            }],
+            "the complete frame is delivered in order once the hole expires"
+        );
+        assert!(no_frame_in_flight(&assembler));
+    }
+
+    /// The pending-frame cap bounds memory: the oldest frame is abandoned and
+    /// counted, and its late packets cannot open it again.
+    #[test]
+    fn pending_protected_frames_are_bounded_and_the_oldest_is_counted() {
+        let fec = fec_group(2, 0, 7, 1, 0);
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+
+        for seq in 0..FEC_MAX_PENDING_FRAMES as u32 {
+            let out = push_fec(&mut assembler, &fec_packet(seq, 0, &fec, b"x"), now);
+            assert!(out.abandoned.is_empty(), "the cap is not reached yet");
+        }
+        let overflow = FEC_MAX_PENDING_FRAMES as u32;
+        let out = push_fec(&mut assembler, &fec_packet(overflow, 0, &fec, b"x"), now);
+        assert_eq!(
+            out.abandoned,
+            vec![AbandonedFrame { stream: 7, seq: 0 }],
+            "the oldest buffered frame makes room for the newest"
+        );
+        let out = push_fec(&mut assembler, &fec_packet(0, 1, &fec, b"y"), now);
+        assert!(out.frames.is_empty());
+        assert_eq!(
+            assembler.streams[&7].fec_frames.len(),
+            FEC_MAX_PENDING_FRAMES,
+            "an abandoned frame is not buffered again"
         );
     }
 
-    /// A FEC extension makes `packet_count` K+R, which the 2A slot-by-index
-    /// assembler cannot place. Such a frame is recognised and dropped.
+    /// The wire group id is an equality token within one
+    /// `(frame_seq, group_index)` slot; a packet from another group cannot
+    /// fill its shards, and a correct packet still can.
     #[test]
-    fn a_frame_with_a_fec_extension_is_not_treated_as_all_data() {
-        let mut extension = Vec::new();
-        encode_fec_extension(
-            &mut extension,
-            &FecParams {
-                scheme_id: FEC_SCHEME_RS,
-                data_packets: 2,
-                repair_packets: 1,
-                group: 1,
-                group_count: 1,
-                group_index: 0,
-            },
+    fn a_packet_from_another_group_cannot_fill_a_slot() {
+        let fec = fec_group(2, 0, 7, 1, 0);
+        let other = fec_group(2, 0, 8, 1, 0);
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+
+        let out = push_fec(&mut assembler, &fec_packet(11, 0, &fec, b"a"), now);
+        assert!(out.frames.is_empty());
+        let out = push_fec(&mut assembler, &fec_packet(11, 1, &other, b"b"), now);
+        assert_eq!(out.malformed_packets, 1);
+        assert!(out.frames.is_empty(), "the mismatched packet is dropped");
+        let out = push_fec(&mut assembler, &fec_packet(11, 1, &fec, b"b"), now);
+        assert_eq!(
+            out.frames,
+            vec![AssembledFrame {
+                stream: 7,
+                seq: 11,
+                data: b"ab".to_vec(),
+            }]
         );
-        assert!(
-            frame_is_fec_shaped(&header(1, 0, 3), &extension),
-            "the count includes a repair packet the assembler cannot identify"
-        );
-        assert!(!frame_is_fec_shaped(&header(1, 0, 2), &[]));
+    }
+
+    /// A packet outside its group, or one whose header contradicts its FEC
+    /// extension, is counted and dropped without opening a frame.
+    #[test]
+    fn a_packet_outside_its_group_is_counted_and_dropped() {
+        let fec = fec_group(2, 1, 7, 1, 0);
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+
+        let mut outside = fec_packet(10, 0, &fec, b"a");
+        outside.0.packet_index = 3; // K + R, not a slot
+        let out = push_fec(&mut assembler, &outside, now);
+        assert_eq!(out.malformed_packets, 1);
+        assert!(out.frames.is_empty());
+        assert!(no_frame_in_flight(&assembler));
+
+        let mut disagrees = fec_packet(10, 0, &fec, b"a");
+        disagrees.0.packet_count = 2; // the extension says K + R = 3
+        let out = push_fec(&mut assembler, &disagrees, now);
+        assert_eq!(out.malformed_packets, 1);
+        assert!(no_frame_in_flight(&assembler));
     }
 
     /// A refusal tied to the selected window ends it; one about something else

@@ -286,6 +286,12 @@ pub struct StreamState {
     /// own, so losing them is not a run a decoder has to wait out. Building a
     /// report reads this and starts the next interval at zero.
     pub longest_burst: u16,
+    /// Data packets rebuilt by FEC recovery.
+    ///
+    /// Cumulative since the stream was assigned. Client FEC recovery populates
+    /// it through [`ClientSession::note_repaired_packets`]; a packet recovered
+    /// more than once is counted once per successful recovery.
+    pub repaired_packets: u64,
     /// Frames abandoned because a FEC group could not be completed.
     ///
     /// Cumulative since the stream was assigned. Client FEC recovery populates
@@ -930,19 +936,28 @@ impl ClientSession {
             self.retired_stream_routes += 1;
         }
 
-        let (datagrams, bytes, frames, last_frame_seq, longest_burst, unrecoverable_frames, burst) =
-            match self.streams.get(&stream) {
-                Some(existing) => (
-                    existing.datagrams,
-                    existing.bytes,
-                    existing.frames,
-                    existing.last_frame_seq,
-                    existing.longest_burst,
-                    existing.unrecoverable_frames,
-                    existing.burst,
-                ),
-                None => (0, 0, 0, None, 0, 0, None),
-            };
+        let (
+            datagrams,
+            bytes,
+            frames,
+            last_frame_seq,
+            longest_burst,
+            repaired_packets,
+            unrecoverable_frames,
+            burst,
+        ) = match self.streams.get(&stream) {
+            Some(existing) => (
+                existing.datagrams,
+                existing.bytes,
+                existing.frames,
+                existing.last_frame_seq,
+                existing.longest_burst,
+                existing.repaired_packets,
+                existing.unrecoverable_frames,
+                existing.burst,
+            ),
+            None => (0, 0, 0, None, 0, 0, 0, None),
+        };
 
         if let Some(window) = stream_window
             && let Some(subscription) = self.subscriptions.get_mut(&window)
@@ -970,6 +985,7 @@ impl ClientSession {
                 frames,
                 last_frame_seq,
                 longest_burst,
+                repaired_packets,
                 unrecoverable_frames,
                 burst,
             },
@@ -1222,11 +1238,12 @@ impl ClientSession {
     /// zero. A controller that wants the worst run across reports keeps the
     /// maximum itself.
     ///
-    /// Values this core does not measure — loss, repair, queue delay, RTT and
-    /// decode rate — are zero, and the path is [`PathKind::Unknown`]: a report
-    /// is evidence, and inventing numbers would be worse than saying nothing was
-    /// measured. `unrecoverable_frames` comes from the FEC recovery counter,
-    /// which no caller populates until recovery lands, so it too is zero.
+    /// Values this core does not measure — loss, queue delay, RTT and decode
+    /// rate — are zero, and the path is [`PathKind::Unknown`]: a report is
+    /// evidence, and inventing numbers would be worse than saying nothing was
+    /// measured. `repaired_packets` and `unrecoverable_frames` come from the
+    /// FEC recovery counters the client video path fills; a session whose
+    /// caller never reports recovery there keeps reporting zero.
     pub fn report(&mut self, sample_seq: u64) -> ClientOutput {
         let mut samples: Vec<StreamSample> = self
             .streams
@@ -1237,7 +1254,7 @@ impl ClientSession {
                     frames: state.frames,
                     bytes: state.bytes,
                     lost_packets: 0,
-                    repaired_packets: 0,
+                    repaired_packets: state.repaired_packets,
                     received_packets: state.datagrams,
                     longest_burst: state.longest_burst,
                     unrecoverable_frames: state.unrecoverable_frames,
@@ -1269,6 +1286,21 @@ impl ClientSession {
             return false;
         };
         state.unrecoverable_frames += 1;
+        true
+    }
+
+    /// Record data packets a FEC group rebuilt.
+    ///
+    /// Returns `false` when this session routes no such stream, so a caller
+    /// cannot attach the count to a stream it never received. Client FEC
+    /// recovery calls this once per successful [`nesprotocol::v4::fec::recover`]
+    /// with the number of packets it rebuilt; a zero count changes nothing and
+    /// still reports whether the stream is routed.
+    pub fn note_repaired_packets(&mut self, stream: StreamId, packets: u64) -> bool {
+        let Some(state) = self.streams.get_mut(&stream) else {
+            return false;
+        };
+        state.repaired_packets = state.repaired_packets.saturating_add(packets);
         true
     }
 
@@ -3076,6 +3108,26 @@ mod tests {
             report.samples[0].received_packets, 0,
             "counting an abandoned frame does not invent received packets"
         );
+    }
+
+    #[test]
+    fn repaired_packets_are_reported_against_their_stream() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        assert!(session.note_repaired_packets(9, 3));
+        assert!(session.note_repaired_packets(9, 2));
+        assert!(
+            !session.note_repaired_packets(99, 1),
+            "a stream this session never routed has no counter to bump"
+        );
+
+        let report = match session.report(0) {
+            ClientOutput::Feedback(report) => report,
+            other => panic!("expected a report, got {other:?}"),
+        };
+        assert_eq!(report.samples[0].repaired_packets, 5);
     }
 
     #[test]
