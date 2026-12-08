@@ -235,6 +235,69 @@ pub struct StreamState {
     pub frames: u64,
     /// The last `frame_seq` counted, so a multi-packet frame counts once.
     pub last_frame_seq: Option<u32>,
+    /// The longest consecutive run of missing packet indexes since the last
+    /// report, in packets.
+    ///
+    /// Building a report reads this and starts the next interval at zero.
+    pub longest_burst: u16,
+    /// Frames abandoned because a FEC group could not be completed.
+    ///
+    /// Cumulative since the stream was assigned. Client FEC recovery populates
+    /// it through [`ClientSession::note_unrecoverable_frame`]; until then it
+    /// stays zero.
+    pub unrecoverable_frames: u64,
+    /// The frame whose packet indexes the burst tracker is walking.
+    burst_frame_seq: Option<u32>,
+    /// The highest packet index seen in that frame.
+    burst_last_index: Option<u16>,
+    /// The packet count that frame announced, for its closing tail gap.
+    burst_packet_count: u16,
+}
+
+impl StreamState {
+    /// Account one received packet in the missing-run tracker.
+    ///
+    /// Packet indexes are scoped to a frame, so a new `frame_seq` closes the
+    /// previous frame: any of its announced packets past the highest index
+    /// seen are a missing tail. Within one frame, a packet above the highest
+    /// index seen leaves a run of `index - last - 1` packets behind it.
+    /// Duplicates and reordered packets below that high-water mark do not
+    /// grow a run, because the packets they would fill were already counted
+    /// as missing.
+    fn note_packet(&mut self, header: &MediaHeader) {
+        if self.burst_frame_seq != Some(header.frame_seq) {
+            self.close_burst_frame();
+            self.burst_frame_seq = Some(header.frame_seq);
+            self.burst_last_index = Some(header.packet_index);
+            self.burst_packet_count = header.packet_count;
+            // The first packet seen mid-frame leaves its prefix missing.
+            self.longest_burst = self.longest_burst.max(header.packet_index);
+            return;
+        }
+
+        match self.burst_last_index {
+            Some(last) if header.packet_index > last => {
+                let missing = header.packet_index - last - 1;
+                self.longest_burst = self.longest_burst.max(missing);
+                self.burst_last_index = Some(header.packet_index);
+            }
+            Some(_) => {}
+            None => self.burst_last_index = Some(header.packet_index),
+        }
+        self.burst_packet_count = header.packet_count;
+    }
+
+    /// Close the tracked frame, counting the announced packets that never
+    /// arrived after its highest received index.
+    fn close_burst_frame(&mut self) {
+        let (Some(_), Some(last)) = (self.burst_frame_seq, self.burst_last_index) else {
+            return;
+        };
+        let tail = self
+            .burst_packet_count
+            .saturating_sub(last.saturating_add(1));
+        self.longest_burst = self.longest_burst.max(tail);
+    }
 }
 
 /// A host refusal code, as the shared session-error block defines it.
@@ -777,14 +840,29 @@ impl ClientSession {
             self.retired_stream_routes += 1;
         }
 
-        let (datagrams, bytes, frames, last_frame_seq) = match self.streams.get(&stream) {
+        let (
+            datagrams,
+            bytes,
+            frames,
+            last_frame_seq,
+            longest_burst,
+            unrecoverable_frames,
+            burst_frame_seq,
+            burst_last_index,
+            burst_packet_count,
+        ) = match self.streams.get(&stream) {
             Some(existing) => (
                 existing.datagrams,
                 existing.bytes,
                 existing.frames,
                 existing.last_frame_seq,
+                existing.longest_burst,
+                existing.unrecoverable_frames,
+                existing.burst_frame_seq,
+                existing.burst_last_index,
+                existing.burst_packet_count,
             ),
-            None => (0, 0, 0, None),
+            None => (0, 0, 0, None, 0, 0, None, None, 0),
         };
 
         if let Some(window) = stream_window
@@ -812,6 +890,11 @@ impl ClientSession {
                 bytes,
                 frames,
                 last_frame_seq,
+                longest_burst,
+                unrecoverable_frames,
+                burst_frame_seq,
+                burst_last_index,
+                burst_packet_count,
             },
         );
     }
@@ -888,6 +971,7 @@ impl ClientSession {
         };
         state.datagrams += 1;
         state.bytes += data.len() as u64;
+        state.note_packet(&header);
         if state.last_frame_seq != Some(header.frame_seq) {
             state.frames += 1;
             state.last_frame_seq = Some(header.frame_seq);
@@ -1044,27 +1128,43 @@ impl ClientSession {
     /// The caller chooses `sample_seq`; this core has no timer and never
     /// schedules a report. One sample is produced per assigned stream, carrying
     /// **the frames and payload bytes routed since the stream was assigned**,
-    /// not since the previous report: building a report does not reset any
-    /// counter, so two reports in a row describe a cumulative total and a
+    /// not since the previous report: building a report does not reset those
+    /// counters, so two reports in a row describe a cumulative total and a
     /// controller that wants a per-interval rate subtracts consecutive samples.
+    /// `received_packets` is the same cumulative count as
+    /// [`StreamState::datagrams`].
+    ///
+    /// `longest_burst` is the exception: it is the longest missing run measured
+    /// since the last report, so building this report starts a new interval at
+    /// zero. A controller that wants the worst run across reports keeps the
+    /// maximum itself.
+    ///
     /// Values this core does not measure — loss, repair, queue delay, RTT and
     /// decode rate — are zero, and the path is [`PathKind::Unknown`]: a report
     /// is evidence, and inventing numbers would be worse than saying nothing was
-    /// measured.
-    pub fn report(&self, sample_seq: u64) -> ClientOutput {
+    /// measured. `unrecoverable_frames` comes from the FEC recovery counter,
+    /// which no caller populates until recovery lands, so it too is zero.
+    pub fn report(&mut self, sample_seq: u64) -> ClientOutput {
         let mut samples: Vec<StreamSample> = self
             .streams
-            .values()
-            .map(|state| StreamSample {
-                stream_id: state.stream,
-                frames: state.frames,
-                bytes: state.bytes,
-                lost_packets: 0,
-                repaired_packets: 0,
-                queue_delay_us: 0,
-                rtt_us: 0,
-                path: PathKind::Unknown,
-                decode_fps: 0,
+            .values_mut()
+            .map(|state| {
+                let sample = StreamSample {
+                    stream_id: state.stream,
+                    frames: state.frames,
+                    bytes: state.bytes,
+                    lost_packets: 0,
+                    repaired_packets: 0,
+                    received_packets: state.datagrams,
+                    longest_burst: state.longest_burst,
+                    unrecoverable_frames: state.unrecoverable_frames,
+                    queue_delay_us: 0,
+                    rtt_us: 0,
+                    path: PathKind::Unknown,
+                    decode_fps: 0,
+                };
+                state.longest_burst = 0;
+                sample
             })
             .collect();
         samples.sort_by_key(|sample| sample.stream_id);
@@ -1072,6 +1172,21 @@ impl ClientSession {
             sample_seq,
             samples,
         })
+    }
+
+    /// Record one frame abandoned because a FEC group could not be completed.
+    ///
+    /// Returns `false` when this session routes no such stream, so a caller
+    /// cannot attach the count to a stream it never received. Client FEC
+    /// recovery calls this when a frame's deadline passes with a group still
+    /// incomplete; until that lands nothing does, and the reported count stays
+    /// zero.
+    pub fn note_unrecoverable_frame(&mut self, stream: StreamId) -> bool {
+        let Some(state) = self.streams.get_mut(&stream) else {
+            return false;
+        };
+        state.unrecoverable_frames += 1;
+        true
     }
 
     /// Build a clock probe for the caller to send.
@@ -1356,6 +1471,20 @@ mod tests {
     fn datagram_seq(stream: StreamId, frame_seq: u32, payload: &[u8]) -> Vec<u8> {
         let mut header = video_header(stream);
         header.frame_seq = frame_seq;
+        datagram_from(header, &[], payload)
+    }
+
+    fn datagram_packet(
+        stream: StreamId,
+        frame_seq: u32,
+        packet_index: u16,
+        packet_count: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut header = video_header(stream);
+        header.frame_seq = frame_seq;
+        header.packet_index = packet_index;
+        header.packet_count = packet_count;
         datagram_from(header, &[], payload)
     }
 
@@ -2443,7 +2572,7 @@ mod tests {
     }
 
     #[test]
-    fn a_report_is_cumulative_and_not_reset_by_building_it() {
+    fn frames_and_bytes_are_cumulative_and_not_reset_by_building_a_report() {
         let mut session = ClientSession::new(profile());
         select(&mut session, 7);
         assign(&mut session, 7, 9);
@@ -2455,6 +2584,7 @@ mod tests {
         };
         assert_eq!(first.samples[0].frames, 1);
         assert_eq!(first.samples[0].bytes, 2);
+        assert_eq!(first.samples[0].received_packets, 1);
 
         media(&mut session, datagram_seq(9, 2, b"bbb"));
         let second = match session.report(1) {
@@ -2468,6 +2598,92 @@ mod tests {
         assert_eq!(
             second.samples[0].bytes, 5,
             "bytes are cumulative since assignment"
+        );
+        assert_eq!(
+            second.samples[0].received_packets, 2,
+            "received packets are cumulative since assignment"
+        );
+    }
+
+    #[test]
+    fn a_report_counts_received_packets_and_the_longest_missing_run() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        // Frame 1, six packets announced. Indexes 0 and 1 arrive, then 4:
+        // packets 2 and 3 form one missing run of two.
+        media(&mut session, datagram_packet(9, 1, 0, 6, b"p0"));
+        media(&mut session, datagram_packet(9, 1, 1, 6, b"p1"));
+        media(&mut session, datagram_packet(9, 1, 4, 6, b"p4"));
+
+        let first = match session.report(0) {
+            ClientOutput::Feedback(report) => report,
+            other => panic!("expected a report, got {other:?}"),
+        };
+        assert_eq!(first.samples[0].received_packets, 3);
+        assert_eq!(
+            first.samples[0].longest_burst, 2,
+            "packets 2 and 3 are the longest run"
+        );
+        assert_eq!(
+            first.samples[0].unrecoverable_frames, 0,
+            "nothing abandons a frame until FEC recovery lands"
+        );
+
+        // A second report with no traffic measures a clean interval: the run
+        // was reported once and the next interval starts at zero.
+        let second = match session.report(1) {
+            ClientOutput::Feedback(report) => report,
+            other => panic!("expected a report, got {other:?}"),
+        };
+        assert_eq!(second.samples[0].longest_burst, 0);
+        assert_eq!(
+            second.samples[0].received_packets, 3,
+            "received packets stay cumulative"
+        );
+    }
+
+    #[test]
+    fn the_tail_of_a_frame_is_a_missing_run_when_the_next_frame_starts() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        // Frame 1 announced five packets; only 0 and 1 arrived. Frame 2's
+        // first packet proves frame 1 is over, so 2, 3 and 4 are a run of
+        // three.
+        media(&mut session, datagram_packet(9, 1, 0, 5, b"a"));
+        media(&mut session, datagram_packet(9, 1, 1, 5, b"b"));
+        media(&mut session, datagram_packet(9, 2, 0, 1, b"c"));
+
+        let report = match session.report(0) {
+            ClientOutput::Feedback(report) => report,
+            other => panic!("expected a report, got {other:?}"),
+        };
+        assert_eq!(report.samples[0].longest_burst, 3);
+    }
+
+    #[test]
+    fn an_unrecoverable_frame_is_reported_against_its_stream() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        assert!(session.note_unrecoverable_frame(9));
+        assert!(
+            !session.note_unrecoverable_frame(99),
+            "a stream this session never routed has no counter to bump"
+        );
+
+        let report = match session.report(0) {
+            ClientOutput::Feedback(report) => report,
+            other => panic!("expected a report, got {other:?}"),
+        };
+        assert_eq!(report.samples[0].unrecoverable_frames, 1);
+        assert_eq!(
+            report.samples[0].received_packets, 0,
+            "counting an abandoned frame does not invent received packets"
         );
     }
 

@@ -1,10 +1,11 @@
 //! Receiver reports: measured per-stream levels, not decisions.
 //!
 //! A report is the client's evidence about what it actually received on each
-//! stream: frames and bytes delivered, packets lost and repaired, queue delay,
-//! RTT, the path those numbers came from, and the rate it managed to decode.
-//! Nothing here is a bitrate, a profile or an instruction. The controller
-//! consumes these samples and decides; the wire only carries the measurement.
+//! stream: frames and bytes delivered, packets received, lost and repaired, the
+//! longest missing run, frames abandoned unrecoverable, queue delay, RTT, the
+//! path those numbers came from, and the rate it managed to decode. Nothing
+//! here is a bitrate, a profile or an instruction. The controller consumes these
+//! samples and decides; the wire only carries the measurement.
 //!
 //! # `sample_seq` is a sample number
 //!
@@ -75,6 +76,19 @@ pub const TAG_SAMPLE_RTT: u16 = 0x0248;
 pub const TAG_SAMPLE_PATH: u16 = 0x0249;
 /// Tag for [`StreamSample::decode_fps`] (`u16`).
 pub const TAG_SAMPLE_DECODE_FPS: u16 = 0x024A;
+/// Tag for [`StreamSample::received_packets`] (`u64`).
+///
+/// Additive: a sample without it decodes as zero, so an older peer's report
+/// still reads.
+pub const TAG_SAMPLE_RECEIVED: u16 = 0x024B;
+/// Tag for [`StreamSample::longest_burst`] (`u16`).
+///
+/// Additive: absent decodes as zero.
+pub const TAG_SAMPLE_BURST: u16 = 0x024C;
+/// Tag for [`StreamSample::unrecoverable_frames`] (`u64`).
+///
+/// Additive: absent decodes as zero.
+pub const TAG_SAMPLE_UNRECOVERABLE: u16 = 0x024D;
 
 /// Which path a stream's packets took to this receiver.
 ///
@@ -144,6 +158,24 @@ pub struct StreamSample {
     pub lost_packets: u64,
     /// Lost packets FEC reconstructed since the stream was assigned.
     pub repaired_packets: u64,
+    /// Packets actually received for this stream since it was assigned.
+    ///
+    /// Counts every datagram that carried this stream, data and repair alike.
+    pub received_packets: u64,
+    /// The longest consecutive run of missing packet indexes since the last
+    /// report, in packets.
+    ///
+    /// A run is measured within one frame: `frame_seq` scopes the packet
+    /// indexes, so the count never spans two frames. Unlike the cumulative
+    /// counters, this is an interval measurement and building a report resets
+    /// it.
+    pub longest_burst: u16,
+    /// Frames abandoned because a FEC group could not be completed.
+    ///
+    /// Cumulative since the stream was assigned. Until client FEC recovery
+    /// populates it this is zero; the field is wired so the count has a home
+    /// when recovery lands.
+    pub unrecoverable_frames: u64,
     /// Measured one-way queue delay, in microseconds.
     pub queue_delay_us: u32,
     /// Measured round-trip time, in microseconds.
@@ -266,6 +298,21 @@ fn sample_value(sample: &StreamSample) -> Vec<u8> {
     );
     put_tlv(
         &mut value,
+        TAG_SAMPLE_RECEIVED,
+        &sample.received_packets.to_le_bytes(),
+    );
+    put_tlv(
+        &mut value,
+        TAG_SAMPLE_BURST,
+        &sample.longest_burst.to_le_bytes(),
+    );
+    put_tlv(
+        &mut value,
+        TAG_SAMPLE_UNRECOVERABLE,
+        &sample.unrecoverable_frames.to_le_bytes(),
+    );
+    put_tlv(
+        &mut value,
         TAG_SAMPLE_QUEUE_DELAY,
         &sample.queue_delay_us.to_le_bytes(),
     );
@@ -293,6 +340,11 @@ fn decode_sample(value: &[u8]) -> Result<StreamSample, WireError> {
         bytes: u64_field(&tlvs, TAG_SAMPLE_BYTES, "bytes")?,
         lost_packets: u64_field(&tlvs, TAG_SAMPLE_LOST, "lost_packets")?,
         repaired_packets: u64_field(&tlvs, TAG_SAMPLE_REPAIRED, "repaired_packets")?,
+        // Additive fields: absent means an older sample measured none of
+        // these, which is zero, not a reason to refuse the report.
+        received_packets: u64_or_zero(&tlvs, TAG_SAMPLE_RECEIVED, "received_packets")?,
+        longest_burst: u16_or_zero(&tlvs, TAG_SAMPLE_BURST, "longest_burst")?,
+        unrecoverable_frames: u64_or_zero(&tlvs, TAG_SAMPLE_UNRECOVERABLE, "unrecoverable_frames")?,
         queue_delay_us: u32_field(&tlvs, TAG_SAMPLE_QUEUE_DELAY, "queue_delay_us")?,
         rtt_us: u32_field(&tlvs, TAG_SAMPLE_RTT, "rtt_us")?,
         path: PathKind::from_byte(fixed(&tlvs, TAG_SAMPLE_PATH, "path", 1)?[0]),
@@ -335,6 +387,47 @@ fn u64_field(tlvs: &[Tlv<'_>], tag: u16, field: &'static str) -> Result<u64, Wir
     ]))
 }
 
+/// An additive fixed-width field: absent is zero, present must be exact width.
+///
+/// A wrong-width value is refused rather than read short: a peer that sent
+/// four bytes where the field is eight measured something this build cannot
+/// interpret, and guessing at its meaning would put an invented number in a
+/// report.
+fn optional<'a>(
+    tlvs: &[Tlv<'a>],
+    tag: u16,
+    field: &'static str,
+    expected: usize,
+) -> Result<Option<&'a [u8]>, WireError> {
+    let Some(value) = find_tlv(tlvs, tag) else {
+        return Ok(None);
+    };
+    if value.len() != expected {
+        return Err(WireError::BadReportFieldLength {
+            field,
+            len: value.len(),
+            expected,
+        });
+    }
+    Ok(Some(value))
+}
+
+fn u16_or_zero(tlvs: &[Tlv<'_>], tag: u16, field: &'static str) -> Result<u16, WireError> {
+    Ok(match optional(tlvs, tag, field, 2)? {
+        Some(value) => u16::from_le_bytes([value[0], value[1]]),
+        None => 0,
+    })
+}
+
+fn u64_or_zero(tlvs: &[Tlv<'_>], tag: u16, field: &'static str) -> Result<u64, WireError> {
+    Ok(match optional(tlvs, tag, field, 8)? {
+        Some(value) => u64::from_le_bytes([
+            value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
+        ]),
+        None => 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +440,9 @@ mod tests {
             bytes: 4_500_000,
             lost_packets: 3,
             repaired_packets: 2,
+            received_packets: 87,
+            longest_burst: 4,
+            unrecoverable_frames: 1,
             queue_delay_us: 1_250,
             rtt_us: 18_000,
             path: PathKind::Direct,
@@ -358,6 +454,22 @@ mod tests {
         let mut body = Vec::new();
         encode_receiver_report(&mut body, report).expect("report encodes");
         body
+    }
+
+    /// The fields an older build wrote: every required field, none of the
+    /// additive ones.
+    fn legacy_fields(stream: StreamId) -> Vec<u8> {
+        let mut fields = Vec::new();
+        put_tlv(&mut fields, TAG_SAMPLE_STREAM, &stream.to_le_bytes());
+        put_tlv(&mut fields, TAG_SAMPLE_FRAMES, &90u64.to_le_bytes());
+        put_tlv(&mut fields, TAG_SAMPLE_BYTES, &4_500_000u64.to_le_bytes());
+        put_tlv(&mut fields, TAG_SAMPLE_LOST, &3u64.to_le_bytes());
+        put_tlv(&mut fields, TAG_SAMPLE_REPAIRED, &2u64.to_le_bytes());
+        put_tlv(&mut fields, TAG_SAMPLE_QUEUE_DELAY, &1_250u32.to_le_bytes());
+        put_tlv(&mut fields, TAG_SAMPLE_RTT, &18_000u32.to_le_bytes());
+        put_tlv(&mut fields, TAG_SAMPLE_PATH, &[PathKind::Direct.to_byte()]);
+        put_tlv(&mut fields, TAG_SAMPLE_DECODE_FPS, &60u16.to_le_bytes());
+        fields
     }
 
     #[test]
@@ -372,6 +484,9 @@ mod tests {
                     bytes: 4_600_000,
                     lost_packets: 0,
                     repaired_packets: 0,
+                    received_packets: 91,
+                    longest_burst: 0,
+                    unrecoverable_frames: 0,
                     queue_delay_us: 2_000,
                     rtt_us: 21_000,
                     path: PathKind::Relay,
@@ -426,6 +541,21 @@ mod tests {
             Some(&90u64.to_le_bytes()[..])
         );
         assert_eq!(
+            find_tlv(&first_fields, TAG_SAMPLE_RECEIVED),
+            Some(&87u64.to_le_bytes()[..]),
+            "received_packets travels as its additive u64"
+        );
+        assert_eq!(
+            find_tlv(&first_fields, TAG_SAMPLE_BURST),
+            Some(&4u16.to_le_bytes()[..]),
+            "longest_burst travels as its additive u16"
+        );
+        assert_eq!(
+            find_tlv(&first_fields, TAG_SAMPLE_UNRECOVERABLE),
+            Some(&1u64.to_le_bytes()[..]),
+            "unrecoverable_frames travels as its additive u64"
+        );
+        assert_eq!(
             find_tlv(&first_fields, TAG_SAMPLE_QUEUE_DELAY),
             Some(&1_250u32.to_le_bytes()[..])
         );
@@ -441,6 +571,67 @@ mod tests {
             decode_receiver_report(&with_unknown).expect("an unknown field is skipped"),
             sent
         );
+    }
+
+    #[test]
+    fn an_older_sample_without_the_additive_fields_decodes_as_zero() {
+        // An unknown field is still skipped: tolerance is the same rule for
+        // both a field this build added later and one it has never named.
+        let mut fields = legacy_fields(3);
+        put_tlv(&mut fields, 0x025E, &[0xAA, 0xBB]);
+
+        let mut body = Vec::new();
+        put_tlv(&mut body, TAG_REPORT_SAMPLE_SEQ, &9u64.to_le_bytes());
+        put_tlv(&mut body, TAG_REPORT_SAMPLE, &fields);
+
+        let got = decode_receiver_report(&body).expect("an older sample still reads");
+        let sample = &got.samples[0];
+        assert_eq!(sample.frames, 90, "the required fields are unchanged");
+        assert_eq!(
+            sample.received_packets, 0,
+            "an absent received_packets measured nothing, not a refused report"
+        );
+        assert_eq!(sample.longest_burst, 0, "an absent longest_burst is zero");
+        assert_eq!(
+            sample.unrecoverable_frames, 0,
+            "an absent unrecoverable_frames is zero"
+        );
+    }
+
+    #[test]
+    fn a_malformed_additive_field_is_refused() {
+        for (tag, value, field, expected) in [
+            (
+                TAG_SAMPLE_RECEIVED,
+                vec![0u8; 4],
+                "received_packets",
+                8usize,
+            ),
+            (TAG_SAMPLE_BURST, vec![0u8; 1], "longest_burst", 2),
+            (
+                TAG_SAMPLE_UNRECOVERABLE,
+                vec![0u8; 4],
+                "unrecoverable_frames",
+                8,
+            ),
+        ] {
+            let mut fields = legacy_fields(3);
+            put_tlv(&mut fields, tag, &value);
+
+            let mut body = Vec::new();
+            put_tlv(&mut body, TAG_REPORT_SAMPLE_SEQ, &1u64.to_le_bytes());
+            put_tlv(&mut body, TAG_REPORT_SAMPLE, &fields);
+
+            assert_eq!(
+                decode_receiver_report(&body),
+                Err(WireError::BadReportFieldLength {
+                    field,
+                    len: value.len(),
+                    expected,
+                }),
+                "a present {field} of the wrong width is refused, not guessed"
+            );
+        }
     }
 
     #[test]
