@@ -9,11 +9,14 @@ use nesprotocol::v4::control::{
     supports_audio_layout,
 };
 use nesprotocol::v4::errors;
-use nesprotocol::v4::fec::{FEC_SCHEME_RS, FecParams};
+use nesprotocol::v4::fec::{
+    FEC_SCHEME_RS, FecParams, MAX_REPAIR_PACKETS, MAX_SHARDS, encode_repair,
+};
 use nesprotocol::v4::ids::{ClientId, SessionId, StreamId, WIRE_VERSION, WindowId};
 use nesprotocol::v4::media::{
-    FLAG_KEYFRAME, MEDIA_HEADER_LEN, MEDIA_VERSION, MediaHeader, MediaKind, StreamDescriptor,
-    VideoStreamDescriptor, encode_media_header,
+    FEC_EXT_LEN, FLAG_FEC_DATA, FLAG_FEC_REPAIR, FLAG_KEYFRAME, MAX_MEDIA_PAYLOAD,
+    MAX_MEDIA_PAYLOAD_PROTECTED, MEDIA_HEADER_LEN, MEDIA_VERSION, MediaHeader, MediaKind,
+    StreamDescriptor, VideoStreamDescriptor, encode_fec_extension, encode_media_header,
 };
 use nesprotocol::v4::report::{ReceiverReport, StreamSample};
 
@@ -400,12 +403,13 @@ pub enum HostOutput {
 
 /// The FEC a stream descriptor announces before per-frame control exists.
 ///
-/// This layer emits no repair packets and writes no FEC extension: every
-/// datagram leaves with `ext_len = 0`. The descriptor announces Reed-Solomon so
-/// a client knows what the sender will speak; the sender that owns per-frame
-/// parity adds the K/R extension to its datagrams. The announcement is the
-/// field's real ceiling: 224 data plus 32 repair packets is the 256-shard
-/// maximum, so a later sender can fill it without renegotiating.
+/// Production packetisation still emits no repair packets in this task: the
+/// caller passes `R = 0`, so every datagram leaves with `ext_len = 0`. The
+/// descriptor announces Reed-Solomon so a client knows what the sender will
+/// speak; the per-client policy supplies `R` per frame later. The
+/// announcement is the field's real ceiling: 224 data plus 32 repair packets
+/// is the 256-shard maximum, so the packetiser can fill it without
+/// renegotiating.
 const DESCRIPTOR_FEC: FecParams = FecParams {
     scheme_id: FEC_SCHEME_RS,
     data_packets: 224,
@@ -1170,7 +1174,7 @@ impl HostSession {
         for encoded_frame in encoded {
             let frame_seq = session.next_frame_seq;
             session.next_frame_seq = session.next_frame_seq.wrapping_add(1);
-            match packetise(stream_id, frame_seq, sent_us, &encoded_frame) {
+            match packetise(stream_id, frame_seq, sent_us, &encoded_frame, 0) {
                 Some(datagrams) => outputs.extend(
                     datagrams
                         .into_iter()
@@ -1371,55 +1375,189 @@ fn validate_profile(profile: &ClientProfile) -> Result<(), HostError> {
     Ok(())
 }
 
+/// The most data packets one FEC group carries.
+///
+/// The negotiated descriptor ceiling: 224 data plus up to 32 repair packets is
+/// the 256-shard field Reed-Solomon can address. A frame with more payloads is
+/// cut into independent groups, each with its own `K`/`R` and `group_index`.
+const MAX_GROUP_DATA_PACKETS: usize = 224;
+
 /// Cut one encoded frame into the datagrams a client receives.
 ///
-/// `None` when the encoder produced no packets or more packets than one media
-/// header can count. Both are encoder bugs, not frames to send.
+/// `repair` is the caller's per-group parity count. Zero is the normal clean
+/// path: the frame leaves in the Plan 2A shape, with no FEC extension, no
+/// `FLAG_FEC_*` bits and a packet count that is the group's data count.
+///
+/// A nonzero `repair` protects every group with that many Reed-Solomon repair
+/// packets. Data payloads are cut to [`MAX_MEDIA_PAYLOAD_PROTECTED`] so the
+/// largest repair datagram still fits [`MAX_MEDIA_DATAGRAM_BYTES`]; data
+/// payloads are cut to [`MAX_MEDIA_PAYLOAD`] on the unprotected path. A frame
+/// with more than [`MAX_GROUP_DATA_PACKETS`] data packets is split into
+/// independent groups that share `frame_seq` and `group_count`.
+///
+/// `None` when the encoder produced no packets, a payload cannot be counted by
+/// one media header, the caller asks for more than [`MAX_REPAIR_PACKETS`], a
+/// group would exceed the field's [`MAX_SHARDS`] shards, the frame would need
+/// more than 255 groups, or the repair codec refuses a group. Every one is a
+/// refusal, never a truncated frame.
 ///
 /// `sent_us` is the caller's timestamp from [`CapturedFrame`]. This state
 /// machine has no clock: it copies the value into every header and never
 /// invents one. The transport that sends the datagram may restamp it at the
 /// socket; the session's job is to carry what capture supplied.
 ///
-/// No FEC extension is written: this layer has no parity. The sender that owns
-/// per-frame FEC adds its extension and K/R there.
+/// The group id is derived from `frame_seq` and the group's index, so every
+/// group of one frame names a distinct group while every packet in a group
+/// repeats the same id. The receiver keys its buffers by `frame_seq` and
+/// `group_index`, so the id only has to be an equality token.
 fn packetise(
     stream_id: StreamId,
     frame_seq: u32,
     sent_us: u64,
     frame: &EncodedFrame,
+    repair: u16,
 ) -> Option<Vec<Vec<u8>>> {
-    let packet_count = u16::try_from(frame.data.len()).ok()?;
-    if packet_count == 0 {
+    // A protected packet spends the FEC extension and the repair packet's
+    // shard prefix from the datagram budget; an unprotected one spends only
+    // the fixed header. Cutting every path to the unprotected maximum would
+    // make each repair datagram larger than the path budget.
+    let payload_max = if repair == 0 {
+        MAX_MEDIA_PAYLOAD
+    } else {
+        MAX_MEDIA_PAYLOAD_PROTECTED
+    };
+    let data = split_payloads(&frame.data, payload_max);
+    if data.is_empty() {
         return None;
     }
-    let flags = if frame.keyframe { FLAG_KEYFRAME } else { 0 };
+    let frame_flags = if frame.keyframe { FLAG_KEYFRAME } else { 0 };
 
-    Some(
-        frame
-            .data
-            .iter()
-            .enumerate()
-            .map(|(index, payload)| {
-                let header = MediaHeader {
-                    version: MEDIA_VERSION,
-                    kind: MediaKind::Video,
-                    flags,
-                    reserved: 0,
-                    stream_id,
-                    frame_seq,
-                    packet_index: index as u16,
-                    packet_count,
-                    sent_us,
-                    ext_len: 0,
-                };
-                let mut datagram = Vec::with_capacity(MEDIA_HEADER_LEN + payload.len());
-                encode_media_header(&mut datagram, &header);
-                datagram.extend_from_slice(payload);
-                datagram
-            })
-            .collect(),
-    )
+    // Zero parity is unprotected: no FEC extension, no FEC flags, and the old
+    // frame-global packet count. A frame that fits one group is byte-for-byte
+    // the Plan 2A packet shape; a larger one stays one header-counted frame
+    // because without an extension a receiver has no group split to key on.
+    if repair == 0 {
+        let packet_count = u16::try_from(data.len()).ok()?;
+        return Some(
+            data.iter()
+                .enumerate()
+                .map(|(index, payload)| {
+                    let header = MediaHeader {
+                        version: MEDIA_VERSION,
+                        kind: MediaKind::Video,
+                        flags: frame_flags,
+                        reserved: 0,
+                        stream_id,
+                        frame_seq,
+                        packet_index: index as u16,
+                        packet_count,
+                        sent_us,
+                        ext_len: 0,
+                    };
+                    let mut datagram = Vec::with_capacity(MEDIA_HEADER_LEN + payload.len());
+                    encode_media_header(&mut datagram, &header);
+                    datagram.extend_from_slice(payload);
+                    datagram
+                })
+                .collect(),
+        );
+    }
+
+    // A group may carry at most 32 repair packets by design, and 224 + 32 is
+    // the 256-shard field limit. Both are structural: a larger request has no
+    // group shape the receiver could rebuild.
+    if repair > MAX_REPAIR_PACKETS {
+        return None;
+    }
+    let group_count = u8::try_from(data.len().div_ceil(MAX_GROUP_DATA_PACKETS)).ok()?;
+
+    let mut datagrams = Vec::new();
+    for (group_index, group) in data.chunks(MAX_GROUP_DATA_PACKETS).enumerate() {
+        let data_packets = u16::try_from(group.len()).ok()?;
+        if u32::from(data_packets) + u32::from(repair) > MAX_SHARDS as u32 {
+            return None;
+        }
+
+        let params = FecParams {
+            scheme_id: FEC_SCHEME_RS,
+            data_packets,
+            repair_packets: repair,
+            group: frame_seq
+                .wrapping_mul(u32::from(group_count))
+                .wrapping_add(group_index as u32),
+            group_count,
+            group_index: group_index as u8,
+        };
+        let mut extensions = Vec::with_capacity(FEC_EXT_LEN);
+        encode_fec_extension(&mut extensions, &params);
+        let packet_count = data_packets + repair;
+
+        for (index, payload) in group.iter().enumerate() {
+            let header = MediaHeader {
+                version: MEDIA_VERSION,
+                kind: MediaKind::Video,
+                flags: frame_flags | FLAG_FEC_DATA,
+                reserved: 0,
+                stream_id,
+                frame_seq,
+                packet_index: index as u16,
+                packet_count,
+                sent_us,
+                ext_len: extensions.len() as u16,
+            };
+            let mut datagram =
+                Vec::with_capacity(MEDIA_HEADER_LEN + extensions.len() + payload.len());
+            encode_media_header(&mut datagram, &header);
+            datagram.extend_from_slice(&extensions);
+            datagram.extend_from_slice(payload);
+            datagrams.push(datagram);
+        }
+
+        // A repair packet is `max(data payload) + FEC_PREFIX_LEN`. The data
+        // cut above leaves room for exactly that under the datagram budget.
+        let repairs = encode_repair(group, repair).ok()?;
+        debug_assert_eq!(repairs.len(), usize::from(repair));
+        for (index, payload) in repairs.iter().enumerate() {
+            let header = MediaHeader {
+                version: MEDIA_VERSION,
+                kind: MediaKind::Video,
+                flags: frame_flags | FLAG_FEC_REPAIR,
+                reserved: 0,
+                stream_id,
+                frame_seq,
+                packet_index: data_packets + index as u16,
+                packet_count,
+                sent_us,
+                ext_len: extensions.len() as u16,
+            };
+            let mut datagram =
+                Vec::with_capacity(MEDIA_HEADER_LEN + extensions.len() + payload.len());
+            encode_media_header(&mut datagram, &header);
+            datagram.extend_from_slice(&extensions);
+            datagram.extend_from_slice(payload);
+            datagrams.push(datagram);
+        }
+    }
+    Some(datagrams)
+}
+
+/// Cut each encoded payload into chunks no larger than `max`.
+///
+/// An empty payload stays one empty packet rather than disappearing, so a
+/// frame the encoder deliberately split into zero-length payloads keeps the
+/// same packet count. Payload boundaries are otherwise arbitrary to the codec:
+/// the sender is the only place a frame is fragmented, and the receiver
+/// concatenates the data packets back in order.
+fn split_payloads(payloads: &[Vec<u8>], max: usize) -> Vec<Vec<u8>> {
+    let mut split = Vec::new();
+    for payload in payloads {
+        if payload.is_empty() {
+            split.push(Vec::new());
+        } else {
+            split.extend(payload.chunks(max).map(<[u8]>::to_vec));
+        }
+    }
+    split
 }
 
 #[cfg(test)]
@@ -1431,9 +1569,14 @@ mod tests {
         AUDIO_LAYOUT_STEREO, AUDIO_LAYOUT_SURROUND_51, AUDIO_WINDOW, CaptureSources, ClientProfile,
         ControlMessage, WindowInfo, WindowRole,
     };
+    use nesprotocol::v4::fec::FEC_PREFIX_LEN;
     use nesprotocol::v4::ids::{ClientId, SessionId, StreamId, WIRE_VERSION, WindowId};
-    use nesprotocol::v4::media::{MediaKind, decode_media_header};
+    use nesprotocol::v4::media::{
+        FEC_EXT_TAG, FLAG_EXTENSION_PRESENT, MAX_MEDIA_DATAGRAM_BYTES, MediaKind,
+        decode_fec_extension, decode_media_datagram, decode_media_header,
+    };
     use nesprotocol::v4::report::{PathKind, ReceiverReport, StreamSample};
+    use nesprotocol::v4::wire::{find_tlv, read_tlvs};
     use std::cell::{Cell, RefCell};
     use std::collections::HashSet;
     use std::rc::Rc;
@@ -2865,5 +3008,269 @@ mod tests {
                 other => panic!("expected an audio datagram, got {other:?}"),
             }
         }
+    }
+
+    fn fec_params_of(datagram: &[u8]) -> FecParams {
+        let decoded = decode_media_datagram(datagram).expect("a media datagram");
+        let tlvs = read_tlvs(decoded.extensions).expect("a TLV list");
+        decode_fec_extension(find_tlv(&tlvs, FEC_EXT_TAG).expect("a FEC extension"))
+            .expect("a FEC value")
+    }
+
+    #[test]
+    fn a_zero_repair_frame_keeps_the_plan_2a_packet_shape() {
+        let frame = EncodedFrame {
+            data: vec![vec![0xA1; 5], vec![0xB2; 7]],
+            keyframe: false,
+        };
+        let datagrams = packetise(3, 0x0102_0304, 42, &frame, 0).expect("a frame packetises");
+        assert_eq!(datagrams.len(), 2);
+        for (index, datagram) in datagrams.iter().enumerate() {
+            let decoded = decode_media_datagram(datagram).expect("a media datagram");
+            assert_eq!(decoded.header.frame_seq, 0x0102_0304);
+            assert_eq!(decoded.header.packet_index, index as u16);
+            assert_eq!(decoded.header.packet_count, 2);
+            assert_eq!(decoded.header.flags, 0, "no keyframe and no FEC flags");
+            assert_eq!(decoded.header.ext_len, 0);
+            assert!(decoded.extensions.is_empty());
+            assert_eq!(decoded.payload, frame.data[index]);
+            assert_eq!(datagram.len(), MEDIA_HEADER_LEN + frame.data[index].len());
+        }
+
+        // A payload at the unprotected maximum still fills the budget exactly.
+        let full = EncodedFrame {
+            data: vec![vec![0x5A; MAX_MEDIA_PAYLOAD]],
+            keyframe: true,
+        };
+        let datagrams = packetise(3, 1, 0, &full, 0).expect("a maximum payload fits");
+        assert_eq!(datagrams.len(), 1);
+        assert_eq!(datagrams[0].len(), MAX_MEDIA_DATAGRAM_BYTES);
+        assert_eq!(
+            decode_media_datagram(&datagrams[0])
+                .expect("decodes")
+                .header
+                .flags,
+            FLAG_KEYFRAME
+        );
+    }
+
+    #[test]
+    fn a_protected_group_writes_the_extension_and_parity() {
+        let data = vec![vec![0x11; 300], vec![0x22; 40], Vec::new()];
+        let repairs = encode_repair(&data, 2).expect("parity");
+        let frame = EncodedFrame {
+            data: data.clone(),
+            keyframe: true,
+        };
+        let datagrams = packetise(9, 77, 99, &frame, 2).expect("a protected frame packetises");
+        assert_eq!(datagrams.len(), 5, "three data and two repair packets");
+
+        let mut group_ids = HashSet::new();
+        for (index, datagram) in datagrams.iter().enumerate() {
+            let decoded = decode_media_datagram(datagram).expect("a media datagram");
+            let header = decoded.header;
+            assert!(
+                header.is_keyframe(),
+                "every packet carries the keyframe flag"
+            );
+            assert_eq!(header.frame_seq, 77);
+            assert_eq!(header.packet_index, index as u16, "indexes are group-local");
+            assert_eq!(header.packet_count, 5, "K + R");
+            assert_eq!(decoded.extensions.len(), FEC_EXT_LEN);
+
+            let params = fec_params_of(datagram);
+            assert_eq!(params.scheme_id, FEC_SCHEME_RS);
+            assert_eq!(params.data_packets, 3);
+            assert_eq!(params.repair_packets, 2);
+            assert_eq!(params.group_count, 1);
+            assert_eq!(params.group_index, 0);
+            group_ids.insert(params.group);
+
+            if index < data.len() {
+                assert_eq!(
+                    header.flags,
+                    FLAG_KEYFRAME | FLAG_FEC_DATA | FLAG_EXTENSION_PRESENT
+                );
+                assert_eq!(decoded.payload, data[index]);
+            } else {
+                assert_eq!(
+                    header.flags,
+                    FLAG_KEYFRAME | FLAG_FEC_REPAIR | FLAG_EXTENSION_PRESENT
+                );
+                assert_eq!(decoded.payload, repairs[index - data.len()]);
+            }
+            assert!(datagram.len() <= MAX_MEDIA_DATAGRAM_BYTES);
+        }
+        assert_eq!(group_ids.len(), 1, "one frame group has one id");
+    }
+
+    #[test]
+    fn a_frame_over_one_group_is_split_with_group_local_indexes() {
+        let data: Vec<Vec<u8>> = (0..225).map(|index| vec![index as u8; 3]).collect();
+        let frame = EncodedFrame {
+            data: data.clone(),
+            keyframe: true,
+        };
+        let datagrams = packetise(4, 1234, 56, &frame, 1).expect("a split frame packetises");
+        assert_eq!(datagrams.len(), 227, "225 data and one repair per group");
+
+        let mut groups: BTreeMap<u8, Vec<(u16, Vec<u8>)>> = BTreeMap::new();
+        let mut group_ids = HashSet::new();
+        for datagram in &datagrams {
+            let decoded = decode_media_datagram(datagram).expect("a media datagram");
+            let params = fec_params_of(datagram);
+            assert_eq!(params.group_count, 2, "all groups share the frame's count");
+            assert!(decoded.header.is_keyframe());
+            assert_eq!(decoded.header.frame_seq, 1234);
+            assert_eq!(
+                decoded.header.packet_count,
+                params.data_packets + params.repair_packets
+            );
+            group_ids.insert(params.group);
+            groups
+                .entry(params.group_index)
+                .or_default()
+                .push((decoded.header.packet_index, decoded.payload.to_vec()));
+            match params.group_index {
+                0 => assert_eq!(params.data_packets, 224),
+                1 => assert_eq!(params.data_packets, 1),
+                other => panic!("unexpected group {other}"),
+            }
+        }
+        assert_eq!(groups.keys().copied().collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(
+            group_ids.len(),
+            2,
+            "each group of the frame has a distinct id"
+        );
+
+        // Group-local indexes place every data packet back in frame order.
+        for (group_index, packets) in &groups {
+            let data_packets = if *group_index == 0 { 224 } else { 1 };
+            let mut ordered: Vec<Option<Vec<u8>>> = vec![None; data_packets];
+            for (packet_index, payload) in packets {
+                if (*packet_index as usize) < data_packets {
+                    ordered[*packet_index as usize] = Some(payload.clone());
+                } else {
+                    assert_eq!(*packet_index as usize, data_packets, "one repair");
+                }
+            }
+            let received: Vec<Vec<u8>> = ordered
+                .into_iter()
+                .map(|payload| payload.expect("every data packet is present"))
+                .collect();
+            let start = if *group_index == 0 { 0 } else { 224 };
+            assert_eq!(received, data[start..][..data_packets].to_vec());
+        }
+    }
+
+    #[test]
+    fn a_delta_frame_takes_the_same_group_path_without_the_keyframe_bit() {
+        let data = vec![vec![0x33; 8], vec![0x44; 9]];
+        let repairs = encode_repair(&data, 1).expect("parity");
+        for keyframe in [false, true] {
+            let frame = EncodedFrame {
+                data: data.clone(),
+                keyframe,
+            };
+            let datagrams = packetise(8, 5, 6, &frame, 1).expect("packetises");
+            let base = if keyframe { FLAG_KEYFRAME } else { 0 };
+            assert_eq!(datagrams.len(), 3);
+            for (index, datagram) in datagrams.iter().enumerate() {
+                let decoded = decode_media_datagram(datagram).expect("decodes");
+                let role = if index < data.len() {
+                    FLAG_FEC_DATA
+                } else {
+                    FLAG_FEC_REPAIR
+                };
+                assert_eq!(decoded.header.flags, base | role | FLAG_EXTENSION_PRESENT);
+                assert_eq!(decoded.header.packet_count, 3);
+                let expected = if index < data.len() {
+                    data[index].as_slice()
+                } else {
+                    repairs[index - data.len()].as_slice()
+                };
+                assert_eq!(decoded.payload, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn protected_packets_respect_the_1106_byte_payload_budget() {
+        let frame = EncodedFrame {
+            data: vec![vec![0x5A; MAX_MEDIA_PAYLOAD_PROTECTED * 2 + 13]],
+            keyframe: true,
+        };
+        let datagrams = packetise(5, 1, 1, &frame, 2).expect("packetises");
+        let mut data_max = 0;
+        let mut repair_max = 0;
+        for datagram in &datagrams {
+            assert!(
+                datagram.len() <= MAX_MEDIA_DATAGRAM_BYTES,
+                "{} bytes is over the {MAX_MEDIA_DATAGRAM_BYTES} budget",
+                datagram.len()
+            );
+            let decoded = decode_media_datagram(datagram).expect("decodes");
+            if decoded.header.is_repair() {
+                repair_max = repair_max.max(decoded.payload.len());
+            } else {
+                data_max = data_max.max(decoded.payload.len());
+                assert!(decoded.payload.len() <= MAX_MEDIA_PAYLOAD_PROTECTED);
+            }
+        }
+        assert_eq!(
+            data_max, MAX_MEDIA_PAYLOAD_PROTECTED,
+            "a large payload is cut to the protected budget"
+        );
+        assert_eq!(repair_max, MAX_MEDIA_PAYLOAD_PROTECTED + FEC_PREFIX_LEN);
+        assert_eq!(
+            MEDIA_HEADER_LEN + FEC_EXT_LEN + repair_max,
+            MAX_MEDIA_DATAGRAM_BYTES,
+            "the largest repair datagram spends the budget exactly"
+        );
+    }
+
+    #[test]
+    fn a_group_may_fill_the_256_shard_field_but_not_exceed_it() {
+        let frame = EncodedFrame {
+            data: vec![vec![0x7; 4]; 224],
+            keyframe: false,
+        };
+        let datagrams = packetise(6, 9, 10, &frame, 32).expect("224 + 32 is the field maximum");
+        assert_eq!(datagrams.len(), 256);
+        assert_eq!(
+            decode_media_datagram(&datagrams[255])
+                .expect("decodes")
+                .header
+                .packet_index,
+            255
+        );
+        assert!(
+            packetise(6, 9, 10, &frame, 33).is_none(),
+            "224 + 33 shards is not addressable"
+        );
+        assert!(packetise(6, 9, 10, &frame, u16::MAX).is_none());
+    }
+
+    #[test]
+    fn a_frame_that_needs_more_than_255_groups_is_refused() {
+        let frame = EncodedFrame {
+            data: vec![vec![0u8]; 224 * 255 + 1],
+            keyframe: true,
+        };
+        assert!(
+            packetise(7, 1, 2, &frame, 1).is_none(),
+            "256 groups do not fit the group-count byte"
+        );
+    }
+
+    #[test]
+    fn an_empty_frame_is_refused() {
+        let frame = EncodedFrame {
+            data: Vec::new(),
+            keyframe: false,
+        };
+        assert!(packetise(1, 1, 1, &frame, 0).is_none());
+        assert!(packetise(1, 1, 1, &frame, 1).is_none());
     }
 }
