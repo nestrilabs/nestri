@@ -1590,6 +1590,23 @@ mod tests {
         }
     }
 
+    /// One group of a frame split across two: `group_index` 0 or 1 of two.
+    fn fec_split_group(
+        data_packets: u16,
+        repair_packets: u16,
+        group: u32,
+        group_index: u8,
+    ) -> FecParams {
+        FecParams {
+            scheme_id: FEC_SCHEME_RS,
+            data_packets,
+            repair_packets,
+            group,
+            group_count: 2,
+            group_index,
+        }
+    }
+
     /// One packet of one FEC group: the header counts `K + R`, the extension
     /// names the split and the group.
     fn datagram_fec_packet(
@@ -2785,24 +2802,24 @@ mod tests {
         for index in 0..4 {
             media(
                 &mut session,
-                datagram_fec_packet(9, 1, fec_group(4, 1, 0), index, b"g0"),
+                datagram_fec_packet(9, 1, fec_split_group(4, 1, 0, 0), index, b"g0"),
             );
         }
         media(
             &mut session,
-            datagram_fec_packet(9, 1, fec_group(4, 1, 0), 4, b"r0"),
+            datagram_fec_packet(9, 1, fec_split_group(4, 1, 0, 0), 4, b"r0"),
         );
         media(
             &mut session,
-            datagram_fec_packet(9, 1, fec_group(4, 1, 1), 0, b"g1"),
+            datagram_fec_packet(9, 1, fec_split_group(4, 1, 1, 1), 0, b"g1"),
         );
         media(
             &mut session,
-            datagram_fec_packet(9, 1, fec_group(4, 1, 1), 3, b"g1"),
+            datagram_fec_packet(9, 1, fec_split_group(4, 1, 1, 1), 3, b"g1"),
         );
         media(
             &mut session,
-            datagram_fec_packet(9, 1, fec_group(4, 1, 1), 4, b"r1"),
+            datagram_fec_packet(9, 1, fec_split_group(4, 1, 1, 1), 4, b"r1"),
         );
 
         assert_eq!(
@@ -2900,12 +2917,12 @@ mod tests {
         for index in 0..4 {
             media(
                 &mut session,
-                datagram_fec_packet(9, 1, fec_group(4, 1, 0), index, b"g0"),
+                datagram_fec_packet(9, 1, fec_split_group(4, 1, 0, 0), index, b"g0"),
             );
         }
         media(
             &mut session,
-            datagram_fec_packet(9, 1, fec_group(4, 1, 1), 4, b"r1"),
+            datagram_fec_packet(9, 1, fec_split_group(4, 1, 1, 1), 4, b"r1"),
         );
         media(
             &mut session,
@@ -2964,20 +2981,20 @@ mod tests {
         for index in 0..4 {
             media(
                 &mut session,
-                datagram_fec_packet(9, 1, fec_group(4, 1, 0), index, b"g0"),
+                datagram_fec_packet(9, 1, fec_split_group(4, 1, 0, 0), index, b"g0"),
             );
         }
         media(
             &mut session,
-            datagram_fec_packet(9, 1, fec_group(4, 1, 1), 0, b"g1"),
+            datagram_fec_packet(9, 1, fec_split_group(4, 1, 1, 1), 0, b"g1"),
         );
         media(
             &mut session,
-            datagram_fec_packet(9, 1, fec_group(4, 1, 1), 1, b"g1"),
+            datagram_fec_packet(9, 1, fec_split_group(4, 1, 1, 1), 1, b"g1"),
         );
         media(
             &mut session,
-            datagram_fec_packet(9, 1, fec_group(4, 1, 0), 3, b"late"),
+            datagram_fec_packet(9, 1, fec_split_group(4, 1, 0, 0), 3, b"late"),
         );
 
         assert_eq!(

@@ -31,10 +31,13 @@
 //!
 //! # Packet counts and FEC
 //!
-//! A frame is cut into `K` data packets and protected by `R` repair packets, so
-//! `packet_count` is `K + R`. The index split is the authority: indices `0..K`
-//! are data and `K..K+R` are repair. `R = 0` is the normal case on a clean path
-//! and means the frame is unprotected.
+//! Each FEC group is cut into `K` data packets and protected by `R` repair
+//! packets, so `packet_count` is that group's `K + R`, not the whole frame's.
+//! The index split is the authority: indices `0..K` are data and `K..K+R` are
+//! repair. `R = 0` is the normal case on a clean path and means the group is
+//! unprotected. A frame too large for one group repeats this shape per group:
+//! `packet_count`, `K` and `R` are group-local, while `frame_seq` and the
+//! extension's `group_count` are shared by every group of the frame.
 //!
 //! [`FLAG_FEC_DATA`] and [`FLAG_FEC_REPAIR`] restate the split, but only as an
 //! advisory hint so a reader can tell a data from a repair packet without
@@ -95,9 +98,11 @@
 //! an extension area that runs past the datagram or is not a TLV list, a FEC
 //! extension that is not exactly twelve bytes or that describes no group (zero
 //! scheme, data packets or group count; a group index at or past its count; more
-//! than 256 shards), a nonzero reserved FEC group in a video descriptor, and a
-//! video descriptor that describes no picture (zero width, height or FPS). Zero
-//! is refused wherever it names nothing; an unknown nonzero codec or FEC scheme
+//! than 256 shards), a nonzero reserved FEC group in a video descriptor, a video
+//! descriptor whose FEC field names a group split (`group_count` other than one
+//! or `group_index` other than zero), and a video descriptor that describes no
+//! picture (zero width, height or FPS). Zero is refused wherever it names
+//! nothing; an unknown nonzero codec or FEC scheme
 //! id is carried through, because the wire's job is to move IDs and the session
 //! layer's job is to decide which of them it implements.
 
@@ -263,7 +268,7 @@ pub struct MediaHeader {
     pub stream_id: StreamId,
     /// The frame this packet belongs to, increasing within a stream.
     pub frame_seq: u32,
-    /// Which of the frame's `K + R` packets this is. Below `packet_count`.
+    /// Which of its group's `K + R` packets this is. Below `packet_count`.
     ///
     /// Authoritative for the role: `< K` is a data packet, `>= K` a repair
     /// packet, with `K` taken from the FEC extension.
@@ -582,6 +587,32 @@ fn validate_fec(fec: &FecParams) -> Result<(), WireError> {
     Ok(())
 }
 
+/// Refuse a descriptor FEC field that names one frame's group split.
+///
+/// A descriptor announces a ceiling — the largest `data_packets`/`repair_packets`
+/// a frame may use — not a split. The `group_count`/`group_index` pair is
+/// per frame and travels in each packet's [`FEC_EXT_TAG`] extension, so in a
+/// descriptor it can only say one group at index zero. A sender that wrote a
+/// different split is refused rather than normalized: it believes the field
+/// means something the descriptor cannot carry, and guessing which group it
+/// meant is how a receiver builds the wrong group around a packet.
+fn check_descriptor_fec(fec: &FecParams) -> Result<(), WireError> {
+    if fec.group_count != 1 || fec.group_index != 0 {
+        return Err(WireError::DescriptorFecGroupSplit {
+            index: fec.group_index,
+            count: fec.group_count,
+        });
+    }
+    Ok(())
+}
+
+/// A video descriptor's FEC field: the per-packet shape plus the descriptor's
+/// one-group promise.
+fn validate_descriptor_fec(fec: &FecParams) -> Result<(), WireError> {
+    validate_fec(fec)?;
+    check_descriptor_fec(fec)
+}
+
 /// Tag for a stream descriptor's kind discriminator: one byte, a [`MediaKind`].
 ///
 /// The first of the two descriptor-wrapper tags (`0x0260..=0x0261`). They are
@@ -680,10 +711,10 @@ pub enum StreamDescriptor {
 /// # Errors
 ///
 /// A zero video stream id, a video descriptor with no picture, an invalid FEC
-/// field or a nonzero reserved FEC group, a nested audio descriptor the audio
-/// reader refuses, or an audio body too long for one TLV. Every check runs
-/// before the first byte is appended, so a refused descriptor leaves `out`
-/// untouched.
+/// field, a FEC field that names a group split, a nonzero reserved FEC group, a
+/// nested audio descriptor the audio reader refuses, or an audio body too long
+/// for one TLV. Every check runs before the first byte is appended, so a
+/// refused descriptor leaves `out` untouched.
 pub fn encode_stream_descriptor(
     out: &mut Vec<u8>,
     descriptor: &StreamDescriptor,
@@ -744,8 +775,9 @@ pub fn encode_stream_descriptor(
 /// # Errors
 ///
 /// A missing or unknown discriminator, a missing or wrong-width required field,
-/// a zero stream id, a video descriptor with no picture, a nonzero reserved FEC
-/// group, a malformed nested audio body, and the audio reader's own refusals.
+/// a zero stream id, a video descriptor with no picture, a FEC field that names
+/// a group split or a nonzero reserved FEC group, a malformed nested audio
+/// body, and the audio reader's own refusals.
 pub fn decode_stream_descriptor(buf: &[u8]) -> Result<StreamDescriptor, WireError> {
     let tlvs = read_tlvs(buf)?;
 
@@ -772,7 +804,7 @@ fn validate_video(video: &VideoStreamDescriptor) -> Result<(), WireError> {
         return Err(WireError::ZeroStreamId);
     }
     check_picture(video.width, video.height, video.fps)?;
-    validate_fec(&video.fec)?;
+    validate_descriptor_fec(&video.fec)?;
     check_reserved_group(video.fec.group)
 }
 
@@ -814,6 +846,7 @@ fn decode_video(tlvs: &[Tlv<'_>]) -> Result<VideoStreamDescriptor, WireError> {
     check_picture(width, height, fps)?;
 
     let fec = decode_fec_extension(fixed(tlvs, TAG_VIDEO_FEC, "fec", FEC_EXTENSION_LEN)?)?;
+    check_descriptor_fec(&fec)?;
     check_reserved_group(fec.group)?;
 
     Ok(VideoStreamDescriptor {
@@ -1542,6 +1575,48 @@ mod tests {
             decode_stream_descriptor(&forged),
             Err(WireError::FecGroupIndexPastCount { index: 1, count: 1 })
         );
+    }
+
+    #[test]
+    fn a_video_descriptor_fec_field_is_pinned_to_one_group() {
+        // A descriptor announces a ceiling, not a frame's split: group 0 of 1
+        // is the only value it can carry. Anything else is refused in encode
+        // rather than normalized.
+        for (count, index) in [(2u8, 0u8), (2, 1), (3, 2)] {
+            let mut video = sample_video();
+            video.fec.group_count = count;
+            video.fec.group_index = index;
+            let mut body = Vec::new();
+            assert_eq!(
+                encode_stream_descriptor(&mut body, &StreamDescriptor::Video(video)),
+                Err(WireError::DescriptorFecGroupSplit { index, count }),
+                "encode refuses a descriptor naming group {index} of {count}"
+            );
+            assert!(body.is_empty(), "a refused descriptor appends nothing");
+        }
+
+        // Decode refuses the same bytes a peer could send. One forged field at
+        // a time proves the check is not only reading the index.
+        let mut forged = encoded_descriptor(&StreamDescriptor::Video(sample_video()));
+        let fec_at = value_offset(&forged, TAG_VIDEO_FEC);
+        forged[fec_at + 10] = 2;
+        assert_eq!(
+            decode_stream_descriptor(&forged),
+            Err(WireError::DescriptorFecGroupSplit { index: 0, count: 2 })
+        );
+
+        let mut forged = encoded_descriptor(&StreamDescriptor::Video(sample_video()));
+        let fec_at = value_offset(&forged, TAG_VIDEO_FEC);
+        forged[fec_at + 10] = 2;
+        forged[fec_at + 11] = 1;
+        assert_eq!(
+            decode_stream_descriptor(&forged),
+            Err(WireError::DescriptorFecGroupSplit { index: 1, count: 2 })
+        );
+
+        // The per-packet extension keeps allowing a split: this pin belongs to
+        // the descriptor, and `a_fec_extension_refuses_an_impossible_group`
+        // still decodes group 1 of 2 there.
     }
 
     #[test]

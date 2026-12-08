@@ -244,6 +244,20 @@ pub enum WireError {
     #[error("FEC group index {index} is not below the frame's group count {count}")]
     FecGroupIndexPastCount { index: u8, count: u8 },
 
+    /// A stream descriptor's FEC field named a frame's group split.
+    ///
+    /// A descriptor carries the negotiated ceiling — the largest `data_packets`
+    /// and `repair_packets` a frame may use — not one frame's split. The
+    /// `group_count`/`group_index` pair is per frame and travels in each
+    /// packet's FEC extension, so in a descriptor it can only be one group at
+    /// index zero. A sender that wrote anything else believes the descriptor
+    /// says something it cannot, and a receiver that normalized it would act on
+    /// a split nobody announced.
+    #[error(
+        "stream descriptor FEC field names group {index} of {count}; a descriptor announces a ceiling, not a split, so it must be group 0 of 1"
+    )]
+    DescriptorFecGroupSplit { index: u8, count: u8 },
+
     /// A FEC group wider than the 256 shards GF(2^8) can address.
     #[error("FEC group of {data} data + {repair} repair packets exceeds the 256-shard limit")]
     FecGroupTooLarge { data: u16, repair: u16 },
