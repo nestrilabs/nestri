@@ -54,17 +54,20 @@ per-frame values never exceed them.
 ## Policy
 
 For a frame cut into `K` data packets, with measured loss fraction `p` and
-longest burst `b` from the latest report:
+longest burst `b` from the latest report interval:
 
 ```text
 R = ceil(K * p + b) capped by 32 and by the 25% window byte budget
-R = 0 when the latest report says zero loss and zero burst
+R = 0 when the latest interval says zero loss and zero burst
 ```
 
-The host keeps a cumulative sent-packet count per client stream and applies
-the report's cumulative `lost_packets`/`received_packets`, so reordered reports
-do not double-count. A report with no new sample changes nothing. The policy is
-pure and testable; no clock is consulted.
+Loss is measured over consecutive report deltas, not lifetime totals. The host
+keeps the previous accepted report's `lost_packets`/`received_packets` per
+client stream and subtracts them from the next accepted report's counters: the
+first report establishes the baseline, so `p = 0` until a second report
+arrives. A counter that regresses rebaselines and contributes zero loss for
+that interval. Reports are ordered by `sample_seq`, so a replay or an older
+report changes nothing. The policy is pure and testable; no clock is consulted.
 
 ## Receiver report additions
 

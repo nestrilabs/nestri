@@ -264,10 +264,19 @@ struct ClientSession {
     /// The report counter of `last_sample`, so an older report arriving after a
     /// newer one does not overwrite it.
     last_sample_seq: Option<u64>,
+    /// The cumulative loss counters of the previously accepted report.
+    ///
+    /// The repair policy measures loss over the interval between consecutive
+    /// accepted reports, so the first report only establishes this baseline.
+    /// A report whose counters regress rebaselines here instead of underflowing.
+    previous_loss: Option<(u64, u64)>,
+    /// Lost and received packets measured between the previous accepted report
+    /// and the latest one. `(0, 0)` for a first report or a regressed counter.
+    loss_delta: (u64, u64),
     /// Datagrams this session has put on the wire since it was created.
     ///
-    /// The repair policy does not read it: a report's `lost_packets` and
-    /// `received_packets` are already cumulative receiver-side counts. It is
+    /// The repair policy does not read it: it derives loss from the deltas of
+    /// the report's cumulative `lost_packets` and `received_packets`. It is
     /// kept as the sender's half of that accounting, so a report claiming more
     /// packets than were sent is visible rather than silently believed.
     sent_packets: u64,
@@ -286,11 +295,12 @@ impl ClientSession {
         SessionKey::new(self.client, self.window, &self.profile)
     }
 
-    /// The repair plan for one encoded frame, measured from the latest report.
+    /// The repair plan for one encoded frame, measured from the latest report
+    /// interval.
     ///
     /// The frame's payload joins the report window before the allowance is
     /// read, so the cap is always 25% of the payload the window has carried,
-    /// including this frame. A session with no report, or a report of zero
+    /// including this frame. A session with no report, or an interval of zero
     /// loss and zero burst, plans no protection at all: `R = 0` and the frame
     /// leaves in the Plan 2A shape.
     fn repair_plan(&mut self, frame: &EncodedFrame) -> RepairPlan {
@@ -302,7 +312,8 @@ impl ClientSession {
         let Some(sample) = self.last_sample else {
             return RepairPlan::Fixed(0);
         };
-        let (loss_ppm, burst) = measured_loss(&sample);
+        let (loss_ppm, burst) =
+            measured_loss(self.loss_delta.0, self.loss_delta.1, sample.longest_burst);
         if loss_ppm == 0 && burst == 0 {
             return RepairPlan::Fixed(0);
         }
@@ -1018,6 +1029,8 @@ impl HostSession {
             next_frame_seq: 0,
             last_sample: None,
             last_sample_seq: None,
+            previous_loss: None,
+            loss_delta: (0, 0),
             sent_packets: 0,
             window_payload_bytes: 0,
             window_repair_bytes: 0,
@@ -1149,6 +1162,20 @@ impl HostSession {
                 }
                 session.last_sample = Some(*sample);
                 session.last_sample_seq = Some(report.sample_seq);
+                // Loss is measured over the interval between consecutive
+                // accepted reports. The first report only sets the baseline;
+                // a cumulative counter the receiver restarted regresses, so
+                // rebaseline and call this interval lossless rather than
+                // underflowing into a huge delta.
+                let counters = (sample.lost_packets, sample.received_packets);
+                session.loss_delta = match session.previous_loss {
+                    None => (0, 0),
+                    Some((lost, received)) if counters.0 >= lost && counters.1 >= received => {
+                        (counters.0 - lost, counters.1 - received)
+                    }
+                    Some(_) => (0, 0),
+                };
+                session.previous_loss = Some(counters);
                 // A new sample opens a new report window. The byte budget is
                 // measured against the payload encoded from here on, never
                 // against a window whose report has already been replaced;
@@ -1286,6 +1313,8 @@ impl HostSession {
             next_frame_seq,
             last_sample,
             last_sample_seq,
+            previous_loss,
+            loss_delta,
             sent_packets,
             window_payload_bytes,
             window_repair_bytes,
@@ -1314,6 +1343,8 @@ impl HostSession {
                         next_frame_seq,
                         last_sample,
                         last_sample_seq,
+                        previous_loss,
+                        loss_delta,
                         sent_packets,
                         window_payload_bytes,
                         window_repair_bytes,
@@ -1459,22 +1490,21 @@ fn validate_profile(profile: &ClientProfile) -> Result<(), HostError> {
     Ok(())
 }
 
-/// The loss a report measured, in the form the repair policy consumes.
+/// The loss one report interval measured, in the form the policy consumes.
 ///
-/// `loss_ppm` is `lost / (lost + received)` over the report's cumulative
-/// counters, in parts per million and rounded up so any measured loss is
-/// visible; both counters zero measured nothing, which is zero loss. `burst`
-/// is the report's longest consecutive missing run. Pure: the same sample
-/// always yields the same pair.
-fn measured_loss(sample: &StreamSample) -> (u32, u16) {
-    let total = sample.lost_packets.saturating_add(sample.received_packets);
+/// `loss_ppm` is `lost / (lost + received)` over the delta between the
+/// previous and latest accepted report, in parts per million and rounded up so
+/// any measured loss is visible; both deltas zero measured nothing, which is
+/// zero loss. `burst` is the latest report's longest consecutive missing run.
+/// Pure: the same inputs always yield the same pair.
+fn measured_loss(lost_packets: u64, received_packets: u64, burst: u16) -> (u32, u16) {
+    let total = lost_packets.saturating_add(received_packets);
     let loss_ppm = if total == 0 {
         0
     } else {
-        ((u128::from(sample.lost_packets) * 1_000_000).div_ceil(u128::from(total))).min(1_000_000)
-            as u32
+        ((u128::from(lost_packets) * 1_000_000).div_ceil(u128::from(total))).min(1_000_000) as u32
     };
-    (loss_ppm, sample.longest_burst)
+    (loss_ppm, burst)
 }
 
 /// How one encoded frame's groups are protected.
@@ -2739,33 +2769,99 @@ mod tests {
     }
 
     #[test]
-    fn measured_loss_is_the_cumulative_ratio_rounded_up() {
-        let mut sample = sample(1, 0);
+    fn measured_loss_is_the_interval_ratio_rounded_up() {
         assert_eq!(
-            measured_loss(&sample),
+            measured_loss(0, 0, 0),
             (0, 0),
             "nothing measured is no loss and no burst"
         );
+        assert_eq!(measured_loss(0, 100, 0), (0, 0), "a clean interval");
 
-        sample.lost_packets = 1;
-        sample.received_packets = 99;
-        assert_eq!(measured_loss(&sample), (10_000, 0), "one in one hundred");
+        assert_eq!(measured_loss(1, 99, 0), (10_000, 0), "one in one hundred");
 
-        sample.lost_packets = 2;
-        sample.received_packets = 0;
         assert_eq!(
-            measured_loss(&sample),
+            measured_loss(2, 0, 0),
             (1_000_000, 0),
             "lost alone is 100%, never more"
         );
 
-        sample.lost_packets = 1;
-        sample.received_packets = 1_000_000;
-        sample.longest_burst = 5;
         assert_eq!(
-            measured_loss(&sample),
+            measured_loss(1, 1_000_000, 5),
             (1, 5),
             "a tiny measured loss rounds up so it is still visible"
+        );
+    }
+
+    #[test]
+    fn a_report_without_new_loss_drops_back_to_no_repair() {
+        let (factory, _log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
+        host.handle(control(1, subscribe(7, &shared)));
+        let stream = host.session(1, 7).expect("a session").stream_id;
+        let report = |sample_seq, sample| ReceiverReport {
+            sample_seq,
+            samples: vec![sample],
+        };
+
+        // The first report only establishes the baseline; there is no previous
+        // interval to measure.
+        host.handle(HostInput::Report {
+            client: 1,
+            report: report(1, measured(stream, 0, 100, 0)),
+        });
+        // The next report measures a lossy interval: 20 lost, 160 received.
+        host.handle(HostInput::Report {
+            client: 1,
+            report: report(2, measured(stream, 20, 260, 0)),
+        });
+        let id = host.session_id_for(1, 7).expect("a session");
+        {
+            let session = host.sessions.get(&id).expect("the session");
+            assert_eq!(session.loss_delta, (20, 160), "only the interval counts");
+        }
+
+        let mut lossy_repairs = 0;
+        for capture_seq in 10..50 {
+            let outputs = host.handle(HostInput::Frame(frame(7, capture_seq)));
+            lossy_repairs += repair_count(&video_datagrams(&outputs, 1));
+        }
+        assert!(lossy_repairs > 0, "interval loss must produce repairs");
+
+        // The next report adds received packets but no lost ones. The lifetime
+        // counters still show 20 lost packets; the interval delta is zero, so
+        // the session drops back to unprotected frames.
+        host.handle(HostInput::Report {
+            client: 1,
+            report: report(3, measured(stream, 20, 360, 0)),
+        });
+        {
+            let session = host.sessions.get(&id).expect("the session");
+            assert_eq!(session.loss_delta, (0, 100), "no new loss in this interval");
+            assert_eq!(
+                session.window_payload_bytes, 0,
+                "a new report opens a new byte window"
+            );
+        }
+
+        // Emit enough frames that the fresh window's 25% byte budget could
+        // afford repairs: under cumulative loss this would protect them.
+        let mut quiet_repairs = 0;
+        for capture_seq in 50..90 {
+            let outputs = host.handle(HostInput::Frame(frame(7, capture_seq)));
+            let datagrams = video_datagrams(&outputs, 1);
+            quiet_repairs += repair_count(&datagrams);
+            for datagram in &datagrams {
+                let decoded = decode_media_datagram(datagram).expect("a media datagram");
+                assert_eq!(decoded.header.ext_len, 0);
+                assert_eq!(decoded.header.flags & (FLAG_FEC_DATA | FLAG_FEC_REPAIR), 0);
+            }
+        }
+        assert_eq!(
+            quiet_repairs, 0,
+            "zero new loss and zero burst must stop repairs even after earlier loss"
         );
     }
 
