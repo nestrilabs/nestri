@@ -10,7 +10,8 @@ use nesprotocol::v4::control::{
 };
 use nesprotocol::v4::errors;
 use nesprotocol::v4::fec::{
-    FEC_SCHEME_RS, FecParams, MAX_REPAIR_PACKETS, MAX_SHARDS, encode_repair,
+    FEC_PREFIX_LEN, FEC_SCHEME_RS, FecInput, FecParams, MAX_REPAIR_PACKETS, MAX_SHARDS,
+    encode_repair, repair_packets,
 };
 use nesprotocol::v4::ids::{ClientId, SessionId, StreamId, WIRE_VERSION, WindowId};
 use nesprotocol::v4::media::{
@@ -263,11 +264,53 @@ struct ClientSession {
     /// The report counter of `last_sample`, so an older report arriving after a
     /// newer one does not overwrite it.
     last_sample_seq: Option<u64>,
+    /// Datagrams this session has put on the wire since it was created.
+    ///
+    /// The repair policy does not read it: a report's `lost_packets` and
+    /// `received_packets` are already cumulative receiver-side counts. It is
+    /// kept as the sender's half of that accounting, so a report claiming more
+    /// packets than were sent is visible rather than silently believed.
+    sent_packets: u64,
+    /// Video payload bytes encoded since the last accepted report.
+    ///
+    /// The repair byte budget is 25% of this, so the window is the interval
+    /// between reports — a report starts a new one. No clock is involved.
+    window_payload_bytes: u64,
+    /// Repair packet bytes emitted since the last accepted report, charged
+    /// against the same window's 25% allowance.
+    window_repair_bytes: u64,
 }
 
 impl ClientSession {
     fn key(&self) -> SessionKey {
         SessionKey::new(self.client, self.window, &self.profile)
+    }
+
+    /// The repair plan for one encoded frame, measured from the latest report.
+    ///
+    /// The frame's payload joins the report window before the allowance is
+    /// read, so the cap is always 25% of the payload the window has carried,
+    /// including this frame. A session with no report, or a report of zero
+    /// loss and zero burst, plans no protection at all: `R = 0` and the frame
+    /// leaves in the Plan 2A shape.
+    fn repair_plan(&mut self, frame: &EncodedFrame) -> RepairPlan {
+        let frame_bytes: u64 = frame.data.iter().map(|payload| payload.len() as u64).sum();
+        self.window_payload_bytes = self.window_payload_bytes.saturating_add(frame_bytes);
+        let allowance = self.window_payload_bytes / 4;
+        let byte_budget = allowance.saturating_sub(self.window_repair_bytes);
+
+        let Some(sample) = self.last_sample else {
+            return RepairPlan::Fixed(0);
+        };
+        let (loss_ppm, burst) = measured_loss(&sample);
+        if loss_ppm == 0 && burst == 0 {
+            return RepairPlan::Fixed(0);
+        }
+        RepairPlan::Measured {
+            loss_ppm,
+            burst,
+            byte_budget,
+        }
     }
 
     fn info(&self) -> SessionInfo {
@@ -401,15 +444,13 @@ pub enum HostOutput {
     },
 }
 
-/// The FEC a stream descriptor announces before per-frame control exists.
+/// The FEC a stream descriptor announces before any frame is sent.
 ///
-/// Production packetisation still emits no repair packets in this task: the
-/// caller passes `R = 0`, so every datagram leaves with `ext_len = 0`. The
-/// descriptor announces Reed-Solomon so a client knows what the sender will
-/// speak; the per-client policy supplies `R` per frame later. The
-/// announcement is the field's real ceiling: 224 data plus 32 repair packets
-/// is the 256-shard maximum, so the packetiser can fill it without
-/// renegotiating.
+/// The descriptor announces Reed-Solomon so a client knows what the sender
+/// will speak; each session's measured policy supplies `R` per frame from
+/// there. The announcement is the field's real ceiling: 224 data plus 32
+/// repair packets is the 256-shard maximum, so the packetiser can fill it
+/// without renegotiating.
 const DESCRIPTOR_FEC: FecParams = FecParams {
     scheme_id: FEC_SCHEME_RS,
     data_packets: 224,
@@ -767,6 +808,18 @@ impl HostSession {
             .and_then(|session| session.last_sample_seq)
     }
 
+    /// Datagrams one client's window stream has sent, since its session began.
+    ///
+    /// The sender's half of the report accounting. It is evidence, not an
+    /// input to the repair policy: the policy reads the report's cumulative
+    /// `lost_packets` and `received_packets`, which already describe what
+    /// arrived.
+    pub fn sent_packets(&self, client: ClientId, window: WindowId) -> Option<u64> {
+        self.session_id_for(client, window)
+            .and_then(|id| self.sessions.get(&id))
+            .map(|session| session.sent_packets)
+    }
+
     fn on_control(&mut self, client: ClientId, message: ControlMessage) -> Vec<HostOutput> {
         self.clients.entry(client).or_default();
         match message {
@@ -965,6 +1018,9 @@ impl HostSession {
             next_frame_seq: 0,
             last_sample: None,
             last_sample_seq: None,
+            sent_packets: 0,
+            window_payload_bytes: 0,
+            window_repair_bytes: 0,
         };
         let message = session.assigned_message(DESCRIPTOR_FEC);
         let key = session.key();
@@ -1093,6 +1149,13 @@ impl HostSession {
                 }
                 session.last_sample = Some(*sample);
                 session.last_sample_seq = Some(report.sample_seq);
+                // A new sample opens a new report window. The byte budget is
+                // measured against the payload encoded from here on, never
+                // against a window whose report has already been replaced;
+                // replaying an old report changes nothing, so it cannot reset
+                // the window and hand the session repair bytes twice.
+                session.window_payload_bytes = 0;
+                session.window_repair_bytes = 0;
             }
         }
     }
@@ -1158,6 +1221,11 @@ impl HostSession {
     /// The counter belongs to the session, not to the capture: one capture may
     /// yield several encoded frames, and the next capture must continue after
     /// them rather than overwrite their sequence numbers.
+    ///
+    /// Each frame's repair count comes from that session's own latest report,
+    /// so two clients watching one window can carry different `R` while the
+    /// encoder's payload stays shared. A session with no report, or a clean
+    /// one, is packetised exactly as Plan 2A did.
     fn emit_encoded(
         &mut self,
         id: SessionId,
@@ -1174,12 +1242,22 @@ impl HostSession {
         for encoded_frame in encoded {
             let frame_seq = session.next_frame_seq;
             session.next_frame_seq = session.next_frame_seq.wrapping_add(1);
-            match packetise(stream_id, frame_seq, sent_us, &encoded_frame, 0) {
-                Some(datagrams) => outputs.extend(
-                    datagrams
-                        .into_iter()
-                        .map(|datagram| HostOutput::Video { client, datagram }),
-                ),
+            let plan = session.repair_plan(&encoded_frame);
+            match packetise(stream_id, frame_seq, sent_us, &encoded_frame, plan) {
+                Some(packetised) => {
+                    session.sent_packets = session
+                        .sent_packets
+                        .saturating_add(packetised.datagrams.len() as u64);
+                    session.window_repair_bytes = session
+                        .window_repair_bytes
+                        .saturating_add(packetised.repair_bytes);
+                    outputs.extend(
+                        packetised
+                            .datagrams
+                            .into_iter()
+                            .map(|datagram| HostOutput::Video { client, datagram }),
+                    );
+                }
                 None => outputs.push(Self::error_output(client, HostError::EncodeFailed)),
             }
         }
@@ -1208,6 +1286,9 @@ impl HostSession {
             next_frame_seq,
             last_sample,
             last_sample_seq,
+            sent_packets,
+            window_payload_bytes,
+            window_repair_bytes,
         } = old;
         drop(encoder);
         match self.factory.create(&profile, window) {
@@ -1233,6 +1314,9 @@ impl HostSession {
                         next_frame_seq,
                         last_sample,
                         last_sample_seq,
+                        sent_packets,
+                        window_payload_bytes,
+                        window_repair_bytes,
                     },
                 );
                 true
@@ -1375,6 +1459,63 @@ fn validate_profile(profile: &ClientProfile) -> Result<(), HostError> {
     Ok(())
 }
 
+/// The loss a report measured, in the form the repair policy consumes.
+///
+/// `loss_ppm` is `lost / (lost + received)` over the report's cumulative
+/// counters, in parts per million and rounded up so any measured loss is
+/// visible; both counters zero measured nothing, which is zero loss. `burst`
+/// is the report's longest consecutive missing run. Pure: the same sample
+/// always yields the same pair.
+fn measured_loss(sample: &StreamSample) -> (u32, u16) {
+    let total = sample.lost_packets.saturating_add(sample.received_packets);
+    let loss_ppm = if total == 0 {
+        0
+    } else {
+        ((u128::from(sample.lost_packets) * 1_000_000).div_ceil(u128::from(total))).min(1_000_000)
+            as u32
+    };
+    (loss_ppm, sample.longest_burst)
+}
+
+/// How one encoded frame's groups are protected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepairPlan {
+    /// Every group carries exactly this many repair packets.
+    ///
+    /// `0` is the unprotected shape: no extension, no FEC flags, and the
+    /// Plan 2A frame-global packet count.
+    Fixed(u16),
+    /// Each group computes its own `R` from measured loss.
+    Measured {
+        /// Measured loss in parts per million.
+        loss_ppm: u32,
+        /// Longest consecutive missing run, in packets.
+        burst: u16,
+        /// Repair bytes this frame may spend from the report window's 25%
+        /// allowance.
+        byte_budget: u64,
+    },
+}
+
+impl RepairPlan {
+    /// Whether this plan asks for parity at all.
+    fn protects(self) -> bool {
+        match self {
+            Self::Fixed(repair) => repair > 0,
+            Self::Measured {
+                loss_ppm, burst, ..
+            } => loss_ppm > 0 || burst > 0,
+        }
+    }
+}
+
+/// One frame's datagrams and the repair bytes they spent.
+struct Packetised {
+    datagrams: Vec<Vec<u8>>,
+    /// Bytes of repair packets, charged to the session's report-window budget.
+    repair_bytes: u64,
+}
+
 /// The most data packets one FEC group carries.
 ///
 /// The negotiated descriptor ceiling: 224 data plus up to 32 repair packets is
@@ -1384,16 +1525,23 @@ const MAX_GROUP_DATA_PACKETS: usize = 224;
 
 /// Cut one encoded frame into the datagrams a client receives.
 ///
-/// `repair` is the caller's per-group parity count. Zero is the normal clean
-/// path: the frame leaves in the Plan 2A shape, with no FEC extension, no
-/// `FLAG_FEC_*` bits and a packet count that is the group's data count.
+/// `plan` is that client session's repair decision for this frame. A plan
+/// that protects nothing — [`RepairPlan::Fixed(0)`], no measurement, zero
+/// loss and zero burst — leaves the frame in the Plan 2A shape, byte for
+/// byte: no FEC extension, no `FLAG_FEC_*` bits and a frame-global packet
+/// count.
 ///
-/// A nonzero `repair` protects every group with that many Reed-Solomon repair
-/// packets. Data payloads are cut to [`MAX_MEDIA_PAYLOAD_PROTECTED`] so the
-/// largest repair datagram still fits [`MAX_MEDIA_DATAGRAM_BYTES`]; data
-/// payloads are cut to [`MAX_MEDIA_PAYLOAD`] on the unprotected path. A frame
-/// with more than [`MAX_GROUP_DATA_PACKETS`] data packets is split into
-/// independent groups that share `frame_seq` and `group_count`.
+/// A protecting plan cuts data payloads to [`MAX_MEDIA_PAYLOAD_PROTECTED`] so
+/// the largest repair datagram still fits [`MAX_MEDIA_DATAGRAM_BYTES`], splits
+/// a frame with more than [`MAX_GROUP_DATA_PACKETS`] packets into independent
+/// groups that share `frame_seq` and `group_count`, and computes each group's
+/// `R` separately. [`RepairPlan::Fixed`] uses its count for every group;
+/// [`RepairPlan::Measured`] runs [`repair_packets`] with the descriptor's
+/// ceiling and the group's share of the frame's remaining repair bytes, so a
+/// group's `K` and the window budget both bind per group. A measured plan
+/// that cannot afford one repair packet for every group falls back to the
+/// unprotected shape: one frame cannot mix protected and unprotected groups
+/// under one `group_count`.
 ///
 /// `None` when the encoder produced no packets, a payload cannot be counted by
 /// one media header, the caller asks for more than [`MAX_REPAIR_PACKETS`], a
@@ -1417,76 +1565,86 @@ fn packetise(
     frame_seq: u32,
     sent_us: u64,
     frame: &EncodedFrame,
-    repair: u16,
-) -> Option<Vec<Vec<u8>>> {
+    plan: RepairPlan,
+) -> Option<Packetised> {
+    if !plan.protects() {
+        return packetise_unprotected(stream_id, frame_seq, sent_us, frame);
+    }
+    // A group may carry at most 32 repair packets by design, and 224 + 32 is
+    // the 256-shard field limit. Both are structural: a larger request has no
+    // group shape the receiver could rebuild.
+    if let RepairPlan::Fixed(repair) = plan
+        && repair > MAX_REPAIR_PACKETS
+    {
+        return None;
+    }
+
     // A protected packet spends the FEC extension and the repair packet's
     // shard prefix from the datagram budget; an unprotected one spends only
     // the fixed header. Cutting every path to the unprotected maximum would
     // make each repair datagram larger than the path budget.
-    let payload_max = if repair == 0 {
-        MAX_MEDIA_PAYLOAD
-    } else {
-        MAX_MEDIA_PAYLOAD_PROTECTED
-    };
-    let data = split_payloads(&frame.data, payload_max);
+    let data = split_payloads(&frame.data, MAX_MEDIA_PAYLOAD_PROTECTED);
     if data.is_empty() {
         return None;
     }
     let frame_flags = if frame.keyframe { FLAG_KEYFRAME } else { 0 };
-
-    // Zero parity is unprotected: no FEC extension, no FEC flags, and the old
-    // frame-global packet count. A frame that fits one group is byte-for-byte
-    // the Plan 2A packet shape; a larger one stays one header-counted frame
-    // because without an extension a receiver has no group split to key on.
-    if repair == 0 {
-        let packet_count = u16::try_from(data.len()).ok()?;
-        return Some(
-            data.iter()
-                .enumerate()
-                .map(|(index, payload)| {
-                    let header = MediaHeader {
-                        version: MEDIA_VERSION,
-                        kind: MediaKind::Video,
-                        flags: frame_flags,
-                        reserved: 0,
-                        stream_id,
-                        frame_seq,
-                        packet_index: index as u16,
-                        packet_count,
-                        sent_us,
-                        ext_len: 0,
-                    };
-                    let mut datagram = Vec::with_capacity(MEDIA_HEADER_LEN + payload.len());
-                    encode_media_header(&mut datagram, &header);
-                    datagram.extend_from_slice(payload);
-                    datagram
-                })
-                .collect(),
-        );
-    }
-
-    // A group may carry at most 32 repair packets by design, and 224 + 32 is
-    // the 256-shard field limit. Both are structural: a larger request has no
-    // group shape the receiver could rebuild.
-    if repair > MAX_REPAIR_PACKETS {
-        return None;
-    }
     let group_count = u8::try_from(data.len().div_ceil(MAX_GROUP_DATA_PACKETS)).ok()?;
 
-    let mut datagrams = Vec::new();
+    // Every group is planned before any datagram is written: the budget is
+    // spent in group order and a group that cannot afford parity changes the
+    // whole frame's shape.
+    let mut remaining = match plan {
+        RepairPlan::Measured { byte_budget, .. } => byte_budget,
+        RepairPlan::Fixed(_) => 0,
+    };
+    let mut groups = Vec::with_capacity(group_count as usize);
     for (group_index, group) in data.chunks(MAX_GROUP_DATA_PACKETS).enumerate() {
         let data_packets = u16::try_from(group.len()).ok()?;
+        let shard_len = group.iter().map(Vec::len).max().unwrap_or(0) + FEC_PREFIX_LEN;
+        let repair = match plan {
+            RepairPlan::Fixed(repair) => repair,
+            RepairPlan::Measured {
+                loss_ppm, burst, ..
+            } => {
+                // The budget buys whole shards; a partial shard buys nothing.
+                let budget_cap = u16::try_from(remaining / shard_len as u64).unwrap_or(u16::MAX);
+                let repair = repair_packets(
+                    FecInput {
+                        data_packets,
+                        loss_ppm,
+                        burst,
+                    },
+                    DESCRIPTOR_FEC.repair_packets,
+                    budget_cap,
+                );
+                if repair == 0 {
+                    return packetise_unprotected(stream_id, frame_seq, sent_us, frame);
+                }
+                remaining = remaining.saturating_sub(u64::from(repair) * shard_len as u64);
+                repair
+            }
+        };
         if u32::from(data_packets) + u32::from(repair) > MAX_SHARDS as u32 {
             return None;
         }
+        groups.push((group_index as u8, data_packets, repair));
+    }
+
+    let mut datagrams = Vec::new();
+    let mut repair_bytes = 0u64;
+    for (group_index, data_packets, repair) in groups {
+        let start = usize::from(group_index) * MAX_GROUP_DATA_PACKETS;
+        let group = &data[start..start + usize::from(data_packets)];
 
         let params = FecParams {
             scheme_id: FEC_SCHEME_RS,
             data_packets,
             repair_packets: repair,
-            group: frame_seq.wrapping_mul(256).wrapping_add(group_index as u32),
+            group: frame_seq
+                .wrapping_mul(256)
+                .wrapping_add(u32::from(group_index)),
             group_count,
-            group_index: group_index as u8,
+            group_index,
         };
         let mut extensions = Vec::with_capacity(FEC_EXT_LEN);
         encode_fec_extension(&mut extensions, &params);
@@ -1518,6 +1676,7 @@ fn packetise(
         let repairs = encode_repair(group, repair).ok()?;
         debug_assert_eq!(repairs.len(), usize::from(repair));
         for (index, payload) in repairs.iter().enumerate() {
+            repair_bytes = repair_bytes.saturating_add(payload.len() as u64);
             let header = MediaHeader {
                 version: MEDIA_VERSION,
                 kind: MediaKind::Video,
@@ -1538,7 +1697,56 @@ fn packetise(
             datagrams.push(datagram);
         }
     }
-    Some(datagrams)
+    Some(Packetised {
+        datagrams,
+        repair_bytes,
+    })
+}
+
+/// Packetise one frame with no FEC at all: the Plan 2A shape.
+///
+/// Zero parity is unprotected: no FEC extension, no FEC flags, and the frame
+/// global packet count. A frame that fits one group is byte-for-byte the Plan
+/// 2A packet shape; a larger one stays one header-counted frame because
+/// without an extension a receiver has no group split to key on.
+fn packetise_unprotected(
+    stream_id: StreamId,
+    frame_seq: u32,
+    sent_us: u64,
+    frame: &EncodedFrame,
+) -> Option<Packetised> {
+    let data = split_payloads(&frame.data, MAX_MEDIA_PAYLOAD);
+    if data.is_empty() {
+        return None;
+    }
+    let frame_flags = if frame.keyframe { FLAG_KEYFRAME } else { 0 };
+    let packet_count = u16::try_from(data.len()).ok()?;
+    let datagrams = data
+        .iter()
+        .enumerate()
+        .map(|(index, payload)| {
+            let header = MediaHeader {
+                version: MEDIA_VERSION,
+                kind: MediaKind::Video,
+                flags: frame_flags,
+                reserved: 0,
+                stream_id,
+                frame_seq,
+                packet_index: index as u16,
+                packet_count,
+                sent_us,
+                ext_len: 0,
+            };
+            let mut datagram = Vec::with_capacity(MEDIA_HEADER_LEN + payload.len());
+            encode_media_header(&mut datagram, &header);
+            datagram.extend_from_slice(payload);
+            datagram
+        })
+        .collect();
+    Some(Packetised {
+        datagrams,
+        repair_bytes: 0,
+    })
 }
 
 /// Cut each encoded payload into chunks no larger than `max`.
@@ -1819,6 +2027,48 @@ mod tests {
             path: PathKind::Direct,
             decode_fps: 60,
         }
+    }
+
+    /// A sample carrying cumulative loss counters and an interval burst.
+    fn measured(
+        stream_id: StreamId,
+        lost_packets: u64,
+        received_packets: u64,
+        longest_burst: u16,
+    ) -> StreamSample {
+        StreamSample {
+            lost_packets,
+            received_packets,
+            longest_burst,
+            ..sample(stream_id, 60)
+        }
+    }
+
+    /// The video datagrams addressed to one client, in emission order.
+    fn video_datagrams(outputs: &[HostOutput], client: ClientId) -> Vec<Vec<u8>> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                HostOutput::Video {
+                    client: addressed,
+                    datagram,
+                } if *addressed == client => Some(datagram.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// How many of these datagrams are FEC repair packets.
+    fn repair_count(datagrams: &[Vec<u8>]) -> usize {
+        datagrams
+            .iter()
+            .filter(|datagram| {
+                decode_media_datagram(datagram)
+                    .expect("a media datagram")
+                    .header
+                    .is_repair()
+            })
+            .count()
     }
 
     #[test]
@@ -2284,6 +2534,333 @@ mod tests {
             "an older report must not overwrite a newer one"
         );
         assert_eq!(host.latest_sample_seq(1, 7), Some(2));
+    }
+
+    #[test]
+    fn a_client_without_a_report_stays_unprotected() {
+        let (factory, _log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
+        host.handle(control(1, subscribe(7, &shared)));
+
+        let outputs = host.handle(HostInput::Frame(frame(7, 1)));
+        let datagrams = video_datagrams(&outputs, 1);
+        assert!(!datagrams.is_empty(), "the session still sends its frame");
+        for datagram in &datagrams {
+            let decoded = decode_media_datagram(datagram).expect("a media datagram");
+            assert_eq!(
+                decoded.header.ext_len, 0,
+                "no report means no FEC extension to describe"
+            );
+            assert_eq!(
+                decoded.header.flags & (FLAG_FEC_DATA | FLAG_FEC_REPAIR),
+                0,
+                "no report means no FEC role bit"
+            );
+        }
+        assert_eq!(repair_count(&datagrams), 0);
+    }
+
+    #[test]
+    fn a_clean_report_keeps_the_plan_2a_packets_byte_for_byte() {
+        let (factory, _log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
+        host.handle(control(1, subscribe(7, &shared)));
+        let stream = host.session(1, 7).expect("a session").stream_id;
+
+        // Zero loss and zero burst: measured, and yet nothing is wrong.
+        host.handle(HostInput::Report {
+            client: 1,
+            report: ReceiverReport {
+                sample_seq: 1,
+                samples: vec![measured(stream, 0, 100, 0)],
+            },
+        });
+
+        let captured = frame(7, 3);
+        let outputs = host.handle(HostInput::Frame(captured.clone()));
+        let datagrams = video_datagrams(&outputs, 1);
+
+        let expected = packetise_fixed(
+            stream,
+            0,
+            captured.sent_us,
+            &EncodedFrame {
+                data: vec![vec![0xA1, 0xA2]],
+                keyframe: false,
+            },
+            0,
+        )
+        .expect("the unprotected packetisation");
+        assert_eq!(
+            datagrams, expected,
+            "a clean report must not change one byte of an unprotected frame"
+        );
+        assert_eq!(repair_count(&datagrams), 0);
+    }
+
+    #[test]
+    fn two_clients_on_one_window_get_different_repair_counts() {
+        let (factory, _log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        for client in [1u64, 2] {
+            host.handle(control(client, hello(&shared)));
+            host.handle(control(client, subscribe(7, &shared)));
+        }
+        let lossy_stream = host.session(1, 7).expect("client 1").stream_id;
+        let clean_stream = host.session(2, 7).expect("client 2").stream_id;
+
+        host.handle(HostInput::Report {
+            client: 1,
+            report: ReceiverReport {
+                sample_seq: 1,
+                samples: vec![measured(lossy_stream, 20, 80, 3)],
+            },
+        });
+        host.handle(HostInput::Report {
+            client: 2,
+            report: ReceiverReport {
+                sample_seq: 1,
+                samples: vec![measured(clean_stream, 0, 100, 0)],
+            },
+        });
+
+        let mut lossy_repairs = 0;
+        let mut clean_repairs = 0;
+        for capture_seq in 10..40 {
+            let outputs = host.handle(HostInput::Frame(frame(7, capture_seq)));
+            lossy_repairs += repair_count(&video_datagrams(&outputs, 1));
+            clean_repairs += repair_count(&video_datagrams(&outputs, 2));
+        }
+
+        assert!(
+            lossy_repairs > 0,
+            "20% loss and a burst of three must produce repair packets"
+        );
+        assert_eq!(
+            clean_repairs, 0,
+            "a clean client watching the same window stays unprotected"
+        );
+
+        // The 25% window budget is a byte cap, not a packet cap.
+        let lossy_id = host.session_id_for(1, 7).expect("client 1 has a session");
+        let lossy = host.sessions.get(&lossy_id).expect("the session");
+        assert!(lossy.window_repair_bytes > 0);
+        assert!(
+            lossy.window_repair_bytes <= lossy.window_payload_bytes / 4,
+            "repair bytes {} exceed 25% of {} payload bytes",
+            lossy.window_repair_bytes,
+            lossy.window_payload_bytes
+        );
+        assert!(
+            lossy.sent_packets > lossy.window_payload_bytes / 2,
+            "the sent counter includes data and repair datagrams"
+        );
+    }
+
+    #[test]
+    fn replaying_a_report_does_not_reset_the_repair_window() {
+        let (factory, _log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
+        host.handle(control(1, subscribe(7, &shared)));
+        let stream = host.session(1, 7).expect("a session").stream_id;
+
+        let lossy = measured(stream, 20, 80, 3);
+        let report = |sample_seq, sample| ReceiverReport {
+            sample_seq,
+            samples: vec![sample],
+        };
+        host.handle(HostInput::Report {
+            client: 1,
+            report: report(2, lossy),
+        });
+        for capture_seq in 10..22 {
+            host.handle(HostInput::Frame(frame(7, capture_seq)));
+        }
+
+        let id = host.session_id_for(1, 7).expect("a session");
+        let before = {
+            let session = host.sessions.get(&id).expect("the session");
+            (
+                session.window_payload_bytes,
+                session.window_repair_bytes,
+                session.sent_packets,
+            )
+        };
+        assert_eq!(host.latest_sample_seq(1, 7), Some(2));
+
+        // A replay of the same counter and an older counter are both stale.
+        host.handle(HostInput::Report {
+            client: 1,
+            report: report(2, lossy),
+        });
+        host.handle(HostInput::Report {
+            client: 1,
+            report: report(1, measured(stream, 50, 50, 8)),
+        });
+        let after = {
+            let session = host.sessions.get(&id).expect("the session");
+            (
+                session.window_payload_bytes,
+                session.window_repair_bytes,
+                session.sent_packets,
+            )
+        };
+        assert_eq!(
+            before, after,
+            "a replayed report must not hand the window budget out twice"
+        );
+        assert_eq!(host.latest_sample_seq(1, 7), Some(2));
+        assert_eq!(
+            host.latest_sample(1, 7),
+            Some(lossy),
+            "an older sample must not replace the accepted one"
+        );
+
+        // A genuinely newer report starts a new window.
+        host.handle(HostInput::Report {
+            client: 1,
+            report: report(3, measured(stream, 0, 200, 0)),
+        });
+        let session = host.sessions.get(&id).expect("the session");
+        assert_eq!(session.window_payload_bytes, 0);
+        assert_eq!(session.window_repair_bytes, 0);
+        assert_eq!(host.latest_sample_seq(1, 7), Some(3));
+    }
+
+    #[test]
+    fn measured_loss_is_the_cumulative_ratio_rounded_up() {
+        let mut sample = sample(1, 0);
+        assert_eq!(
+            measured_loss(&sample),
+            (0, 0),
+            "nothing measured is no loss and no burst"
+        );
+
+        sample.lost_packets = 1;
+        sample.received_packets = 99;
+        assert_eq!(measured_loss(&sample), (10_000, 0), "one in one hundred");
+
+        sample.lost_packets = 2;
+        sample.received_packets = 0;
+        assert_eq!(
+            measured_loss(&sample),
+            (1_000_000, 0),
+            "lost alone is 100%, never more"
+        );
+
+        sample.lost_packets = 1;
+        sample.received_packets = 1_000_000;
+        sample.longest_burst = 5;
+        assert_eq!(
+            measured_loss(&sample),
+            (1, 5),
+            "a tiny measured loss rounds up so it is still visible"
+        );
+    }
+
+    #[test]
+    fn a_measured_plan_spends_the_budget_and_keeps_the_cap() {
+        let frame = EncodedFrame {
+            data: vec![vec![0x11; 100]; 10],
+            keyframe: false,
+        };
+        // Each shard is 100 payload + 4 prefix = 104 bytes.
+        let plan = RepairPlan::Measured {
+            loss_ppm: 100_000,
+            burst: 0,
+            byte_budget: u64::MAX,
+        };
+        let packetised = packetise(1, 2, 3, &frame, plan).expect("packetises");
+        assert_eq!(packetised.datagrams.len(), 11, "ten data and one repair");
+        assert_eq!(packetised.repair_bytes, 104);
+
+        // 25% of ten packets asks for three repairs; two shards of budget cap it.
+        let plan = RepairPlan::Measured {
+            loss_ppm: 250_000,
+            burst: 0,
+            byte_budget: 2 * 104,
+        };
+        let packetised = packetise(1, 2, 3, &frame, plan).expect("packetises");
+        assert_eq!(packetised.datagrams.len(), 12);
+        assert_eq!(packetised.repair_bytes, 2 * 104);
+        assert_eq!(fec_params_of(&packetised.datagrams[11]).repair_packets, 2);
+
+        // A budget that cannot buy one whole shard protects nothing, and the
+        // frame is byte-for-byte the unprotected shape.
+        let plan = RepairPlan::Measured {
+            loss_ppm: 250_000,
+            burst: 0,
+            byte_budget: 103,
+        };
+        let packetised = packetise(1, 2, 3, &frame, plan).expect("packetises");
+        let unprotected = packetise_fixed(1, 2, 3, &frame, 0).expect("unprotected");
+        assert_eq!(packetised.datagrams, unprotected);
+        assert_eq!(packetised.repair_bytes, 0);
+    }
+
+    #[test]
+    fn a_measured_plan_sizes_repair_per_group() {
+        let frame = EncodedFrame {
+            data: (0..225).map(|index| vec![index as u8; 3]).collect(),
+            keyframe: true,
+        };
+        let plan = RepairPlan::Measured {
+            loss_ppm: 100_000,
+            burst: 0,
+            byte_budget: u64::MAX,
+        };
+        let packetised = packetise(4, 5, 6, &frame, plan).expect("packetises");
+
+        let mut repairs = BTreeMap::new();
+        for datagram in &packetised.datagrams {
+            let params = fec_params_of(datagram);
+            repairs.insert(
+                params.group_index,
+                (params.data_packets, params.repair_packets),
+            );
+        }
+        assert_eq!(
+            repairs.get(&0),
+            Some(&(224, 23)),
+            "10% of 224 packets rounds up to 23 repairs"
+        );
+        assert_eq!(
+            repairs.get(&1),
+            Some(&(1, 1)),
+            "the one-packet group still gets its minimum repair"
+        );
+        assert_eq!(packetised.datagrams.len(), 225 + 23 + 1);
+    }
+
+    #[test]
+    fn the_descriptor_ceiling_bounds_a_measured_group() {
+        let frame = EncodedFrame {
+            data: vec![vec![0u8; 4]; 224],
+            keyframe: false,
+        };
+        let plan = RepairPlan::Measured {
+            loss_ppm: 1_000_000,
+            burst: 0,
+            byte_budget: u64::MAX,
+        };
+        let packetised = packetise(6, 9, 10, &frame, plan).expect("packetises");
+        assert_eq!(
+            packetised.datagrams.len(),
+            224 + 32,
+            "every packet lost still asks for at most the descriptor's 32 repairs"
+        );
+        assert_eq!(fec_params_of(&packetised.datagrams[255]).repair_packets, 32);
     }
 
     #[test]
@@ -3010,6 +3587,27 @@ mod tests {
         }
     }
 
+    /// Packetise with one fixed repair count for every group.
+    ///
+    /// The structural packetiser tests decide `R` themselves; the policy is
+    /// tested separately through [`RepairPlan::Measured`].
+    fn packetise_fixed(
+        stream_id: StreamId,
+        frame_seq: u32,
+        sent_us: u64,
+        frame: &EncodedFrame,
+        repair: u16,
+    ) -> Option<Vec<Vec<u8>>> {
+        packetise(
+            stream_id,
+            frame_seq,
+            sent_us,
+            frame,
+            RepairPlan::Fixed(repair),
+        )
+        .map(|packetised| packetised.datagrams)
+    }
+
     fn fec_params_of(datagram: &[u8]) -> FecParams {
         let decoded = decode_media_datagram(datagram).expect("a media datagram");
         let tlvs = read_tlvs(decoded.extensions).expect("a TLV list");
@@ -3023,7 +3621,7 @@ mod tests {
             data: vec![vec![0xA1; 5], vec![0xB2; 7]],
             keyframe: false,
         };
-        let datagrams = packetise(3, 0x0102_0304, 42, &frame, 0).expect("a frame packetises");
+        let datagrams = packetise_fixed(3, 0x0102_0304, 42, &frame, 0).expect("a frame packetises");
         assert_eq!(datagrams.len(), 2);
         for (index, datagram) in datagrams.iter().enumerate() {
             let decoded = decode_media_datagram(datagram).expect("a media datagram");
@@ -3042,7 +3640,7 @@ mod tests {
             data: vec![vec![0x5A; MAX_MEDIA_PAYLOAD]],
             keyframe: true,
         };
-        let datagrams = packetise(3, 1, 0, &full, 0).expect("a maximum payload fits");
+        let datagrams = packetise_fixed(3, 1, 0, &full, 0).expect("a maximum payload fits");
         assert_eq!(datagrams.len(), 1);
         assert_eq!(datagrams[0].len(), MAX_MEDIA_DATAGRAM_BYTES);
         assert_eq!(
@@ -3062,7 +3660,8 @@ mod tests {
             data: data.clone(),
             keyframe: true,
         };
-        let datagrams = packetise(9, 77, 99, &frame, 2).expect("a protected frame packetises");
+        let datagrams =
+            packetise_fixed(9, 77, 99, &frame, 2).expect("a protected frame packetises");
         assert_eq!(datagrams.len(), 5, "three data and two repair packets");
 
         let mut group_ids = HashSet::new();
@@ -3111,7 +3710,7 @@ mod tests {
             data: data.clone(),
             keyframe: true,
         };
-        let datagrams = packetise(4, 1234, 56, &frame, 1).expect("a split frame packetises");
+        let datagrams = packetise_fixed(4, 1234, 56, &frame, 1).expect("a split frame packetises");
         assert_eq!(datagrams.len(), 227, "225 data and one repair per group");
 
         let mut groups: BTreeMap<u8, Vec<(u16, Vec<u8>)>> = BTreeMap::new();
@@ -3173,7 +3772,7 @@ mod tests {
                 data: data.clone(),
                 keyframe,
             };
-            let datagrams = packetise(8, 5, 6, &frame, 1).expect("packetises");
+            let datagrams = packetise_fixed(8, 5, 6, &frame, 1).expect("packetises");
             let base = if keyframe { FLAG_KEYFRAME } else { 0 };
             assert_eq!(datagrams.len(), 3);
             for (index, datagram) in datagrams.iter().enumerate() {
@@ -3201,7 +3800,7 @@ mod tests {
             data: vec![vec![0x5A; MAX_MEDIA_PAYLOAD_PROTECTED * 2 + 13]],
             keyframe: true,
         };
-        let datagrams = packetise(5, 1, 1, &frame, 2).expect("packetises");
+        let datagrams = packetise_fixed(5, 1, 1, &frame, 2).expect("packetises");
         let mut data_max = 0;
         let mut repair_max = 0;
         for datagram in &datagrams {
@@ -3236,7 +3835,8 @@ mod tests {
             data: vec![vec![0x7; 4]; 224],
             keyframe: false,
         };
-        let datagrams = packetise(6, 9, 10, &frame, 32).expect("224 + 32 is the field maximum");
+        let datagrams =
+            packetise_fixed(6, 9, 10, &frame, 32).expect("224 + 32 is the field maximum");
         assert_eq!(datagrams.len(), 256);
         assert_eq!(
             decode_media_datagram(&datagrams[255])
@@ -3246,10 +3846,10 @@ mod tests {
             255
         );
         assert!(
-            packetise(6, 9, 10, &frame, 33).is_none(),
+            packetise_fixed(6, 9, 10, &frame, 33).is_none(),
             "224 + 33 shards is not addressable"
         );
-        assert!(packetise(6, 9, 10, &frame, u16::MAX).is_none());
+        assert!(packetise_fixed(6, 9, 10, &frame, u16::MAX).is_none());
     }
 
     #[test]
@@ -3259,7 +3859,7 @@ mod tests {
             keyframe: true,
         };
         assert!(
-            packetise(7, 1, 2, &frame, 1).is_none(),
+            packetise_fixed(7, 1, 2, &frame, 1).is_none(),
             "256 groups do not fit the group-count byte"
         );
     }
@@ -3270,7 +3870,7 @@ mod tests {
             data: Vec::new(),
             keyframe: false,
         };
-        assert!(packetise(1, 1, 1, &frame, 0).is_none());
-        assert!(packetise(1, 1, 1, &frame, 1).is_none());
+        assert!(packetise_fixed(1, 1, 1, &frame, 0).is_none());
+        assert!(packetise_fixed(1, 1, 1, &frame, 1).is_none());
     }
 }
