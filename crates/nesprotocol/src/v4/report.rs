@@ -160,7 +160,9 @@ pub struct StreamSample {
     pub repaired_packets: u64,
     /// Packets actually received for this stream since it was assigned.
     ///
-    /// Counts every datagram that carried this stream, data and repair alike.
+    /// Data packets only: a repair packet carries no frame payload, so it is
+    /// not counted as a received packet. Losing only repairs does not lower
+    /// this count relative to the data the stream announced.
     pub received_packets: u64,
     /// The longest consecutive run of missing data packet indexes since the
     /// last report, in packets.

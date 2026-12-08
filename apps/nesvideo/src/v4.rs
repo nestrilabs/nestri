@@ -114,21 +114,26 @@ pub const V4_DEFAULT_BITRATE_KBPS: u32 = 10_000;
 /// megabytes. A 4K keyframe is well under this.
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// How long a protected frame may wait for a missing group or packet.
+/// How long a protected frame may go without a packet before it is abandoned.
 ///
-/// A repair packet normally arrives within one frame interval, so a frame
-/// still incomplete after this long is not going to finish. The deadline is
-/// why an unrecoverable frame is abandoned without a retransmission and why
-/// the client's buffered protected frames stay bounded. It is not a FEC-rate
-/// control: no repair decision in this client consults a clock.
-const FEC_FRAME_DEADLINE: Duration = Duration::from_millis(100);
+/// This is a quiet-time limit, not a total lifetime: every accepted packet
+/// restarts it, so a keyframe spread over a bandwidth-limited path still
+/// assembles as long as its gaps stay under this. Twenty-five milliseconds is
+/// two to three frame intervals at 60–120 fps, so a frame that stopped
+/// arriving is abandoned promptly without cutting off one that is still
+/// streaming in. It is not a FEC-rate control: no repair decision in this
+/// client consults a clock.
+const FEC_FRAME_DEADLINE: Duration = Duration::from_millis(25);
 
 /// The most protected frames buffered per stream.
 ///
 /// A completed frame is held only until the frames ahead of it complete or
 /// expire, so a handful is enough for reordering. Beyond this the oldest
 /// frame is abandoned and counted, which keeps one stream from pinning memory
-/// when its peer keeps starting frames it never finishes.
+/// when its peer keeps starting frames it never finishes. At 120 fps a frame
+/// starts every 8.3 ms and one is abandoned only after 25 ms of quiet, so at
+/// most four can overlap; this cap leaves headroom and cannot pre-empt the
+/// deadline at that rate.
 const FEC_MAX_PENDING_FRAMES: usize = 8;
 
 /// What the v4 path needs from the command line and the ticket.
@@ -1090,6 +1095,21 @@ pub struct AbandonedFrame {
     pub seq: u32,
 }
 
+/// Data packets known lost for one stream by one assembly output.
+///
+/// A lost packet is a data packet the sender announced and the receiver never
+/// got. Repair packets are never counted: they carry no frame payload, so
+/// losing one is not lost data. A data packet FEC rebuilt is still lost — it
+/// cost a repair and a recovery — so it is reported here as well as in
+/// [`AssemblyOutput::repaired_packets`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LostPackets {
+    /// The stream the loss belongs to.
+    pub stream: StreamId,
+    /// Data packets that will never be decoded as received bytes.
+    pub packets: u64,
+}
+
 /// What one datagram, or one deadline sweep, produced.
 ///
 /// `frames` are complete access units in `frame_seq` order, `abandoned` are
@@ -1102,10 +1122,23 @@ pub struct AssemblyOutput {
     pub frames: Vec<AssembledFrame>,
     /// Frames that will never be delivered.
     pub abandoned: Vec<AbandonedFrame>,
+    /// Data packets that will never be decoded as received bytes, per stream.
+    pub lost: Vec<LostPackets>,
     /// Data packets rebuilt by Reed-Solomon recovery.
     pub repaired_packets: u64,
     /// Packets that named an index outside their group or a broken extension.
     pub malformed_packets: u64,
+}
+
+impl AssemblyOutput {
+    /// Fold a later output into this one, keeping its oldest-first order.
+    fn absorb(&mut self, mut other: Self) {
+        self.frames.append(&mut other.frames);
+        self.abandoned.append(&mut other.abandoned);
+        self.lost.append(&mut other.lost);
+        self.repaired_packets += other.repaired_packets;
+        self.malformed_packets += other.malformed_packets;
+    }
 }
 
 /// One FEC group's shard slots while its frame is in flight.
@@ -1179,12 +1212,19 @@ impl FecGroup {
 /// One protected frame while its groups are still arriving.
 struct FecFrame {
     seq: u32,
-    created: Instant,
+    /// When the last accepted packet of this frame arrived. The deadline is
+    /// measured from here, so a frame still streaming in never expires.
+    last_packet: Instant,
     /// The frame-wide shape every packet of this frame must agree with.
     group_count: u8,
     data_packets: u16,
     repair_packets: u16,
     groups: Vec<FecGroup>,
+    /// Data packets this frame announced: `group_count * data_packets`.
+    data_total: u64,
+    /// Data packets actually stored from the wire, duplicates excluded.
+    /// Recovered shards are not counted here: they are loss, not reception.
+    received_data: u64,
     /// Every payload and repair byte held for this frame.
     bytes: usize,
     /// The assembled access unit once every group is complete.
@@ -1197,13 +1237,15 @@ impl FecFrame {
         let repair_packets = usize::from(fec.repair_packets);
         Self {
             seq,
-            created: now,
+            last_packet: now,
             group_count: fec.group_count,
             data_packets: fec.data_packets,
             repair_packets: fec.repair_packets,
             groups: (0..fec.group_count)
                 .map(|_| FecGroup::new(data_packets, repair_packets))
                 .collect(),
+            data_total: u64::from(fec.group_count) * u64::from(fec.data_packets),
+            received_data: 0,
             bytes: 0,
             ready: None,
         }
@@ -1234,8 +1276,16 @@ impl FecFrame {
         Some(unit)
     }
 
+    /// Data packets this frame announced but never received on the wire.
+    ///
+    /// At completion this is exactly the number [`recover`] rebuilt; when the
+    /// frame is abandoned it is every data packet the decoder will never see.
+    fn missing_data(&self) -> u64 {
+        self.data_total.saturating_sub(self.received_data)
+    }
+
     fn expired(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.created) >= FEC_FRAME_DEADLINE
+        now.saturating_duration_since(self.last_packet) >= FEC_FRAME_DEADLINE
     }
 }
 
@@ -1280,10 +1330,43 @@ fn drain_ready(
         let mut frame = frames.remove(oldest);
         let data = frame.ready.take().expect("the oldest frame is ready");
         *last_delivered = Some(frame.seq);
+        let missing = frame.missing_data();
+        if missing > 0 {
+            out.lost.push(LostPackets {
+                stream,
+                packets: missing,
+            });
+        }
         out.frames.push(AssembledFrame {
             stream,
             seq: frame.seq,
             data,
+        });
+    }
+}
+
+/// Drop one buffered protected frame, counting it and its missing data.
+///
+/// Every data packet the frame announced but never received on the wire is
+/// loss, whether the frame expired, contradicted itself or was displaced by
+/// the cap. FEC-recovered shards are included: they were not received.
+fn abandon_frame(
+    state: &mut StreamAssembly,
+    index: usize,
+    stream: StreamId,
+    out: &mut AssemblyOutput,
+) {
+    let frame = state.fec_frames.remove(index);
+    note_newest(&mut state.fec_abandoned, frame.seq);
+    out.abandoned.push(AbandonedFrame {
+        stream,
+        seq: frame.seq,
+    });
+    let missing = frame.missing_data();
+    if missing > 0 {
+        out.lost.push(LostPackets {
+            stream,
+            packets: missing,
         });
     }
 }
@@ -1302,9 +1385,10 @@ fn drain_ready(
 /// packet completes directly. A group missing data with at least one repair
 /// present is passed to [`recover`], and only the recovered bare payloads fill
 /// the slots. A frame is delivered once every group is complete, groups in
-/// `group_index` order and packets in index order; a frame that still has an
-/// incomplete group after [`FEC_FRAME_DEADLINE`] is abandoned and never
-/// decoded.
+/// `group_index` order and packets in index order; a frame with an incomplete
+/// group and no packet for [`FEC_FRAME_DEADLINE`] is abandoned and never
+/// decoded. Every accepted packet restarts that deadline, so a slowly arriving
+/// keyframe is never cut off while it is still making progress.
 ///
 /// Out-of-order delivery means a datagram from an older frame can arrive after
 /// a newer one has started. That late datagram is ignored: it must not reset
@@ -1427,8 +1511,10 @@ impl FrameAssembler {
     ///
     /// An unprotected datagram takes [`Self::push`] exactly. A protected one is
     /// slotted into its `(frame_seq, group_index)` group and may complete a
-    /// frame; `now` starts that frame's deadline and is the only clock the
-    /// protected path reads.
+    /// frame; `now` refreshes that frame's quiet-time deadline and is the only
+    /// clock the protected path reads. Every call first sweeps expired frames,
+    /// so a hole is abandoned as soon as the deadline passes even if the status
+    /// tick has not run.
     pub fn push_datagram(
         &mut self,
         header: &MediaHeader,
@@ -1436,35 +1522,33 @@ impl FrameAssembler {
         data: &[u8],
         now: Instant,
     ) -> AssemblyOutput {
-        match fec_extension(extensions) {
+        let mut out = self.expire(now);
+        let tail = match fec_extension(extensions) {
             FecExtension::Absent if !header.is_repair() => self.push_unprotected(header, data),
             FecExtension::Absent | FecExtension::Malformed => AssemblyOutput {
                 malformed_packets: 1,
                 ..AssemblyOutput::default()
             },
             FecExtension::Present(fec) => self.push_protected(header, &fec, data, now),
-        }
+        };
+        out.absorb(tail);
+        out
     }
 
     /// Abandon protected frames whose deadline has passed.
     ///
     /// Complete frames are still delivered: a frame held behind an incomplete
-    /// older one is not lost when that older frame expires. Callers should
-    /// sweep at least once per [`FEC_FRAME_DEADLINE`] so a stream that stopped
-    /// sending does not keep its buffered frames forever.
+    /// older one is not lost when that older frame expires. [`Self::push_datagram`]
+    /// sweeps on every datagram, so a live stream never waits for this; a caller
+    /// still sweeps on its idle tick so a stream that stopped sending does not
+    /// keep its buffered frames forever.
     pub fn expire(&mut self, now: Instant) -> AssemblyOutput {
         let mut out = AssemblyOutput::default();
         for (&stream, state) in self.streams.iter_mut() {
             let mut index = 0;
             while index < state.fec_frames.len() {
-                let frame = &state.fec_frames[index];
-                if frame.ready.is_none() && frame.expired(now) {
-                    let abandoned = state.fec_frames.remove(index);
-                    note_newest(&mut state.fec_abandoned, abandoned.seq);
-                    out.abandoned.push(AbandonedFrame {
-                        stream,
-                        seq: abandoned.seq,
-                    });
+                if state.fec_frames[index].ready.is_none() && state.fec_frames[index].expired(now) {
+                    abandon_frame(state, index, stream, &mut out);
                 } else {
                     index += 1;
                 }
@@ -1516,11 +1600,7 @@ impl FrameAssembler {
                 if is_newer(state.fec_frames[index].seq, seq) {
                     index += 1;
                 } else {
-                    let abandoned = state.fec_frames.remove(index);
-                    out.abandoned.push(AbandonedFrame {
-                        stream,
-                        seq: abandoned.seq,
-                    });
+                    abandon_frame(state, index, stream, &mut out);
                 }
             }
             drain_ready(
@@ -1587,12 +1667,7 @@ impl FrameAssembler {
                 if state.fec_frames.len() >= FEC_MAX_PENDING_FRAMES
                     && let Some(oldest) = oldest_frame(&state.fec_frames)
                 {
-                    let abandoned = state.fec_frames.remove(oldest);
-                    note_newest(&mut state.fec_abandoned, abandoned.seq);
-                    out.abandoned.push(AbandonedFrame {
-                        stream,
-                        seq: abandoned.seq,
-                    });
+                    abandon_frame(state, oldest, stream, &mut out);
                 }
                 state.fec_frames.push(FecFrame::new(seq, fec, now));
                 note_newest(&mut state.newest_seq, seq);
@@ -1604,12 +1679,7 @@ impl FrameAssembler {
         // A packet that disagrees proves the frame cannot be assembled from
         // one shape, so the whole frame is dropped rather than mixing shards.
         if !state.fec_frames[position].agrees_with(fec) {
-            let abandoned = state.fec_frames.remove(position);
-            note_newest(&mut state.fec_abandoned, abandoned.seq);
-            out.abandoned.push(AbandonedFrame {
-                stream,
-                seq: abandoned.seq,
-            });
+            abandon_frame(state, position, stream, &mut out);
             return out;
         }
 
@@ -1621,12 +1691,7 @@ impl FrameAssembler {
                 return out;
             }
             if frame.bytes + data.len() > MAX_FRAME_BYTES {
-                let abandoned = state.fec_frames.remove(position);
-                note_newest(&mut state.fec_abandoned, abandoned.seq);
-                out.abandoned.push(AbandonedFrame {
-                    stream,
-                    seq: abandoned.seq,
-                });
+                abandon_frame(state, position, stream, &mut out);
                 return out;
             }
 
@@ -1660,6 +1725,12 @@ impl FrameAssembler {
             // counting them again would make one packet look like two.
             if duplicate {
                 return out;
+            }
+            // An accepted packet restarts the quiet-time deadline. A keyframe
+            // still streaming in is never abandoned mid-arrival.
+            frame.last_packet = now;
+            if index < data_packets {
+                frame.received_data += 1;
             }
             frame.bytes += data.len();
             out.repaired_packets += group.finish(frame.data_packets, frame.repair_packets);
@@ -2247,6 +2318,9 @@ fn deliver_assembled(
 ) -> Result<(), String> {
     for abandoned in &output.abandoned {
         session.note_unrecoverable_frame(abandoned.stream);
+    }
+    for lost in &output.lost {
+        session.note_lost_packets(lost.stream, lost.packets);
     }
     counters.fec_malformed += output.malformed_packets;
     for frame in output.frames {
@@ -4135,6 +4209,234 @@ mod tests {
             "the complete frame is delivered in order once the hole expires"
         );
         assert!(no_frame_in_flight(&assembler));
+    }
+
+    /// The deadline is a quiet-time limit: a keyframe whose packets arrive
+    /// over more than `FEC_FRAME_DEADLINE` still assembles because every
+    /// accepted packet restarts the clock.
+    #[test]
+    fn a_keyframe_spread_beyond_the_deadline_still_assembles() {
+        let fec = fec_group(4, 0, 7, 1, 0);
+        let data = vec![
+            b"one".to_vec(),
+            b"two".to_vec(),
+            b"three".to_vec(),
+            b"four".to_vec(),
+        ];
+        let mut assembler = FrameAssembler::default();
+        let start = Instant::now();
+        let mut delivered = Vec::new();
+
+        // 9 ms apart: the fourth packet is 27 ms after the first, so the frame
+        // outlives the 25 ms deadline measured from its first packet, but no
+        // single gap reaches it.
+        for index in 0..4u16 {
+            let now = start + Duration::from_millis(9 * u64::from(index));
+            let out = push_fec(
+                &mut assembler,
+                &fec_packet(20, index, &fec, data[usize::from(index)].as_slice()),
+                now,
+            );
+            assert!(
+                out.abandoned.is_empty(),
+                "a frame still receiving packets is never expired"
+            );
+            delivered.extend(out.frames.into_iter().map(|frame| frame.data));
+        }
+
+        assert_eq!(delivered, vec![b"onetwothreefour".to_vec()]);
+        assert!(no_frame_in_flight(&assembler));
+    }
+
+    /// A hole is abandoned by the next datagram that arrives, not 100 ms later
+    /// on the status tick. The complete frame behind it is delivered in the
+    /// same push, and the hole's missing data is counted.
+    #[test]
+    fn a_hole_expires_on_the_next_packet_without_the_status_tick() {
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+        // Frame 5 promises two groups but only ever sends one.
+        let split = fec_group(1, 0, 7, 2, 0);
+        let out = push_fec(&mut assembler, &fec_packet(5, 0, &split, b"partial"), now);
+        assert!(out.frames.is_empty());
+        assert!(out.abandoned.is_empty());
+
+        // Frame 6 arrives after frame 5's quiet deadline, with no explicit
+        // `expire` call in between.
+        let later = now + FEC_FRAME_DEADLINE + Duration::from_millis(1);
+        let whole = fec_group(1, 0, 7, 1, 0);
+        let out = push_fec(&mut assembler, &fec_packet(6, 0, &whole, b"next"), later);
+
+        assert_eq!(out.abandoned, vec![AbandonedFrame { stream: 7, seq: 5 }]);
+        assert_eq!(
+            out.lost,
+            vec![LostPackets {
+                stream: 7,
+                packets: 1,
+            }],
+            "frame 5 announced two data packets and only one arrived"
+        );
+        assert_eq!(
+            out.frames,
+            vec![AssembledFrame {
+                stream: 7,
+                seq: 6,
+                data: b"next".to_vec(),
+            }],
+            "the hole does not hold the next frame for a status tick"
+        );
+        assert!(no_frame_in_flight(&assembler));
+    }
+
+    /// At 120 fps a frame starts every 8.3 ms, so at most four can be inside
+    /// the 25 ms deadline. The frame cap must never be what abandons one.
+    #[test]
+    fn the_pending_cap_does_not_pre_empt_the_deadline_at_120_fps() {
+        let fec = fec_group(2, 0, 7, 1, 0);
+        let mut assembler = FrameAssembler::default();
+        let start = Instant::now();
+        let spacing = Duration::from_micros(8_333);
+        let mut abandoned = Vec::new();
+        let mut most_pending = 0;
+
+        // Every frame sends only its first data packet, so each stays pending
+        // until its own deadline passes. Twenty-four frames span ~200 ms, long
+        // enough for several to expire legitimately.
+        for seq in 0..24u32 {
+            let now = start + spacing * seq;
+            let out = push_fec(&mut assembler, &fec_packet(seq, 0, &fec, b"a"), now);
+            for frame in &out.abandoned {
+                let age = now.saturating_duration_since(start + spacing * frame.seq);
+                assert!(
+                    age >= FEC_FRAME_DEADLINE,
+                    "frame {} was abandoned after {age:?}, before its deadline",
+                    frame.seq
+                );
+            }
+            abandoned.extend(out.abandoned);
+            most_pending = most_pending.max(assembler.streams[&7].fec_frames.len());
+        }
+
+        assert!(!abandoned.is_empty(), "the oldest frames do expire");
+        assert!(
+            most_pending <= 4,
+            "at 120 fps four frames cover the deadline, not {most_pending}"
+        );
+        assert!(
+            assembler.streams[&7].fec_frames.len() <= 4,
+            "the cap is never reached, so it cannot pre-empt the deadline"
+        );
+    }
+
+    /// Data packets FEC rebuilt are lost data: they were not received. The
+    /// same frame reports them as repaired.
+    #[test]
+    fn a_lossy_protected_frame_reports_its_recovered_data_as_lost() {
+        let data = vec![b"p0".to_vec(), b"p1".to_vec(), b"p2".to_vec()];
+        let repairs = encode_repair(&data, 1).expect("repair shard");
+        let fec = fec_group(3, 1, 7, 1, 0);
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+
+        for packet in [
+            fec_packet(21, 0, &fec, data[0].as_slice()),
+            fec_packet(21, 2, &fec, data[2].as_slice()),
+        ] {
+            let out = push_fec(&mut assembler, &packet, now);
+            assert!(out.lost.is_empty(), "nothing is lost until the frame ends");
+            assert!(out.frames.is_empty());
+        }
+        let out = push_fec(
+            &mut assembler,
+            &fec_packet(21, 3, &fec, repairs[0].as_slice()),
+            now,
+        );
+
+        assert_eq!(out.repaired_packets, 1);
+        assert_eq!(
+            out.lost,
+            vec![LostPackets {
+                stream: 7,
+                packets: 1,
+            }],
+            "the one rebuilt packet was not received"
+        );
+        assert_eq!(
+            out.frames,
+            vec![AssembledFrame {
+                stream: 7,
+                seq: 21,
+                data: b"p0p1p2".to_vec(),
+            }]
+        );
+    }
+
+    /// A frame that received every data packet reports no loss.
+    #[test]
+    fn a_clean_protected_frame_reports_no_loss() {
+        let fec = fec_group(2, 1, 7, 1, 0);
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+
+        let first = push_fec(&mut assembler, &fec_packet(22, 0, &fec, b"a"), now);
+        assert!(first.lost.is_empty());
+        let out = push_fec(&mut assembler, &fec_packet(22, 1, &fec, b"b"), now);
+        assert_eq!(
+            out.frames,
+            vec![AssembledFrame {
+                stream: 7,
+                seq: 22,
+                data: b"ab".to_vec(),
+            }]
+        );
+        assert!(out.lost.is_empty());
+        assert_eq!(out.repaired_packets, 0);
+    }
+
+    /// Losing every repair packet is not lost data: the frame decoded in full
+    /// from its data packets.
+    #[test]
+    fn repair_only_loss_does_not_inflate_data_loss() {
+        let fec = fec_group(2, 2, 7, 1, 0);
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+
+        let first = push_fec(&mut assembler, &fec_packet(23, 0, &fec, b"a"), now);
+        assert!(first.lost.is_empty());
+        let out = push_fec(&mut assembler, &fec_packet(23, 1, &fec, b"b"), now);
+        assert_eq!(
+            out.frames,
+            vec![AssembledFrame {
+                stream: 7,
+                seq: 23,
+                data: b"ab".to_vec(),
+            }],
+            "the data alone completes the frame; its repairs never arrived"
+        );
+        assert!(out.lost.is_empty(), "a lost repair is not lost data");
+        assert_eq!(out.repaired_packets, 0);
+    }
+
+    /// An abandoned frame loses every data packet it never received, and an
+    /// unreceived frame with no packets at all loses all of them.
+    #[test]
+    fn an_abandoned_frame_reports_all_missing_data() {
+        let fec = fec_group(3, 0, 7, 1, 0);
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+
+        let out = push_fec(&mut assembler, &fec_packet(24, 0, &fec, b"a"), now);
+        assert!(out.abandoned.is_empty());
+        let out = assembler.expire(now + FEC_FRAME_DEADLINE);
+        assert_eq!(out.abandoned, vec![AbandonedFrame { stream: 7, seq: 24 }]);
+        assert_eq!(
+            out.lost,
+            vec![LostPackets {
+                stream: 7,
+                packets: 2,
+            }],
+            "receiving one of three data packets leaves two missing"
+        );
     }
 
     /// The pending-frame cap bounds memory: the oldest frame is abandoned and

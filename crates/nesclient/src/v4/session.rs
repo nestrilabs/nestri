@@ -273,6 +273,21 @@ pub struct StreamState {
     pub descriptor: StreamDescriptor,
     /// Datagrams routed for this stream.
     pub datagrams: u64,
+    /// Data packets received on this stream.
+    ///
+    /// A data packet is one that carries a slice of its frame — `packet_index`
+    /// below the group's `data_packets`, or any packet of an unprotected
+    /// frame. Repair packets are excluded: they carry no frame payload, so
+    /// counting them as received would make a lossy stream look healthy. This
+    /// is the number a report sends as `received_packets`.
+    pub received_data_packets: u64,
+    /// Data packets known lost on this stream, cumulative.
+    ///
+    /// Filled by the client's FEC path through
+    /// [`ClientSession::note_lost_packets`]: a data packet FEC rebuilt is lost
+    /// even though its bytes were reconstructed, and an abandoned frame loses
+    /// every data packet it never received. Repair packets never count.
+    pub lost_packets: u64,
     /// Payload bytes routed for this stream.
     pub bytes: u64,
     /// Distinct `frame_seq` values seen on this stream.
@@ -938,6 +953,8 @@ impl ClientSession {
 
         let (
             datagrams,
+            received_data_packets,
+            lost_packets,
             bytes,
             frames,
             last_frame_seq,
@@ -948,6 +965,8 @@ impl ClientSession {
         ) = match self.streams.get(&stream) {
             Some(existing) => (
                 existing.datagrams,
+                existing.received_data_packets,
+                existing.lost_packets,
                 existing.bytes,
                 existing.frames,
                 existing.last_frame_seq,
@@ -956,7 +975,7 @@ impl ClientSession {
                 existing.unrecoverable_frames,
                 existing.burst,
             ),
-            None => (0, 0, 0, None, 0, 0, 0, None),
+            None => (0, 0, 0, 0, 0, None, 0, 0, 0, None),
         };
 
         if let Some(window) = stream_window
@@ -981,6 +1000,8 @@ impl ClientSession {
                 window: stream_window,
                 descriptor,
                 datagrams,
+                received_data_packets,
+                lost_packets,
                 bytes,
                 frames,
                 last_frame_seq,
@@ -1069,6 +1090,11 @@ impl ClientSession {
             return Ok(Vec::new());
         };
         state.datagrams += 1;
+        if fec.as_ref().map_or(!header.is_repair(), |fec| {
+            header.packet_index < fec.data_packets
+        }) {
+            state.received_data_packets += 1;
+        }
         state.bytes += data.len() as u64;
         state.note_packet(&header, fec.as_ref());
         if state.last_frame_seq != Some(header.frame_seq) {
@@ -1230,20 +1256,23 @@ impl ClientSession {
     /// not since the previous report: building a report does not reset those
     /// counters, so two reports in a row describe a cumulative total and a
     /// controller that wants a per-interval rate subtracts consecutive samples.
-    /// `received_packets` is the same cumulative count as
-    /// [`StreamState::datagrams`].
+    /// `received_packets` counts data packets only — repair packets carry no
+    /// frame payload, so they are excluded. `lost_packets` is the cumulative
+    /// data-packet loss the FEC path reports through
+    /// [`ClientSession::note_lost_packets`]; a packet FEC rebuilt counts as
+    /// lost and as repaired.
     ///
     /// `longest_burst` is the exception: it is the longest missing run measured
     /// since the last report, so building this report starts a new interval at
     /// zero. A controller that wants the worst run across reports keeps the
     /// maximum itself.
     ///
-    /// Values this core does not measure — loss, queue delay, RTT and decode
-    /// rate — are zero, and the path is [`PathKind::Unknown`]: a report is
-    /// evidence, and inventing numbers would be worse than saying nothing was
-    /// measured. `repaired_packets` and `unrecoverable_frames` come from the
-    /// FEC recovery counters the client video path fills; a session whose
-    /// caller never reports recovery there keeps reporting zero.
+    /// Values this core does not measure — queue delay, RTT and decode rate —
+    /// are zero, and the path is [`PathKind::Unknown`]: a report is evidence,
+    /// and inventing numbers would be worse than saying nothing was measured.
+    /// `repaired_packets` and `unrecoverable_frames` come from the FEC recovery
+    /// counters the client video path fills, as does `lost_packets`; a session
+    /// whose caller never reports recovery there keeps reporting zero.
     pub fn report(&mut self, sample_seq: u64) -> ClientOutput {
         let mut samples: Vec<StreamSample> = self
             .streams
@@ -1253,9 +1282,9 @@ impl ClientSession {
                     stream_id: state.stream,
                     frames: state.frames,
                     bytes: state.bytes,
-                    lost_packets: 0,
+                    lost_packets: state.lost_packets,
                     repaired_packets: state.repaired_packets,
-                    received_packets: state.datagrams,
+                    received_packets: state.received_data_packets,
                     longest_burst: state.longest_burst,
                     unrecoverable_frames: state.unrecoverable_frames,
                     queue_delay_us: 0,
@@ -1301,6 +1330,22 @@ impl ClientSession {
             return false;
         };
         state.repaired_packets = state.repaired_packets.saturating_add(packets);
+        true
+    }
+
+    /// Record data packets known lost on a stream.
+    ///
+    /// Returns `false` when this session routes no such stream, so a caller
+    /// cannot attach the count to a stream it never received. The client FEC
+    /// path calls this for a protected frame that completed with missing data
+    /// shards (the ones [`nesprotocol::v4::fec::recover`] rebuilt) and for every
+    /// data packet of a frame it abandoned. Repair packets never reach here: a
+    /// lost repair packet is not lost data.
+    pub fn note_lost_packets(&mut self, stream: StreamId, packets: u64) -> bool {
+        let Some(state) = self.streams.get_mut(&stream) else {
+            return false;
+        };
+        state.lost_packets = state.lost_packets.saturating_add(packets);
         true
     }
 
@@ -3128,6 +3173,64 @@ mod tests {
             other => panic!("expected a report, got {other:?}"),
         };
         assert_eq!(report.samples[0].repaired_packets, 5);
+    }
+
+    #[test]
+    fn lost_packets_are_reported_against_their_stream() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        assert!(session.note_lost_packets(9, 3));
+        assert!(session.note_lost_packets(9, 2));
+        assert!(
+            !session.note_lost_packets(99, 1),
+            "a stream this session never routed has no counter to bump"
+        );
+
+        let report = match session.report(0) {
+            ClientOutput::Feedback(report) => report,
+            other => panic!("expected a report, got {other:?}"),
+        };
+        assert_eq!(report.samples[0].lost_packets, 5);
+        assert_eq!(
+            report.samples[0].received_packets, 0,
+            "counting loss does not invent received packets"
+        );
+    }
+
+    #[test]
+    fn repair_packets_are_not_counted_as_received_data() {
+        let mut session = ClientSession::new(profile());
+        select(&mut session, 7);
+        assign(&mut session, 7, 9);
+
+        // Four data packets and two repairs all arrive.
+        for index in 0..4 {
+            media(
+                &mut session,
+                datagram_fec_packet(9, 1, fec_group(4, 2, 0), index, b"d"),
+            );
+        }
+        for index in 4..6 {
+            media(
+                &mut session,
+                datagram_fec_packet(9, 1, fec_group(4, 2, 0), index, b"r"),
+            );
+        }
+
+        let report = match session.report(0) {
+            ClientOutput::Feedback(report) => report,
+            other => panic!("expected a report, got {other:?}"),
+        };
+        assert_eq!(
+            report.samples[0].received_packets, 4,
+            "the two repair packets carry no frame data"
+        );
+        assert_eq!(
+            report.samples[0].lost_packets, 0,
+            "losing nothing means nothing was lost"
+        );
     }
 
     #[test]
