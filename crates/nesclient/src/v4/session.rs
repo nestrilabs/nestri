@@ -1305,6 +1305,12 @@ impl ClientSession {
 
     /// Record one frame abandoned because a FEC group could not be completed.
     ///
+    /// A frame can only be abandoned while at least one of its data packets is
+    /// missing, so this also raises the interval's missing-run floor to one
+    /// packet. That makes a whole group or a whole frame visible to a
+    /// controller even though neither announced a packet index the burst
+    /// tracker could walk.
+    ///
     /// Returns `false` when this session routes no such stream, so a caller
     /// cannot attach the count to a stream it never received. Client FEC
     /// recovery calls this when a frame's deadline passes with a group still
@@ -1315,6 +1321,7 @@ impl ClientSession {
             return false;
         };
         state.unrecoverable_frames += 1;
+        state.longest_burst = state.longest_burst.max(1);
         true
     }
 
@@ -3149,6 +3156,10 @@ mod tests {
             other => panic!("expected a report, got {other:?}"),
         };
         assert_eq!(report.samples[0].unrecoverable_frames, 1);
+        assert_eq!(
+            report.samples[0].longest_burst, 1,
+            "an abandoned frame implies a missing run of at least one packet"
+        );
         assert_eq!(
             report.samples[0].received_packets, 0,
             "counting an abandoned frame does not invent received packets"

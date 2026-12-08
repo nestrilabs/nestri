@@ -136,6 +136,16 @@ const FEC_FRAME_DEADLINE: Duration = Duration::from_millis(25);
 /// deadline at that rate.
 const FEC_MAX_PENDING_FRAMES: usize = 8;
 
+/// The most frame-sequence gaps one observation may account for.
+///
+/// A `frame_seq` is 32-bit, so a corrupt or reset peer can name a jump of
+/// billions. Every skipped sequence is reported as one unrecoverable frame,
+/// but materialising that many entries would let one datagram pin memory.
+/// A real outage this long is indistinguishable from a stream restart, and
+/// the host only needs the delta to be nonzero; 256 frames (over two seconds
+/// at 120 fps) keeps the floor honest and the allocation bounded.
+const MAX_GAP_FRAMES: u32 = 256;
+
 /// What the v4 path needs from the command line and the ticket.
 #[derive(Debug, Clone)]
 pub struct V4SessionConfig {
@@ -1298,12 +1308,24 @@ impl FecFrame {
         Some(unit)
     }
 
+    /// Groups that never announced their shape because no packet arrived.
+    ///
+    /// A group is allocated by its first packet. An absent group has no `K`,
+    /// so its true data count is unknown; [`abandon_frame`] charges it a floor
+    /// of one lost data packet instead of inventing a group size.
+    fn absent_groups(&self) -> u8 {
+        let allocated = self.groups.iter().filter(|group| group.is_some()).count();
+        u8::try_from(usize::from(self.group_count) - allocated).unwrap_or(u8::MAX)
+    }
+
     /// Data packets this frame announced but never received on the wire.
     ///
     /// At completion this is exactly the number [`recover`] rebuilt; when the
     /// frame is abandoned it is every data packet the decoder will never see.
     /// It sums each allocated group's own `K`; a group whose first packet
-    /// never arrived announced no shape, so its data cannot be counted.
+    /// never arrived announced no shape, so its data cannot be counted here.
+    /// [`abandon_frame`] adds one lost packet per absent group on top, a
+    /// defensible lower bound rather than a fabricated `K`.
     fn missing_data(&self) -> u64 {
         self.groups
             .iter()
@@ -1334,6 +1356,48 @@ fn note_newest(newest: &mut Option<u32>, seq: u32) {
         Some(current) if !is_newer(seq, current) => {}
         _ => *newest = Some(seq),
     }
+}
+
+/// Account the `frame_seq` values skipped since this stream's last observation.
+///
+/// A frame that never sent a single datagram opens no [`FecFrame`] and no
+/// [`PartialFrame`], so only the sequence gap can reveal it. Each skipped
+/// sequence is reported as one abandoned frame with a floor of one lost data
+/// packet; the real frame's packet count was never announced, so inventing a
+/// full `K` would overstate the loss. Marking those sequences abandoned also
+/// keeps a late straggler from opening a frame the receiver already gave up
+/// on. [`MAX_GAP_FRAMES`] bounds the work one corrupt jump can cause.
+fn note_frame_gap(
+    state: &mut StreamAssembly,
+    stream: StreamId,
+    seq: u32,
+    out: &mut AssemblyOutput,
+) {
+    let Some(previous) = state.observed_seq else {
+        state.observed_seq = Some(seq);
+        return;
+    };
+    if !is_newer(seq, previous) {
+        return;
+    }
+    state.observed_seq = Some(seq);
+
+    let missing = seq
+        .wrapping_sub(previous)
+        .saturating_sub(1)
+        .min(MAX_GAP_FRAMES);
+    if missing == 0 {
+        return;
+    }
+    for offset in 1..=missing {
+        let seq = previous.wrapping_add(offset);
+        note_newest(&mut state.fec_abandoned, seq);
+        out.abandoned.push(AbandonedFrame { stream, seq });
+    }
+    out.lost.push(LostPackets {
+        stream,
+        packets: u64::from(missing),
+    });
 }
 
 /// Deliver complete frames from the front of the pending list, oldest first.
@@ -1377,7 +1441,10 @@ fn drain_ready(
 ///
 /// Every data packet the frame announced but never received on the wire is
 /// loss, whether the frame expired, contradicted itself or was displaced by
-/// the cap. FEC-recovered shards are included: they were not received.
+/// the cap. FEC-recovered shards are included: they were not received. A
+/// group that never announced a shape contributes one lost packet as a lower
+/// bound; its real `K` never arrived, so counting a full group would invent
+/// loss.
 fn abandon_frame(
     state: &mut StreamAssembly,
     index: usize,
@@ -1390,7 +1457,9 @@ fn abandon_frame(
         stream,
         seq: frame.seq,
     });
-    let missing = frame.missing_data();
+    let missing = frame
+        .missing_data()
+        .saturating_add(u64::from(frame.absent_groups()));
     if missing > 0 {
         out.lost.push(LostPackets {
             stream,
@@ -1443,6 +1512,11 @@ struct StreamAssembly {
     in_flight: Option<PartialFrame>,
     /// The newest `frame_seq` accepted for this stream, protected or not.
     newest_seq: Option<u32>,
+    /// The highest `frame_seq` observed for this stream, accepted or not.
+    ///
+    /// A gap between consecutive observations is a frame that never arrived
+    /// at all: it opened no assembly entry, so nothing else can count it.
+    observed_seq: Option<u32>,
     /// The last `frame_seq` handed to the decoder. Anything at or behind this
     /// is a duplicate and is dropped.
     last_delivered: Option<u32>,
@@ -1613,6 +1687,11 @@ impl FrameAssembler {
             );
         }
 
+        {
+            let state = self.streams.entry(stream).or_default();
+            note_frame_gap(state, stream, seq, &mut out);
+        }
+
         let Some(unit) = self.push(header, data) else {
             return out;
         };
@@ -1685,6 +1764,8 @@ impl FrameAssembler {
         {
             return out;
         }
+
+        note_frame_gap(state, stream, seq, &mut out);
 
         let position = match state.fec_frames.iter().position(|frame| frame.seq == seq) {
             Some(position) => position,
@@ -4194,10 +4275,11 @@ mod tests {
         assert!(no_frame_in_flight(&assembler));
     }
 
-    /// A frame whose second group never arrives is abandoned at its deadline
-    /// and never delivered from its first group alone.
+    /// A frame whose second group never arrives is abandoned at its deadline,
+    /// never delivered from its first group alone, and not reported as zero
+    /// loss: the absent group contributes one packet as a lower bound.
     #[test]
-    fn a_frame_with_a_lost_group_is_abandoned_and_never_delivered() {
+    fn a_frame_with_a_lost_group_is_unrecoverable_and_never_delivered() {
         let group0 = vec![b"a".to_vec(), b"b".to_vec()];
         let repairs0 = encode_repair(&group0, 1).expect("group 0 repair");
         let fec0 = fec_group(2, 1, 7, 2, 0);
@@ -4221,6 +4303,14 @@ mod tests {
         assert!(early.abandoned.is_empty(), "the deadline has not passed");
         let late = assembler.expire(now + FEC_FRAME_DEADLINE);
         assert_eq!(late.abandoned, vec![AbandonedFrame { stream: 7, seq: 5 }]);
+        assert_eq!(
+            late.lost,
+            vec![LostPackets {
+                stream: 7,
+                packets: 1,
+            }],
+            "the absent group never announced K, so it counts as one packet, not zero"
+        );
         assert!(late.frames.is_empty());
         assert!(no_frame_in_flight(&assembler));
 
@@ -4228,6 +4318,98 @@ mod tests {
         // deliver a picture with group 0's bytes missing.
         let resurrect = push_fec(&mut assembler, &fec_packet(5, 0, &fec1, b"c"), now);
         assert!(resurrect.frames.is_empty());
+        assert!(no_frame_in_flight(&assembler));
+    }
+
+    /// A frame sequence that never sends a datagram opens no assembler entry,
+    /// so the gap between arrivals is the only evidence it existed. Each
+    /// skipped sequence is unrecoverable and costs at least one data packet.
+    #[test]
+    fn a_frame_sequence_gap_is_an_unrecoverable_lost_frame() {
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+
+        let first = assembler.push_datagram(&header(5, 0, 1), &[], b"a", now);
+        assert_eq!(first.frames.len(), 1, "frame 5 arrives and is delivered");
+
+        // Frame 8 starts: frames 6 and 7 never arrived at all.
+        let gap = assembler.push_datagram(&header(8, 0, 2), &[], b"h", now);
+        assert_eq!(
+            gap.abandoned,
+            vec![
+                AbandonedFrame { stream: 7, seq: 6 },
+                AbandonedFrame { stream: 7, seq: 7 },
+            ],
+            "both skipped sequences are unrecoverable frames"
+        );
+        assert_eq!(
+            gap.lost,
+            vec![LostPackets {
+                stream: 7,
+                packets: 2,
+            }],
+            "one lost packet floor per frame the sender never delivered"
+        );
+        assert!(gap.frames.is_empty());
+
+        // The rest of frame 8 must not count the same gap again.
+        let rest = assembler.push_datagram(&header(8, 1, 2), &[], b"i", now);
+        assert!(rest.abandoned.is_empty());
+        assert!(rest.lost.is_empty());
+        assert_eq!(
+            rest.frames,
+            vec![AssembledFrame {
+                stream: 7,
+                seq: 8,
+                data: b"hi".to_vec(),
+            }]
+        );
+    }
+
+    /// The protected path sees the same gap, counts it once, and refuses to
+    /// let a late packet from a skipped sequence open a second copy.
+    #[test]
+    fn a_protected_frame_gap_is_counted_once_and_cannot_be_resurrected() {
+        let fec = fec_group(2, 0, 7, 1, 0);
+        let mut assembler = FrameAssembler::default();
+        let now = Instant::now();
+
+        for packet in [fec_packet(5, 0, &fec, b"a"), fec_packet(5, 1, &fec, b"b")] {
+            let out = push_fec(&mut assembler, &packet, now);
+            assert!(out.abandoned.is_empty());
+        }
+
+        let gap = push_fec(&mut assembler, &fec_packet(8, 0, &fec, b"h"), now);
+        assert_eq!(
+            gap.abandoned,
+            vec![
+                AbandonedFrame { stream: 7, seq: 6 },
+                AbandonedFrame { stream: 7, seq: 7 },
+            ]
+        );
+        assert_eq!(
+            gap.lost,
+            vec![LostPackets {
+                stream: 7,
+                packets: 2,
+            }]
+        );
+
+        // A late packet from a sequence the gap already counted is refused,
+        // and does not produce a second abandonment.
+        let late = push_fec(&mut assembler, &fec_packet(6, 0, &fec, b"late"), now);
+        assert!(late.abandoned.is_empty());
+        assert!(late.lost.is_empty());
+
+        let rest = push_fec(&mut assembler, &fec_packet(8, 1, &fec, b"i"), now);
+        assert_eq!(
+            rest.frames,
+            vec![AssembledFrame {
+                stream: 7,
+                seq: 8,
+                data: b"hi".to_vec(),
+            }]
+        );
         assert!(no_frame_in_flight(&assembler));
     }
 

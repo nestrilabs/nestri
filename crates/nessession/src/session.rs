@@ -273,6 +273,14 @@ struct ClientSession {
     /// Lost and received packets measured between the previous accepted report
     /// and the latest one. `(0, 0)` for a first report or a regressed counter.
     loss_delta: (u64, u64),
+    /// The cumulative `unrecoverable_frames` of the previous accepted report.
+    ///
+    /// Like loss, the policy acts on the interval delta, so the first report
+    /// only establishes this baseline. A regressed counter rebaselines.
+    previous_unrecoverable: Option<u64>,
+    /// Frames abandoned between the previous accepted report and the latest
+    /// one. `0` for a first report or a regressed counter.
+    unrecoverable_delta: u64,
     /// Datagrams this session has put on the wire since it was created.
     ///
     /// The repair policy does not read it: it derives loss from the deltas of
@@ -301,8 +309,14 @@ impl ClientSession {
     /// The frame's payload joins the report window before the allowance is
     /// read, so the cap is always 25% of the payload the window has carried,
     /// including this frame. A session with no report, or an interval of zero
-    /// loss and zero burst, plans no protection at all: `R = 0` and the frame
-    /// leaves in the Plan 2A shape.
+    /// loss and zero burst and no new unrecoverable frames, plans no
+    /// protection at all: `R = 0` and the frame leaves in the Plan 2A shape.
+    ///
+    /// A whole group or frame can vanish without announcing a single data
+    /// packet, so its loss ratio and burst stay zero. A positive
+    /// `unrecoverable_delta` is the measured evidence of that event: the plan
+    /// then assumes at least the 25% fractional cap and a one-packet burst,
+    /// which is enough to produce repairs without inventing a frame size.
     fn repair_plan(&mut self, frame: &EncodedFrame) -> RepairPlan {
         let frame_bytes: u64 = frame.data.iter().map(|payload| payload.len() as u64).sum();
         self.window_payload_bytes = self.window_payload_bytes.saturating_add(frame_bytes);
@@ -312,8 +326,12 @@ impl ClientSession {
         let Some(sample) = self.last_sample else {
             return RepairPlan::Fixed(0);
         };
-        let (loss_ppm, burst) =
+        let (mut loss_ppm, mut burst) =
             measured_loss(self.loss_delta.0, self.loss_delta.1, sample.longest_burst);
+        if self.unrecoverable_delta > 0 {
+            loss_ppm = loss_ppm.max(FRACTIONAL_CAP_PPM);
+            burst = burst.max(1);
+        }
         if loss_ppm == 0 && burst == 0 {
             return RepairPlan::Fixed(0);
         }
@@ -1031,6 +1049,8 @@ impl HostSession {
             last_sample_seq: None,
             previous_loss: None,
             loss_delta: (0, 0),
+            previous_unrecoverable: None,
+            unrecoverable_delta: 0,
             sent_packets: 0,
             window_payload_bytes: 0,
             window_repair_bytes: 0,
@@ -1176,6 +1196,17 @@ impl HostSession {
                     Some(_) => (0, 0),
                 };
                 session.previous_loss = Some(counters);
+                // An unrecoverable frame is the only evidence of a group or
+                // frame that vanished before announcing a single packet, so it
+                // is measured over the same interval and with the same
+                // baseline/regression rule as loss.
+                let unrecoverable = sample.unrecoverable_frames;
+                session.unrecoverable_delta = match session.previous_unrecoverable {
+                    None => 0,
+                    Some(previous) if unrecoverable >= previous => unrecoverable - previous,
+                    Some(_) => 0,
+                };
+                session.previous_unrecoverable = Some(unrecoverable);
                 // A new sample opens a new report window. The byte budget is
                 // measured against the payload encoded from here on, never
                 // against a window whose report has already been replaced;
@@ -1315,6 +1346,8 @@ impl HostSession {
             last_sample_seq,
             previous_loss,
             loss_delta,
+            previous_unrecoverable,
+            unrecoverable_delta,
             sent_packets,
             window_payload_bytes,
             window_repair_bytes,
@@ -1345,6 +1378,8 @@ impl HostSession {
                         last_sample_seq,
                         previous_loss,
                         loss_delta,
+                        previous_unrecoverable,
+                        unrecoverable_delta,
                         sent_packets,
                         window_payload_bytes,
                         window_repair_bytes,
@@ -1506,6 +1541,13 @@ fn measured_loss(lost_packets: u64, received_packets: u64, burst: u16) -> (u32, 
     };
     (loss_ppm, burst)
 }
+
+/// The loss fraction assumed when a whole group or frame disappeared.
+///
+/// It is the same 25% ceiling the repair byte budget uses, not a new policy
+/// knob: an event that announced no packet shape still has to ask for parity,
+/// and the plan keeps its 32-packet and byte-budget ceilings above this floor.
+const FRACTIONAL_CAP_PPM: u32 = 250_000;
 
 /// How one encoded frame's groups are protected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2766,6 +2808,145 @@ mod tests {
         assert_eq!(session.window_payload_bytes, 0);
         assert_eq!(session.window_repair_bytes, 0);
         assert_eq!(host.latest_sample_seq(1, 7), Some(3));
+    }
+
+    /// A whole group or frame can vanish without announcing a packet, so the
+    /// loss ratio and burst stay zero. The unrecoverable delta is the measured
+    /// evidence, and it must raise the plan with no clock involved.
+    #[test]
+    fn an_unrecoverable_frame_delta_raises_repairs_without_a_timer() {
+        let (factory, _log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
+        host.handle(control(1, subscribe(7, &shared)));
+        let stream = host.session(1, 7).expect("a session").stream_id;
+        let report = |sample_seq, sample| ReceiverReport {
+            sample_seq,
+            samples: vec![sample],
+        };
+
+        // The first report is only the baseline.
+        host.handle(HostInput::Report {
+            client: 1,
+            report: report(1, measured(stream, 0, 100, 0)),
+        });
+        let abandoned = StreamSample {
+            unrecoverable_frames: 2,
+            ..measured(stream, 0, 100, 0)
+        };
+        host.handle(HostInput::Report {
+            client: 1,
+            report: report(2, abandoned),
+        });
+
+        let id = host.session_id_for(1, 7).expect("a session");
+        let frame = EncodedFrame {
+            data: vec![vec![0x11; 100]; 10],
+            keyframe: false,
+        };
+        let plan = host
+            .sessions
+            .get_mut(&id)
+            .expect("the session")
+            .repair_plan(&frame);
+        match plan {
+            RepairPlan::Measured {
+                loss_ppm,
+                burst,
+                byte_budget,
+            } => {
+                assert_eq!(
+                    loss_ppm, FRACTIONAL_CAP_PPM,
+                    "a wiped group must assume at least the fractional cap"
+                );
+                assert_eq!(burst, 1, "and at least a one-packet burst");
+                assert!(byte_budget > 0, "the window still has repair bytes");
+            }
+            other => panic!("expected a measured plan, got {other:?}"),
+        }
+
+        // A replay of the same sample must not add the same delta again.
+        host.handle(HostInput::Report {
+            client: 1,
+            report: report(2, abandoned),
+        });
+        assert_eq!(
+            host.sessions
+                .get(&id)
+                .expect("the session")
+                .unrecoverable_delta,
+            2,
+            "a replayed report is stale: its cumulative count is not re-deltad"
+        );
+    }
+
+    /// The unrecoverable floor lasts exactly one report interval. A later
+    /// sample with the same cumulative count and no new loss plans no parity.
+    #[test]
+    fn a_clean_unrecoverable_interval_returns_to_no_repair() {
+        let (factory, _log, _active) = mock(4);
+        let mut host = HostSession::new(factory);
+        host.window_opened(window(7));
+        let shared = profile(1, 4_000);
+        host.handle(control(1, hello(&shared)));
+        host.handle(control(1, subscribe(7, &shared)));
+        let stream = host.session(1, 7).expect("a session").stream_id;
+        let report = |sample_seq, sample| ReceiverReport {
+            sample_seq,
+            samples: vec![sample],
+        };
+
+        host.handle(HostInput::Report {
+            client: 1,
+            report: report(1, measured(stream, 0, 100, 0)),
+        });
+        let abandoned = StreamSample {
+            unrecoverable_frames: 2,
+            ..measured(stream, 0, 100, 0)
+        };
+        host.handle(HostInput::Report {
+            client: 1,
+            report: report(2, abandoned),
+        });
+
+        let id = host.session_id_for(1, 7).expect("a session");
+        let frame = EncodedFrame {
+            data: vec![vec![0x11; 100]; 10],
+            keyframe: false,
+        };
+        assert!(matches!(
+            host.sessions
+                .get_mut(&id)
+                .expect("the session")
+                .repair_plan(&frame),
+            RepairPlan::Measured { .. }
+        ));
+
+        // Same cumulative unrecoverable count, no new lost packets: clean.
+        host.handle(HostInput::Report {
+            client: 1,
+            report: report(3, measured(stream, 0, 200, 0)),
+        });
+        {
+            let session = host.sessions.get_mut(&id).expect("the session");
+            assert_eq!(session.unrecoverable_delta, 0);
+            assert_eq!(session.repair_plan(&frame), RepairPlan::Fixed(0));
+        }
+
+        // A stale replay after the clean interval cannot re-arm the floor.
+        host.handle(HostInput::Report {
+            client: 1,
+            report: report(2, abandoned),
+        });
+        assert_eq!(
+            host.sessions
+                .get(&id)
+                .expect("the session")
+                .unrecoverable_delta,
+            0
+        );
     }
 
     #[test]
