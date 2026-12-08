@@ -1406,10 +1406,12 @@ const MAX_GROUP_DATA_PACKETS: usize = 224;
 /// invents one. The transport that sends the datagram may restamp it at the
 /// socket; the session's job is to carry what capture supplied.
 ///
-/// The group id is derived from `frame_seq` and the group's index, so every
-/// group of one frame names a distinct group while every packet in a group
-/// repeats the same id. The receiver keys its buffers by `frame_seq` and
-/// `group_index`, so the id only has to be an equality token.
+/// The group id is derived from `frame_seq` and the group's index, so it is
+/// unique across a stream as well as within one frame: every group of one
+/// frame names a distinct group, and no later frame reuses an earlier id.
+/// Every packet in a group repeats the same id. The receiver keys its buffers
+/// by `frame_seq` and `group_index`, so the id only has to be an equality
+/// token.
 fn packetise(
     stream_id: StreamId,
     frame_seq: u32,
@@ -1482,9 +1484,7 @@ fn packetise(
             scheme_id: FEC_SCHEME_RS,
             data_packets,
             repair_packets: repair,
-            group: frame_seq
-                .wrapping_mul(u32::from(group_count))
-                .wrapping_add(group_index as u32),
+            group: frame_seq.wrapping_mul(256).wrapping_add(group_index as u32),
             group_count,
             group_index: group_index as u8,
         };
