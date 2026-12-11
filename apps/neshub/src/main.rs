@@ -668,7 +668,7 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
     // `config.codec_id` is only this constructor's non-zero guard: which codec a
     // window carries is decided per window by the source map and the layer
     // entry, so this value names the reference codec, not a process-wide pin.
-    let host = V4Host::new_with_catalog(
+    let mut host = V4Host::new_with_catalog(
         factory,
         Arc::clone(&store),
         Box::new(importer),
@@ -682,6 +682,13 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
         },
     )
     .with_input_sink(Some(input_sink));
+    // One encode thread per session, before any client can subscribe: a
+    // session created under this factory hands its frame to a worker and
+    // reports the hold, so the compositor's buffer is acknowledged when the
+    // last reader is done instead of when the host loop returned. The owner
+    // loop selects on the host's encode wake, so a completion reaches it
+    // without a polling tick.
+    host.enable_worker_encodes();
 
     let (events, events_rx) = tokio::sync::mpsc::channel::<V4Event>(64);
     // The compositor's catalog socket. A missing compositor is not a failure:

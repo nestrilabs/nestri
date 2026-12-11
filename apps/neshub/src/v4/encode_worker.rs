@@ -69,6 +69,7 @@ use nessession::{
     CapturedFrame, EncodeError, EncodeWorkerFactory, EncodeWorkerHandle, EncodedFrame,
     FrameEncoder, WorkerResult, WorkerSubmit,
 };
+use tokio::sync::Notify;
 
 use super::compositor_import::ImportedWindow;
 use super::frame_store::{CompositorFrameStore, StoredFrame};
@@ -315,12 +316,25 @@ impl<F: StoredFrame + Send + Sync + 'static> EncodeWorker<F> {
     where
         E: FrameEncoder + 'static,
     {
+        Self::spawn_waking(encoder, None)
+    }
+
+    /// The same, raising `wake` for every completion the worker posts.
+    ///
+    /// The host loop selects on that one signal instead of polling each
+    /// worker's channel: a completion that arrives after the loop drained the
+    /// last result leaves a permit behind, so the next wait returns
+    /// immediately and nothing is lost between two iterations.
+    pub fn spawn_waking<E>(encoder: E, wake: Option<Arc<Notify>>) -> std::io::Result<Self>
+    where
+        E: FrameEncoder + 'static,
+    {
         let shared = Arc::new(Shared::new());
         let (sender, completions) = mpsc::sync_channel(COMPLETION_CAPACITY);
         let worker_shared = Arc::clone(&shared);
         let thread = thread::Builder::new()
             .name("neshub-encode".to_owned())
-            .spawn(move || run(encoder, worker_shared, sender))?;
+            .spawn(move || run(encoder, worker_shared, sender, wake))?;
         Ok(Self {
             shared,
             completions,
@@ -494,7 +508,6 @@ pub struct WorkerDispatch<F: StoredFrame = ImportedWindow> {
     worker: EncodeWorker<F>,
     store: Arc<CompositorFrameStore<F>>,
 }
-
 impl<F: StoredFrame> WorkerDispatch<F> {
     /// Wrap `worker` so it holds frames from `store`.
     pub fn new(worker: EncodeWorker<F>, store: Arc<CompositorFrameStore<F>>) -> Self {
@@ -564,18 +577,26 @@ fn worker_result(completion: EncodeCompletion) -> WorkerResult {
 
 /// Creates workers that read one compositor host's frame store.
 ///
-/// A compositor host installs one of these with
-/// `HostSession::enable_async_encode`; each session's encoder then runs on its
-/// own thread and the store's imported images are held for exactly as long as
-/// an encode reads them.
+/// A compositor host installs one of these with `HostSession::enable_async_encode`;
+/// each session's encoder then runs on its own thread and the store's imported
+/// images are held for exactly as long as an encode reads them.
+///
+/// Every worker also raises the host's one wake when it posts a completion, so
+/// the owner loop can select on encode progress instead of polling.
 pub struct WorkerDispatchFactory<F: StoredFrame = ImportedWindow> {
     store: Arc<CompositorFrameStore<F>>,
+    /// The host loop's signal that a worker has a completion waiting.
+    wake: Arc<Notify>,
 }
 
 impl<F: StoredFrame> WorkerDispatchFactory<F> {
-    /// A factory whose workers read `store`.
-    pub fn new(store: Arc<CompositorFrameStore<F>>) -> Self {
-        Self { store }
+    /// A factory whose workers read `store` and raise `wake` when done.
+    ///
+    /// `wake` is the host's own signal: the loop waits on that one `Arc` and
+    /// drains every session, so one session's completion never has to be
+    /// attributed to the worker that produced it.
+    pub fn new(store: Arc<CompositorFrameStore<F>>, wake: Arc<Notify>) -> Self {
+        Self { store, wake }
     }
 }
 
@@ -585,9 +606,14 @@ impl<F: StoredFrame + Send + Sync + 'static> EncodeWorkerFactory for WorkerDispa
         encoder: Box<dyn FrameEncoder>,
         window: WindowId,
     ) -> Result<Box<dyn EncodeWorkerHandle>, EncodeError> {
-        let worker = EncodeWorker::spawn(encoder).map_err(|error| EncodeError::Failed {
-            reason: format!("could not start the encode worker for window {window}: {error}"),
-        })?;
+        let worker =
+            EncodeWorker::spawn_waking(encoder, Some(Arc::clone(&self.wake))).map_err(|error| {
+                EncodeError::Failed {
+                    reason: format!(
+                        "could not start the encode worker for window {window}: {error}"
+                    ),
+                }
+            })?;
         Ok(Box::new(WorkerDispatch::new(
             worker,
             Arc::clone(&self.store),
@@ -596,12 +622,26 @@ impl<F: StoredFrame + Send + Sync + 'static> EncodeWorkerFactory for WorkerDispa
 }
 
 /// The worker thread: apply commands until stopped or an encoder panics.
-fn run<F, E>(mut encoder: E, shared: Arc<Shared<F>>, completions: SyncSender<EncodeCompletion>)
-where
+fn run<F, E>(
+    mut encoder: E,
+    shared: Arc<Shared<F>>,
+    completions: SyncSender<EncodeCompletion>,
+    wake: Option<Arc<Notify>>,
+) where
     F: StoredFrame + Send + Sync + 'static,
     E: FrameEncoder,
 {
     let _finish = FinishOnDrop { shared: &shared };
+    // One place posts a completion, so one place raises the host's wake: after
+    // the completion is in its channel, never before (a wake that precedes the
+    // result would make the loop drain nothing and wait again).
+    let post = |completion: EncodeCompletion| {
+        let sent = completions.send(completion).is_ok();
+        if let Some(wake) = &wake {
+            wake.notify_one();
+        }
+        sent
+    };
     loop {
         let Some(command) = shared.next_command() else {
             break;
@@ -611,7 +651,7 @@ where
         // request has no encoder worth changing.
         if shared.stop_requested() {
             if let Command::Encode(job) = command {
-                let _ = completions.send(EncodeCompletion::Released { frame: job.frame });
+                let _ = post(EncodeCompletion::Released { frame: job.frame });
             }
             break;
         }
@@ -640,7 +680,7 @@ where
                         },
                     },
                 };
-                if completions.send(completion).is_err() {
+                if !post(completion) {
                     return;
                 }
                 if panicked {
@@ -665,7 +705,7 @@ where
     // A frame still waiting when the worker ends is never encoded: hand it
     // back so the host releases its reader and acknowledges the buffer.
     if let Some(job) = shared.take_pending() {
-        let _ = completions.send(EncodeCompletion::Released { frame: job.frame });
+        let _ = post(EncodeCompletion::Released { frame: job.frame });
     }
 }
 
@@ -1505,7 +1545,7 @@ mod tests {
     fn the_dispatch_factory_starts_a_worker_the_host_can_drive() {
         let store: Arc<CompositorFrameStore<TestFrame>> = Arc::new(CompositorFrameStore::new());
         store.insert(frame(1).0);
-        let mut factory = WorkerDispatchFactory::new(Arc::clone(&store));
+        let mut factory = WorkerDispatchFactory::new(Arc::clone(&store), Arc::new(Notify::new()));
         let mut dispatch: Box<dyn EncodeWorkerHandle> = factory
             .create(Box::new(Stub::new()), WINDOW)
             .expect("the factory starts a worker");

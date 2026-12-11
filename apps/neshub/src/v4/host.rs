@@ -23,11 +23,31 @@
 //!
 //! A 2B frame arrives as [`V4Event::CompositorFrame`] with its descriptors.
 //! The host imports it into the [`CompositorFrameStore`] its encoders read,
-//! calls [`HostSession::handle`] in the same call, and only then emits
-//! [`WindowIpc::BufferAck`]. The ack is what releases nescope's held
-//! `wl_buffer`, so every path — including a failed import and a window with no
-//! subscriber — acknowledges; withholding one stalls that window's export
-//! forever.
+//! calls [`HostSession::handle`] in the same call, and emits
+//! [`WindowIpc::BufferAck`] when the frame's last reader releases it. The ack
+//! is what releases nescope's held `wl_buffer`, so every path — including a
+//! failed import, a window with no subscriber and a frame no session took —
+//! acknowledges; withholding one stalls that window's export forever, and
+//! sending two would release a buffer another frame is still being encoded
+//! from.
+//!
+//! # Who reads a frame, and when it is acked
+//!
+//! The compositor path encodes on one worker per session, so the frame's
+//! readers outlive the call that imported it. Each session reports
+//! [`HostOutput::EncodeQueued`] when its worker took the frame and
+//! [`HostOutput::EncodeReleased`] when that worker is done with it (encoded,
+//! failed, replaced or stopped). [`FrameHolds`] tracks those holds per
+//! `(window, seq)`; the host releases the store entry and emits exactly one
+//! [`WindowIpc::BufferAck`] when the last holder is gone
+//! ([`V4Host::poll_encode_results`]). A frame nobody took — no subscriber, an
+//! inline encode, every worker refusing it — is acked in the call that
+//! dispatched it. [`V4Server::run`] selects on
+//! [`V4Host::encode_ready`] so a completion drains without a polling tick.
+//!
+//! Layer frames never take this path: they arrive already encoded, are handled
+//! synchronously, and no compositor buffer is held for them, so they keep
+//! their existing path and emit no `BufferAck`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
@@ -53,14 +73,18 @@ use nesprotocol::v4::wire::{
     CONTROL_FRAME_PREFIX_LEN, FLAG_REQUEST, control_frame_len, decode_envelope,
     encode_control_frame, encode_envelope,
 };
-use nessession::{CapturedFrame, EncodedFrame, HostError, HostInput, HostOutput, HostSession};
-use tokio::sync::{broadcast, mpsc};
+use nessession::{
+    CapturedFrame, EncodeWorkerFactory, EncodedFrame, HostError, HostInput, HostOutput, HostSession,
+};
+use tokio::sync::{Notify, broadcast, mpsc};
 
 use super::audio_ipc::{AudioEvent, AudioFrame};
 use super::capture::UNMAPPED_WINDOW;
 use super::capture_loop::LayerCapture;
 use super::compositor_import::{ImportError, ImportedWindow};
+use super::encode_worker::WorkerDispatchFactory;
 use super::encoded::{CaptureFormat, EncodedSlot, PreEncodedFactory};
+use super::frame_holds::{FrameHolds, Released};
 use super::frame_store::{CompositorFrameStore, StoredFrame};
 use super::hybrid_factory::{SourceEntry, SourceMap};
 use super::input_lease::{InputLeases, InputMessage, LeaseEvent, LeaseOutcome};
@@ -588,6 +612,28 @@ pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     /// `None` for a 2A layer host. A catalog host is built with one, so it
     /// never has to guess what raw descriptors mean.
     importer: Option<Box<dyn FrameImporter<F>>>,
+    /// The compositor frames this host holds, and who is still reading each.
+    ///
+    /// The encode runs on a worker, so "may this buffer be acknowledged" is
+    /// not known when the frame is imported. Every `EncodeQueued` and
+    /// `EncodeReleased` the session layer reports lands here; the store entry
+    /// is released and exactly one ack emitted when the last holder is gone.
+    frames: FrameHolds,
+    /// Raised when an encode worker posts a completion.
+    ///
+    /// One signal for the whole host: the owner loop waits on it and drains
+    /// every session, so a completion never has to be attributed to the worker
+    /// that produced it. `Notify` keeps one permit, which is what makes a
+    /// completion that arrives while the loop is dispatching an earlier one
+    /// visible on the next iteration instead of being lost.
+    encode_wake: Arc<Notify>,
+    /// Encode results that named a frame or a holder this host no longer had.
+    ///
+    /// Counted rather than logged per result: a frame acked by a close or a
+    /// source switch still has a worker that reports its release, and a refused
+    /// submit reports a release the tracker never counted in. Both are
+    /// expected, and neither may panic or free a frame twice.
+    ignored_encode_results: u64,
     /// Compositor frames whose import failed, since start.
     import_failures: u64,
     /// `(window, modifier)` pairs already reported at `warn`.
@@ -787,6 +833,9 @@ impl V4Host<ImportedWindow> {
             compositor_windows: BTreeSet::new(),
             frame_store: None,
             importer: None,
+            frames: FrameHolds::new(),
+            encode_wake: Arc::new(Notify::new()),
+            ignored_encode_results: 0,
             import_failures: 0,
             import_warned: BTreeSet::new(),
             import_streaks: BTreeMap::new(),
@@ -806,6 +855,34 @@ impl V4Host<ImportedWindow> {
             audio_config: None,
             audio_frames: 0,
         }
+    }
+}
+
+/// The production worker wiring, for a host whose frames a GPU encodes.
+///
+/// Separate from the main impl because a worker thread holds an `Arc` of the
+/// stored frame, so the store it reads must be shareable across threads. A
+/// layer host never satisfies this and never needs to: it encodes inline.
+impl<F: StoredFrame + Send + Sync + 'static> V4Host<F> {
+    /// Run compositor encodes on one worker per session.
+    ///
+    /// The one production call site for [`Self::enable_async_encode`]: it
+    /// builds the real factory over this host's frame store and gives it this
+    /// host's [`Self::encode_wake`], so a completion always reaches the loop
+    /// that is waiting for it.
+    ///
+    /// # Panics
+    ///
+    /// When this host has no frame store. That is a layer host, whose frames
+    /// arrive already encoded; the building bug is calling this for one.
+    pub fn enable_worker_encodes(&mut self) {
+        let Some(store) = &self.frame_store else {
+            panic!(
+                "only a compositor host encodes frames on workers; this host has no frame store"
+            );
+        };
+        let factory = WorkerDispatchFactory::new(Arc::clone(store), self.encode_wake());
+        self.host.enable_async_encode(factory);
     }
 }
 
@@ -866,6 +943,9 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             compositor_windows: BTreeSet::new(),
             frame_store: Some(store),
             importer: Some(importer),
+            frames: FrameHolds::new(),
+            encode_wake: Arc::new(Notify::new()),
+            ignored_encode_results: 0,
             import_failures: 0,
             import_warned: BTreeSet::new(),
             import_streaks: BTreeMap::new(),
@@ -895,6 +975,230 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     pub fn with_input_sink(mut self, sink: Option<broadcast::Sender<Vec<u8>>>) -> Self {
         self.input_sink = sink;
         self
+    }
+
+    /// The wake this host raises when an encode worker finishes a frame.
+    ///
+    /// The same `Arc` the workers hold. [`Self::encode_ready`] is the waiting
+    /// form and is what the owner loop selects on; this is exposed for a
+    /// caller that builds its own worker factory and must give it this host's
+    /// signal.
+    pub fn encode_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.encode_wake)
+    }
+
+    /// Resolve when an encode worker has a completion waiting.
+    ///
+    /// The owner loop selects on this instead of polling: a completion raises
+    /// the host's one wake, and `Notify` keeps a permit when there is no
+    /// waiter yet, so a result posted while the loop was dispatching an
+    /// earlier one is taken on the next iteration. Draining is
+    /// [`Self::poll_encode_results`]'s job; this only says there may be
+    /// something to drain.
+    ///
+    /// The future owns its `Arc`, so it borrows nothing from this host and can
+    /// sit in a `select!` whose other branches call `&mut self`.
+    pub fn encode_ready(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let wake = Arc::clone(&self.encode_wake);
+        async move { wake.notified().await }
+    }
+
+    /// Take every finished encode without blocking.
+    ///
+    /// Every completion ends one session's hold on one frame: an encode that
+    /// produced packets, one that failed, one whose frame a replacement
+    /// dropped, or one a stopping worker handed back. The first is turned into
+    /// the same media the inline path produced; all of them release the
+    /// session's hold, and the frame is acknowledged when it was the last.
+    ///
+    /// A frame whose last holder is gone here releases its store entry in the
+    /// same call, so nothing an encode read outlives the read.
+    pub fn poll_encode_results(&mut self) -> Vec<V4Output> {
+        let results = self.host.drain_encode_results();
+        self.session_outputs(results)
+    }
+
+    /// End every session, release every held frame and acknowledge each once.
+    ///
+    /// Called when the host stops serving: the sessions' workers are stopped,
+    /// the frames they still held are released, and every frame this host is
+    /// still tracking is acknowledged, so no compositor buffer is left held
+    /// for a hub that has finished. A frame already acked is not acked again
+    /// (`FrameHolds::take_all` empties the tracker).
+    pub fn shutdown(&mut self) -> Vec<V4Output> {
+        // One window may have several sessions; retiring the window ends all
+        // of them, and each worker reports the frames it still held as
+        // releases.
+        let mut windows: Vec<WindowId> = self
+            .host
+            .sessions()
+            .iter()
+            .map(|session| session.window)
+            .collect();
+        windows.sort_unstable();
+        windows.dedup();
+        for window in windows {
+            self.host.retire_window(window);
+        }
+        let mut outputs = self.poll_encode_results();
+        outputs.extend(self.release_all_frames());
+        outputs
+    }
+
+    /// Compositor frames this host still holds a buffer for.
+    ///
+    /// A frame leaves this set when its last reader releases it and it is
+    /// acked, or when a close, a source switch or a restart gives up on it.
+    /// Tests read it to prove a refused submit left no phantom holder.
+    #[allow(dead_code)] // Read by the frame-hold tests; the frame path uses the tracker.
+    pub fn frames_in_flight(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Encode results that named a frame or a holder this host no longer had.
+    ///
+    /// Expected after a close or a source switch (a worker still reports the
+    /// frame it was holding) and after a refused submit (which reports a
+    /// release without a queue). Counted, never fatal.
+    #[allow(dead_code)] // Read by the frame-hold tests; the count is also logged.
+    pub fn ignored_encode_results(&self) -> u64 {
+        self.ignored_encode_results
+    }
+
+    /// Apply one batch of session outputs to the frame holds.
+    ///
+    /// `EncodeQueued`/`EncodeReleased` are bookkeeping, not wire messages: a
+    /// queue adds the reporting client as a holder, and a release removes that
+    /// one holder and acknowledges the frame if it was the last. Everything
+    /// else is a wire output, translated exactly as before.
+    ///
+    /// Every call the host makes into the session layer goes through this, not
+    /// just the frame path: a session that a close, a retirement or a failed
+    /// retry ended reports its held frames in the same batch, and dropping one
+    /// of those would leak the buffer until the window closed.
+    fn session_outputs(&mut self, outputs: Vec<HostOutput>) -> Vec<V4Output> {
+        let mut wire = Vec::with_capacity(outputs.len());
+        for output in outputs {
+            match output {
+                HostOutput::EncodeQueued {
+                    client,
+                    window,
+                    seq,
+                } => {
+                    if !self.frames.hold(window, seq, client) {
+                        self.ignored_encode_results += 1;
+                        tracing::debug!(
+                            %client,
+                            window,
+                            seq,
+                            ignored = self.ignored_encode_results,
+                            "ignoring an encode queue for a frame this host no longer holds"
+                        );
+                    }
+                }
+                HostOutput::EncodeReleased {
+                    client,
+                    window,
+                    seq,
+                } => {
+                    match self.frames.release(window, seq, client) {
+                        Released::StillHeld => {}
+                        Released::Last => {
+                            // The tracker already dropped the entry with its
+                            // last holder, so the ack is built without looking
+                            // it up again.
+                            wire.push(self.ack_frame(window, seq));
+                        }
+                        stale => {
+                            debug_assert!(stale.is_stale());
+                            self.ignored_encode_results += 1;
+                            tracing::debug!(
+                                %client,
+                                window,
+                                seq,
+                                stale = ?stale,
+                                ignored = self.ignored_encode_results,
+                                "ignoring a release for a frame this host already finished"
+                            );
+                        }
+                    }
+                }
+                other => wire.extend(encode_output(other)),
+            }
+        }
+        wire
+    }
+
+    /// Apply one session-layer input and translate its outputs through the
+    /// frame holds.
+    fn session(&mut self, input: HostInput) -> Vec<V4Output> {
+        let outputs = self.host.handle(input);
+        self.session_outputs(outputs)
+    }
+
+    /// Give up one frame: drop its entry, release the store and ack it.
+    ///
+    /// Exactly once, because the tracker entry goes with it: a frame this
+    /// answers `None` for is one another path already finished.
+    fn finish_frame(&mut self, window: WindowId, seq: u32) -> Option<V4Output> {
+        if !self.frames.finish(window, seq) {
+            return None;
+        }
+        Some(self.ack_frame(window, seq))
+    }
+
+    /// Release one frame's store entry and build its ack.
+    ///
+    /// The caller has already removed the frame from the tracker — by taking
+    /// its last holder or by giving the window up — so this must not check it
+    /// again: the entry is exactly what makes the ack single.
+    fn ack_frame(&mut self, window: WindowId, seq: u32) -> V4Output {
+        if let Some(store) = &self.frame_store {
+            store.release(window, seq);
+        }
+        V4Output::WindowIpc(WindowIpc::BufferAck { window, seq })
+    }
+
+    /// Give up every frame of `window`, acking each exactly once.
+    ///
+    /// The window is closing, changing source or losing its producer: no
+    /// session can finish reading a frame whose window is gone, and the
+    /// compositor still holds the buffers. A release that arrives later for
+    /// one of these frames is ignored and counted.
+    fn release_window_frames(&mut self, window: WindowId) -> Vec<V4Output> {
+        let mut outputs = Vec::new();
+        for seq in self.frames.take_window(window) {
+            outputs.push(self.ack_frame(window, seq));
+        }
+        outputs
+    }
+
+    /// Give up every frame this host holds, acking each exactly once.
+    ///
+    /// Used at shutdown and when the compositor that exported them restarts.
+    fn release_all_frames(&mut self) -> Vec<V4Output> {
+        let held = self.frames.take_all();
+        let mut outputs = Vec::with_capacity(held.len());
+        for (window, seq) in held {
+            outputs.push(self.ack_frame(window, seq));
+        }
+        outputs
+    }
+
+    /// Run compositor encodes on one worker per session.
+    ///
+    /// A compositor host calls this once, before any client subscribes: every
+    /// session created afterwards hands its frame to a worker and reports the
+    /// hold and the release through [`Self::poll_encode_results`]. A session
+    /// that already exists keeps the encoder it was born with, and a layer host
+    /// never calls it, so the layer path stays synchronous.
+    ///
+    /// The factory is the caller's so a test can drive completions itself; a
+    /// production host uses [`Self::enable_worker_encodes`], which builds the
+    /// real one over this host's store and wake.
+    #[allow(dead_code)] // Installed by tests; production uses `enable_worker_encodes`.
+    pub fn enable_async_encode(&mut self, factory: impl EncodeWorkerFactory + 'static) {
+        self.host.enable_async_encode(factory);
     }
 
     /// The lease table this host applies control messages to.
@@ -1525,15 +1829,23 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     /// layer's slot. A first source assignment on a window that never had a
     /// session cannot have produced either, so its caller passes `false`.
     ///
-    /// Returns `(refusals, retired sessions, watching clients)`.
+    /// When bytes are cleared, every compositor frame this host still holds for
+    /// `window` is given up and acked here: the retired sessions' workers may
+    /// still be encoding, but no frame of this window can reach a session the
+    /// host has just ended, and the compositor must get its buffers back. A
+    /// release those workers report later is ignored and counted.
+    ///
+    /// Returns `(acks and refusals, retired sessions, watching clients)`.
     fn retire_window_sessions(
         &mut self,
         window: WindowId,
         clear_bytes: bool,
-    ) -> (Vec<HostOutput>, usize, usize) {
+    ) -> (Vec<V4Output>, usize, usize) {
         let clients = self.clients_watching(window);
         let retired = self.host.retire_window(window);
+        let mut outputs = Vec::new();
         if clear_bytes {
+            outputs.extend(self.release_window_frames(window));
             if let Some(store) = &self.frame_store {
                 store.remove(window);
             }
@@ -1541,13 +1853,12 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             // asks it to forget the old stream's last frame.
             self.host.clear_layer_frame(window);
         }
-        let outputs: Vec<HostOutput> = clients
-            .iter()
-            .map(|client| HostOutput::Control {
+        outputs.extend(clients.iter().filter_map(|client| {
+            encode_output(HostOutput::Control {
                 client: *client,
                 message: HostError::CaptureUnavailable.into_message(),
             })
-            .collect();
+        }));
         (outputs, retired, clients.len())
     }
 
@@ -1568,15 +1879,15 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         window: WindowId,
         previous: SelectedSource,
         catalog: Vec<HostOutput>,
-    ) -> Vec<HostOutput> {
+    ) -> Vec<V4Output> {
         let current = self.selected_source(window);
         if previous == current {
-            return catalog;
+            return catalog.into_iter().filter_map(encode_output).collect();
         }
         let had_session = !self.clients_watching(window).is_empty();
         let (mut outputs, retired, clients) =
             self.retire_window_sessions(window, previous != SelectedSource::None || had_session);
-        outputs.extend(catalog);
+        outputs.extend(catalog.into_iter().filter_map(encode_output));
         if previous != SelectedSource::None || retired > 0 {
             tracing::info!(
                 window,
@@ -1651,12 +1962,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                     .into_iter()
                     .filter(|window| self.layer_selected(*window))
                     .collect();
-                let mut outputs: Vec<V4Output> = self
-                    .host
-                    .handle(HostInput::ClientGone(client))
-                    .into_iter()
-                    .filter_map(encode_output)
-                    .collect();
+                let mut outputs: Vec<V4Output> = self.session(HostInput::ClientGone(client));
                 let stale: Vec<WindowId> = layer_windows
                     .into_iter()
                     .filter(|window| self.clients_watching(*window).is_empty())
@@ -1854,11 +2160,10 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         };
 
         slot.publish(captured.seq, capture.encoded);
-        self.host
-            .handle(HostInput::Frame(captured))
-            .into_iter()
-            .filter_map(encode_output)
-            .collect()
+        // A layer frame is not a compositor buffer and never takes the frame
+        // holds: nescope holds no `wl_buffer` for it, so this path emits no
+        // `BufferAck` and stays synchronous.
+        self.session(HostInput::Frame(captured))
     }
 
     /// One event from the encoder's audio IPC.
@@ -1885,11 +2190,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                     "the v4 host received the encoder's audio stream description"
                 );
                 self.audio_config = Some(config);
-                self.host
-                    .handle(HostInput::SetAudio(audio_descriptor(&config)))
-                    .into_iter()
-                    .filter_map(encode_output)
-                    .collect()
+                self.session(HostInput::SetAudio(audio_descriptor(&config)))
             }
             AudioEvent::Frame(frame) => {
                 self.audio_frames += 1;
@@ -1947,12 +2248,16 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     ///    anything;
     /// 3. otherwise the buffer is imported and published into the store by
     ///    `(window, seq)`, the capture is handed to [`HostSession`] in this same
-    ///    call, the store releases its handle after every session has finished
-    ///    reading it, and the ack is emitted **after** that.
+    ///    call, and every hold the sessions report is recorded. The store entry
+    ///    and the ack follow when the last holder releases the frame — here, if
+    ///    no session took it, or from [`Self::poll_encode_results`] when the
+    ///    last worker finishes.
     ///
     /// Every path acknowledges, including a failed import: nescope holds the
     /// renderer buffer that produced the frame until the ack arrives, so a
     /// withheld ack stalls the compositor's export for that window forever.
+    /// Exactly one ack per frame: two would release a buffer a later frame is
+    /// still encoding from.
     fn on_compositor_frame(
         &mut self,
         frame: BufferFrame,
@@ -2132,6 +2437,11 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                     if let Some(store) = &self.frame_store {
                         store.remove(window);
                     }
+                    // No session on this window survives, so any frame this
+                    // host still holds for it is given up and acked once here;
+                    // the releases the stopped workers report later are
+                    // ignored and counted.
+                    outputs.extend(self.release_window_frames(window));
                     self.buffer_sizes.remove(&window);
                     self.import_streaks.remove(&window);
                     // The source has to leave the mirrored catalog as well as
@@ -2176,27 +2486,32 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             }
         }
 
-        // The encode happens here, in this task, between the insert above and
-        // the release below. No await is possible, so another event cannot
-        // release this entry while its timestamp is being encoded. Every
-        // session that read the frame is done when `handle` returns, so the
-        // store can drop its handle; an encode still holding an `Arc` would
-        // keep the image alive on its own.
-        let encoded: Vec<V4Output> = self
-            .host
-            .handle(HostInput::Frame(captured))
-            .into_iter()
-            .filter_map(encode_output)
-            .collect();
-        let _ = store.release(window, seq);
-        tracing::debug!(
-            window,
-            seq,
-            datagrams = encoded.len(),
-            "encoded a compositor frame for its sessions; acknowledging it"
-        );
-        outputs.extend(encoded);
-        outputs.push(ack);
+        // The store keeps the frame, and the sessions take it, in this call.
+        // Which of them are still reading it is not known yet: with async
+        // encode the session layer hands the frame to a worker and reports the
+        // hold, and the ack waits for the last release. A frame no session took
+        // — an inline encode, or a worker that refused it — is free by the time
+        // this call returns, and is acked here.
+        self.frames.begin(window, seq);
+        let mut outputs = self.session(HostInput::Frame(captured));
+        if self.frames.is_free(window, seq) {
+            if let Some(ack) = self.finish_frame(window, seq) {
+                tracing::debug!(
+                    window,
+                    seq,
+                    outputs = outputs.len(),
+                    "no session is still reading the compositor frame; acknowledging it"
+                );
+                outputs.push(ack);
+            }
+        } else {
+            tracing::debug!(
+                window,
+                seq,
+                holders = self.frames.holders(window, seq).unwrap_or_default(),
+                "handed a compositor frame to its sessions; the ack waits for the last release"
+            );
+        }
         outputs
     }
 
@@ -2255,7 +2570,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             _ => Vec::new(),
         };
 
-        let outputs: Vec<HostOutput> = match message {
+        let mut outputs: Vec<V4Output> = match message {
             WindowIpc::Opened(mut info) => {
                 // The source choice before this record. A repeated `Opened`
                 // replaces a catalog entry, and a replacement that moves the
@@ -2375,13 +2690,14 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 let window = info.id;
                 let sources = info.sources;
                 let catalog = self.host.window_changed(info);
-                let outputs = self.retire_for_source_switch(window, previous, catalog);
+                let mut outputs = self.retire_for_source_switch(window, previous, catalog);
                 if !switched
                     && !sources.intersects(CaptureSources::COMPOSITOR | CaptureSources::LAYER)
                 {
                     // The window had no source before this change either. No
                     // session can exist, but a frame or a proven size would be
                     // a stale claim about a window with no producer.
+                    outputs.extend(self.release_window_frames(window));
                     if let Some(store) = &self.frame_store {
                         store.remove(window);
                     }
@@ -2404,8 +2720,10 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 self.import_streaks.remove(&window);
                 self.import_warned.retain(|(id, _)| *id != window);
                 self.unimportable.remove(&window);
-                // An ack for a closed window can no longer release anything;
-                // the compositor retired the id with the window.
+                // A retry cannot help a closed window: the compositor retired
+                // the id with the window. The frames this host still holds are
+                // released and acked once from the tracker below, never from a
+                // retry.
                 self.pending_acks.remove(&window);
                 // The layer binding named a window that no longer exists; the
                 // pid will be bound again if that layer supplies another one.
@@ -2429,9 +2747,21 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 if let Some(store) = &self.frame_store {
                     store.remove(window);
                 }
-                self.host.window_closed(window)
+                // The window is gone, so no session can finish reading a frame
+                // it still holds. Closing the sessions reports their releases
+                // for this same batch, and anything the tracker still holds is
+                // given up here — each frame acked exactly once.
+                let closed = self.host.window_closed(window);
+                let mut outputs = self.session_outputs(closed);
+                outputs.extend(self.release_window_frames(window));
+                outputs
             }
-            WindowIpc::Primary(window) => self.host.set_primary(window),
+            WindowIpc::Primary(window) => self
+                .host
+                .set_primary(window)
+                .into_iter()
+                .filter_map(encode_output)
+                .collect(),
             // A layer binding is not a catalog change: it names whose
             // datagrams carry a window and produces no client output.
             WindowIpc::LayerStream {
@@ -2452,7 +2782,6 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 return Vec::new();
             }
         };
-        let mut outputs: Vec<V4Output> = outputs.into_iter().filter_map(encode_output).collect();
         outputs.extend(closed_input);
         outputs.extend(self.reconcile_requests());
         outputs
@@ -2507,12 +2836,13 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             // compositor's reused id from inheriting the old controller.
             let forgotten = self.input_leases.forget_window(window);
             outputs.extend(self.apply_lease_outcomes(None, None, 0, forgotten));
-            outputs.extend(
-                self.host
-                    .window_closed(window)
-                    .into_iter()
-                    .filter_map(encode_output),
-            );
+            // Closing the window reports the frames its sessions still held,
+            // and any frame the tracker is still holding for it is given up
+            // here: the next compositor starts a fresh sequence space, so none
+            // of these may survive the boundary.
+            let closed = self.host.window_closed(window);
+            outputs.extend(self.session_outputs(closed));
+            outputs.extend(self.release_window_frames(window));
         }
         // A refresh request was for the dead compositor's binding; the next
         // session's subscribe asks again on the new id space.
@@ -2522,6 +2852,12 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         // was waiting for a retry.
         self.requested.clear();
         self.pending_acks.clear();
+        // A frame of a window the dead compositor never closed is still held.
+        // It is acked once here (`take_all` empties the tracker) so the count
+        // of acks matches the count of frames; the write cannot reach the
+        // compositor that exported it, and a failed ack for a window the
+        // catalog no longer holds is not retried.
+        outputs.extend(self.release_all_frames());
         outputs
     }
 
@@ -2753,8 +3089,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         changed: Option<WindowInfo>,
     ) -> Vec<V4Output> {
         self.retired_layer_windows += 1;
-        let (refusals, retired, clients) = self.retire_window_sessions(window, true);
-        let mut outputs: Vec<V4Output> = refusals.into_iter().filter_map(encode_output).collect();
+        let (mut outputs, retired, clients) = self.retire_window_sessions(window, true);
         if let Some(info) = changed {
             outputs.extend(
                 self.host
@@ -2994,6 +3329,20 @@ impl<F: StoredFrame + 'static> V4Host<F> {
                 self.requested.insert(*window);
             }
             WindowIpc::BufferAck { window, seq } => {
+                // A window the catalog no longer holds has no buffer left to
+                // release: the compositor retired the id with the window, or
+                // the session that owned it is gone. Retrying into the next
+                // compositor's id space could acknowledge a frame of the same
+                // number that is still being read there, so the retry is
+                // dropped — the ack itself was already decided and emitted.
+                if self.host.window(*window).is_none() {
+                    tracing::debug!(
+                        window,
+                        seq,
+                        "not retrying an ack for a window the catalog no longer holds"
+                    );
+                    return;
+                }
                 self.pending_acks.entry(*window).or_default().insert(*seq);
             }
             _ => {}
@@ -3106,12 +3455,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             ControlMessage::Unsubscribe { window } => Some((*window, true)),
             _ => None,
         };
-        let mut outputs: Vec<V4Output> = self
-            .host
-            .handle(HostInput::Control { client, message })
-            .into_iter()
-            .filter_map(encode_output)
-            .collect();
+        let mut outputs: Vec<V4Output> = self.session(HostInput::Control { client, message });
         // Presence follows a subscription. A new viewer is shown any cursor
         // already resting on the window; an unsubscribing viewer's own cursor
         // is retracted from the remaining viewers. Both happen after the
@@ -3254,11 +3598,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             return Vec::new();
         }
         slot.publish(captured.seq, encoded);
-        self.host
-            .handle(HostInput::Frame(captured))
-            .into_iter()
-            .filter_map(encode_output)
-            .collect()
+        self.session(HostInput::Frame(captured))
     }
 }
 
@@ -3352,9 +3692,10 @@ fn encode_output(output: HostOutput) -> Option<V4Output> {
         }
         HostOutput::Video { client, datagram } => Some(V4Output::Video { client, datagram }),
         HostOutput::Audio { client, datagram } => Some(V4Output::Audio { client, datagram }),
-        // Encode bookkeeping is not a wire message: the compositor host uses
-        // it to acknowledge its buffers. A host that has not enabled async
-        // encode never produces these; Task 4B wires the accounting here.
+        // Encode bookkeeping is not a wire message. `V4Host::session_outputs`
+        // consumes both variants for its frame holds before this function is
+        // reached, so a host that got here with one has a caller that bypassed
+        // the funnel and the frame's ack would leak.
         HostOutput::EncodeQueued { .. } | HostOutput::EncodeReleased { .. } => None,
     }
 }
@@ -3747,9 +4088,32 @@ impl<F: StoredFrame + 'static> V4Server<F> {
                     }
                     dispatch_outputs(&mut host, &mut clients, window.as_deref(), outputs).await;
                 }
+                _ = host.encode_ready() => {
+                    // A worker finished a frame. Every completion it posted is
+                    // drained here rather than one per session: the session
+                    // layer packetises and FEC-protects each result on this
+                    // loop, exactly as the inline path did, and acknowledges a
+                    // frame whose last reader is now gone. There is no polling
+                    // interval behind this: the workers raise the host's one
+                    // wake, and `Notify` keeps a permit so a result posted while
+                    // this branch was dispatching an earlier one is taken on the
+                    // next iteration.
+                    let outputs = host.poll_encode_results();
+                    if outputs.is_empty() {
+                        continue;
+                    }
+                    dispatch_outputs(&mut host, &mut clients, window.as_deref(), outputs).await;
+                }
             }
         }
 
+        // Nothing is left to serve. End the sessions so their workers stop,
+        // and acknowledge every compositor frame still held: a buffer left
+        // held outlives this host in nescope's export ring.
+        let outputs = host.shutdown();
+        if !outputs.is_empty() {
+            dispatch_outputs(&mut host, &mut clients, window.as_deref(), outputs).await;
+        }
         acceptor.abort();
         // Connection tasks own their sockets; aborting them closes them. The
         // host is dropped with this future.
@@ -5875,6 +6239,8 @@ mod tests {
         store: Arc<CompositorFrameStore<TestImage>>,
         importer: TestImporter,
         encodes: Arc<AtomicUsize>,
+        /// The stub workers, when this fixture runs the async encode path.
+        workers: Option<StubWorkers>,
     }
 
     fn frame_host() -> FrameFixture {
@@ -5905,7 +6271,18 @@ mod tests {
             store,
             importer,
             encodes,
+            workers: None,
         }
+    }
+
+    /// The same host, but every session it creates hands its frames to a stub
+    /// worker whose completions the test drives.
+    fn async_frame_host() -> FrameFixture {
+        let mut fixture = frame_host();
+        let workers = StubWorkers::default();
+        fixture.host.enable_async_encode(workers.clone());
+        fixture.workers = Some(workers);
+        fixture
     }
 
     fn catalog_window(id: WindowId, width: u32, height: u32) -> WindowInfo {
@@ -9658,5 +10035,694 @@ mod tests {
             1,
             "a button change bypasses the motion interval"
         );
+    }
+
+    // ── Frame ownership and acks ─────────────────────────────────────────────
+    //
+    // The compositor path encodes on a worker per session, so the frame's
+    // readers outlive the call that imported it. The host holds the frame's
+    // store entry and owes exactly one `BufferAck` when the last reader is
+    // gone. These tests drive the workers by hand: a stub takes frames, and
+    // the test decides when — and whether — each session finishes.
+
+    use std::collections::VecDeque;
+
+    use nessession::{EncodeWorkerFactory, EncodeWorkerHandle, WorkerResult, WorkerSubmit};
+
+    /// One stub session worker: it takes frames and reports completions only
+    /// when a test asks, so ack ordering is provable without a GPU or a thread.
+    #[derive(Default)]
+    struct StubWorkerState {
+        /// Frames this worker took and has not finished, newest last.
+        pending: Mutex<Vec<CapturedFrame>>,
+        /// Completions waiting for the host to drain.
+        results: Mutex<VecDeque<WorkerResult>>,
+        /// Refuse every submission, as a stopped or finished worker does.
+        refuse: AtomicBool,
+    }
+
+    impl StubWorkerState {
+        /// Take the frame a worker holds for `seq` out of its pending slot.
+        fn take(&self, seq: u32) -> CapturedFrame {
+            let mut pending = self.pending.lock().expect("unpoisoned");
+            let index = pending
+                .iter()
+                .position(|frame| frame.seq == seq)
+                .unwrap_or_else(|| panic!("the worker holds no frame {seq}"));
+            pending.remove(index)
+        }
+
+        /// Complete `seq` with one encoded packet, as a finished encode does.
+        fn finish(&self, seq: u32) {
+            let frame = self.take(seq);
+            self.results
+                .lock()
+                .expect("unpoisoned")
+                .push_back(WorkerResult::Encoded {
+                    frame,
+                    encoded: vec![EncodedFrame {
+                        data: vec![vec![0x5a]],
+                        keyframe: true,
+                    }],
+                });
+        }
+
+        /// Report `seq` as an encoder failure.
+        fn fail(&self, seq: u32) {
+            let frame = self.take(seq);
+            self.results
+                .lock()
+                .expect("unpoisoned")
+                .push_back(WorkerResult::Failed {
+                    frame,
+                    error: EncodeError::Failed {
+                        reason: "stub encoder failed the frame".to_owned(),
+                    },
+                });
+        }
+
+        /// Post a release for `seq` without taking it: a duplicate or late
+        /// completion, which the host must ignore rather than ack twice.
+        fn release_late(&self, seq: u32) {
+            self.results
+                .lock()
+                .expect("unpoisoned")
+                .push_back(WorkerResult::Released {
+                    frame: captured(seq),
+                });
+        }
+
+        /// Whether the worker still holds `seq`.
+        fn holds(&self, seq: u32) -> bool {
+            self.pending
+                .lock()
+                .expect("unpoisoned")
+                .iter()
+                .any(|frame| frame.seq == seq)
+        }
+
+        fn refuse_submits(&self) {
+            self.refuse.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct StubWorker {
+        state: Arc<StubWorkerState>,
+    }
+
+    impl EncodeWorkerHandle for StubWorker {
+        fn submit(&self, frame: CapturedFrame) -> WorkerSubmit {
+            if self.state.refuse.load(Ordering::SeqCst) {
+                // A refusal hands the frame back untouched: the session never
+                // held it and must report a release, never a queue.
+                return WorkerSubmit::Refused(frame);
+            }
+            let mut pending = self.state.pending.lock().expect("unpoisoned");
+            // One in flight and one waiting: a second submission replaces the
+            // waiting frame, exactly as `EncodeWorker` does.
+            if let Some(replaced) = pending.pop() {
+                pending.push(frame);
+                return WorkerSubmit::Replaced(replaced);
+            }
+            pending.push(frame);
+            WorkerSubmit::Queued
+        }
+
+        fn try_result(&self) -> Option<WorkerResult> {
+            self.state.results.lock().expect("unpoisoned").pop_front()
+        }
+
+        fn set_bitrate_kbps(&self, _kbps: u32) -> Result<(), EncodeError> {
+            Ok(())
+        }
+
+        fn request_keyframe(&self) -> Result<(), EncodeError> {
+            Ok(())
+        }
+
+        fn shutdown(&mut self) -> Vec<WorkerResult> {
+            let mut results: Vec<WorkerResult> =
+                std::mem::take(&mut *self.state.results.lock().expect("unpoisoned"))
+                    .into_iter()
+                    .collect();
+            for frame in std::mem::take(&mut *self.state.pending.lock().expect("unpoisoned")) {
+                results.push(WorkerResult::Released { frame });
+            }
+            results
+        }
+    }
+
+    /// The factory a stub host installs: it records every worker it handed out
+    /// so a test can name the session it wants to finish.
+    #[derive(Default, Clone)]
+    struct StubWorkers {
+        workers: Arc<Mutex<Vec<Arc<StubWorkerState>>>>,
+    }
+
+    impl StubWorkers {
+        /// The worker created for the `index`th session, in subscribe order.
+        fn worker(&self, index: usize) -> Arc<StubWorkerState> {
+            Arc::clone(
+                self.workers
+                    .lock()
+                    .expect("unpoisoned")
+                    .get(index)
+                    .unwrap_or_else(|| panic!("no worker {index} was created")),
+            )
+        }
+
+        fn len(&self) -> usize {
+            self.workers.lock().expect("unpoisoned").len()
+        }
+    }
+
+    impl EncodeWorkerFactory for StubWorkers {
+        fn create(
+            &mut self,
+            _encoder: Box<dyn FrameEncoder>,
+            _window: WindowId,
+        ) -> Result<Box<dyn EncodeWorkerHandle>, EncodeError> {
+            let state = Arc::new(StubWorkerState::default());
+            self.workers
+                .lock()
+                .expect("unpoisoned")
+                .push(Arc::clone(&state));
+            Ok(Box::new(StubWorker { state }))
+        }
+    }
+
+    impl FrameFixture {
+        /// The stub workers this fixture installed.
+        fn workers(&self) -> StubWorkers {
+            self.workers
+                .clone()
+                .expect("this fixture does not run the async encode path")
+        }
+
+        /// The `index`th session's worker.
+        fn worker(&self, index: usize) -> Arc<StubWorkerState> {
+            self.workers().worker(index)
+        }
+    }
+
+    /// Handshake and subscribe `client` to `window` on a fixture that may hold
+    /// more than one client.
+    fn subscribe_as(fixture: &mut FrameFixture, client: ClientId, window: WindowId) {
+        fixture.host.handle(control_as(client, &hello()));
+        let outputs = fixture.host.handle(control_as(
+            client,
+            &ControlMessage::Subscribe {
+                window,
+                profile: profile(),
+            },
+        ));
+        assert!(
+            outputs.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(decode(bytes), ControlMessage::StreamAssigned { window: assigned, .. } if assigned == window)
+            )),
+            "client {client} was assigned a stream for window {window}: {outputs:?}"
+        );
+    }
+
+    /// The acks one event produced, in order.
+    fn acks(outputs: &[V4Output]) -> Vec<(WindowId, u32)> {
+        outputs
+            .iter()
+            .filter_map(|output| match output {
+                V4Output::WindowIpc(WindowIpc::BufferAck { window, seq }) => Some((*window, *seq)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Two sessions encode one frame: neither finish acks it, the first holds
+    /// the ack back and the second releases it — once.
+    #[test]
+    fn a_frame_is_acked_only_after_the_last_holder_releases_it() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_as(&mut fixture, CLIENT, 1);
+        subscribe_as(&mut fixture, 2, 1);
+        assert_eq!(fixture.workers().len(), 2, "one worker per session");
+
+        let dispatched = fixture.host.handle(composer_event(1, 7, 1920, 1080));
+        assert!(
+            acks(&dispatched).is_empty(),
+            "two sessions still hold the frame: {dispatched:?}"
+        );
+        assert_eq!(videos(&dispatched), 0, "no encode has finished yet");
+        assert_eq!(fixture.host.frames_in_flight(), 1);
+
+        fixture.worker(0).finish(7);
+        let first = fixture.host.poll_encode_results();
+        assert_eq!(videos(&first), 1, "the fast client's frame is sent now");
+        assert!(
+            acks(&first).is_empty(),
+            "one reader is still encoding: {first:?}"
+        );
+        assert_eq!(
+            fixture.host.frames_in_flight(),
+            1,
+            "the frame stays held for the slow session"
+        );
+        assert!(
+            fixture.store.get_matching(1, 7).is_some(),
+            "the store keeps the frame the slow worker still reads"
+        );
+
+        fixture.worker(1).finish(7);
+        let second = fixture.host.poll_encode_results();
+        assert_eq!(videos(&second), 1);
+        assert_eq!(
+            acks(&second),
+            vec![(1, 7)],
+            "the last release is what acknowledges the buffer"
+        );
+        assert_eq!(
+            second.last(),
+            Some(&ack(1, 7)),
+            "and the ack follows the media it released"
+        );
+        assert_eq!(fixture.host.frames_in_flight(), 0);
+        assert!(
+            fixture.store.get_matching(1, 7).is_none(),
+            "the store drops the frame with its last reader"
+        );
+    }
+
+    /// A window nobody watches is acknowledged in the call that imported it:
+    /// nescope holds the buffer whether or not a client wants the picture.
+    #[test]
+    fn a_frame_with_no_subscriber_is_acked_at_once() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+
+        let outputs = fixture.host.handle(composer_event(1, 7, 1920, 1080));
+
+        assert_eq!(outputs, vec![ack(1, 7)], "the buffer is released at once");
+        assert_eq!(fixture.host.frames_in_flight(), 0);
+        assert_eq!(
+            fixture.importer.state.imports.load(Ordering::SeqCst),
+            0,
+            "nothing is imported for a window with no reader"
+        );
+        assert_eq!(
+            fixture.workers().len(),
+            0,
+            "no session means no worker to dispatch to"
+        );
+    }
+
+    /// A worker that refuses the frame never held it, so its release must not
+    /// leave a holder behind — and must not free a frame twice.
+    #[test]
+    fn a_refused_submit_leaves_no_phantom_holder() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_as(&mut fixture, CLIENT, 1);
+        fixture.worker(0).refuse_submits();
+
+        let outputs = fixture.host.handle(composer_event(1, 7, 1920, 1080));
+
+        assert_eq!(
+            acks(&outputs),
+            vec![(1, 7)],
+            "a frame no worker took is free the moment it was dispatched: {outputs:?}"
+        );
+        assert_eq!(fixture.host.frames_in_flight(), 0);
+        assert_eq!(
+            fixture.host.ignored_encode_results(),
+            1,
+            "the refusal's release named a frame the tracker never counted in"
+        );
+        assert!(fixture.store.get_matching(1, 7).is_none());
+    }
+
+    /// A release for a frame that was already acked is ignored and counted: a
+    /// duplicate completion cannot acknowledge the buffer a second time.
+    #[test]
+    fn a_late_release_cannot_ack_a_frame_twice() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_as(&mut fixture, CLIENT, 1);
+
+        fixture.host.handle(composer_event(1, 7, 1920, 1080));
+        fixture.worker(0).finish(7);
+        let finished = fixture.host.poll_encode_results();
+        assert_eq!(acks(&finished), vec![(1, 7)]);
+
+        fixture.worker(0).release_late(7);
+        let late = fixture.host.poll_encode_results();
+
+        assert!(
+            late.is_empty(),
+            "the frame is finished; a second release produces nothing: {late:?}"
+        );
+        assert_eq!(fixture.host.frames_in_flight(), 0);
+        assert_eq!(fixture.host.ignored_encode_results(), 1);
+    }
+
+    /// A newer frame replaces the one still waiting in the worker, and the
+    /// replaced frame is released — and acknowledged — immediately, not when
+    /// the replacement finishes.
+    #[test]
+    fn a_replaced_pending_frame_is_acked_at_once() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_as(&mut fixture, CLIENT, 1);
+
+        assert!(acks(&fixture.host.handle(composer_event(1, 7, 1920, 1080))).is_empty());
+        let replaced = fixture.host.handle(composer_event(1, 8, 1920, 1080));
+
+        assert_eq!(
+            acks(&replaced),
+            vec![(1, 7)],
+            "the replaced frame's buffer is free at once: {replaced:?}"
+        );
+        assert_eq!(fixture.host.frames_in_flight(), 1);
+        assert!(
+            fixture.store.get_matching(1, 7).is_none(),
+            "the replaced frame left the store with its ack"
+        );
+        assert!(
+            fixture.worker(0).holds(8),
+            "the newer frame is the one the worker is encoding"
+        );
+    }
+
+    /// A session whose encode fails twice is retired on its own: its hold is
+    /// released and the other session's frame is untouched until it finishes.
+    #[test]
+    fn a_failed_session_releases_only_its_own_hold() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_as(&mut fixture, CLIENT, 1);
+        subscribe_as(&mut fixture, 2, 1);
+
+        fixture.host.handle(composer_event(1, 7, 1920, 1080));
+        assert_eq!(fixture.host.session_count(), 2);
+
+        fixture.worker(0).fail(7);
+        let first = fixture.host.poll_encode_results();
+        assert!(
+            acks(&first).is_empty(),
+            "the failing session's retry still holds the frame: {first:?}"
+        );
+        assert_eq!(
+            fixture.host.session_count(),
+            2,
+            "a first failure replaces the encoder instead of retiring the session"
+        );
+
+        // The replacement is the third worker; the retry of the same frame
+        // fails there, which is the point of no return for that session.
+        assert!(fixture.worker(2).holds(7), "the retry went to a new worker");
+        fixture.worker(2).fail(7);
+        let second = fixture.host.poll_encode_results();
+        assert_eq!(
+            fixture.host.session_count(),
+            1,
+            "only the failing session was retired"
+        );
+        assert!(
+            acks(&second).is_empty(),
+            "the other session still reads the frame: {second:?}"
+        );
+        assert!(
+            controls_for(&second, CLIENT)
+                .iter()
+                .any(|message| matches!(message, ControlMessage::Error { .. })),
+            "the retired client is told its encode failed: {second:?}"
+        );
+
+        fixture.worker(1).finish(7);
+        let last = fixture.host.poll_encode_results();
+        assert_eq!(
+            acks(&last),
+            vec![(1, 7)],
+            "the surviving session's release is the one that acks"
+        );
+    }
+
+    /// A close mid-encode releases the held frame and acks it exactly once;
+    /// the stopped worker's own release does not ack it a second time.
+    #[test]
+    fn a_close_mid_encode_acks_the_frame_once() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_as(&mut fixture, CLIENT, 1);
+        fixture.host.handle(composer_event(1, 7, 1920, 1080));
+        assert_eq!(fixture.host.frames_in_flight(), 1);
+
+        let closed = fixture.host.handle(V4Event::Window(WindowIpc::Closed(1)));
+
+        assert_eq!(
+            acks(&closed),
+            vec![(1, 7)],
+            "a closed window's held buffer is released exactly once: {closed:?}"
+        );
+        assert_eq!(fixture.host.frames_in_flight(), 0);
+        assert!(fixture.store.get_matching(1, 7).is_none());
+
+        // The worker's release was reported by the session's shutdown in the
+        // same call; a repeated close has nothing left to acknowledge.
+        let again = fixture.host.handle(V4Event::Window(WindowIpc::Closed(1)));
+        assert!(acks(&again).is_empty(), "no second ack: {again:?}");
+        assert_eq!(fixture.host.ignored_encode_results(), 0);
+    }
+
+    /// A source switch releases the frame the old producer's session held: the
+    /// retired session cannot finish it, and the compositor must get the buffer
+    /// back. The release that session reports later is ignored, not acked
+    /// twice.
+    #[test]
+    fn a_source_switch_acks_the_frame_the_old_producer_held() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_as(&mut fixture, CLIENT, 1);
+        fixture.host.handle(composer_event(1, 7, 1920, 1080));
+        assert_eq!(fixture.host.frames_in_flight(), 1);
+
+        let switched = fixture.host.handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
+            sources: CaptureSources::NONE,
+            ..catalog_window(1, 1920, 1080)
+        })));
+
+        assert_eq!(
+            acks(&switched),
+            vec![(1, 7)],
+            "the retired session's frame is acked by the switch: {switched:?}"
+        );
+        assert_eq!(fixture.host.frames_in_flight(), 0);
+        assert_eq!(fixture.host.session_count(), 0);
+        assert!(fixture.store.get_matching(1, 7).is_none());
+
+        // The retired session's own release reaches the host on the next
+        // drain, after the frame was already acked: it is counted, never sent.
+        let later = fixture.host.poll_encode_results();
+        assert!(acks(&later).is_empty(), "no second ack: {later:?}");
+        assert_eq!(fixture.host.ignored_encode_results(), 1);
+    }
+
+    /// A compositor restart acknowledges every frame it was holding, once, and
+    /// leaves no entry for the next compositor's sequence space.
+    #[test]
+    fn a_compositor_restart_acks_every_held_frame_once() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        open(&mut fixture, 2, 1920, 1080);
+        subscribe_as(&mut fixture, CLIENT, 1);
+        subscribe_as(&mut fixture, CLIENT, 2);
+        fixture.host.handle(composer_event(1, 7, 1920, 1080));
+        fixture.host.handle(composer_event(2, 7, 1920, 1080));
+        assert_eq!(
+            fixture.host.frames_in_flight(),
+            2,
+            "one held frame per window, both still encoding"
+        );
+
+        let gone = fixture.host.handle(V4Event::CompositorGone);
+
+        let mut acked = acks(&gone);
+        acked.sort_unstable();
+        assert_eq!(
+            acked,
+            vec![(1, 7), (2, 7)],
+            "every frame of the dead compositor is acked once: {gone:?}"
+        );
+        assert_eq!(fixture.host.frames_in_flight(), 0);
+        assert!(fixture.store.get_matching(1, 7).is_none());
+        assert!(fixture.store.get_matching(2, 7).is_none());
+    }
+
+    /// Shutdown ends the sessions, releases the frames they still hold and
+    /// acks each one exactly once.
+    #[test]
+    fn shutdown_acks_every_held_frame_once() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_as(&mut fixture, CLIENT, 1);
+        fixture.host.handle(composer_event(1, 7, 1920, 1080));
+        assert_eq!(fixture.host.session_count(), 1);
+
+        let outputs = fixture.host.shutdown();
+
+        assert_eq!(
+            acks(&outputs),
+            vec![(1, 7)],
+            "shutdown releases the buffer it was still holding: {outputs:?}"
+        );
+        assert_eq!(fixture.host.session_count(), 0);
+        assert_eq!(fixture.host.frames_in_flight(), 0);
+        assert!(
+            acks(&fixture.host.shutdown()).is_empty(),
+            "a second shutdown acks nothing"
+        );
+    }
+
+    /// The 2A layer host never installs a worker: its frames arrive already
+    /// encoded, are handled inline, and carry no compositor buffer to ack.
+    #[test]
+    fn the_layer_path_keeps_encoding_inline() {
+        let (mut host, _seen) = host();
+        assert!(
+            !host.host.async_encode(),
+            "a layer host encodes on its own loop, not on a worker"
+        );
+        host.handle(control(envelope(&hello())));
+        host.handle(control(envelope(&subscribe())));
+
+        let outputs = host.handle(V4Event::Frame {
+            captured: captured(SEQ),
+            encoded: encoded(true),
+            codec_id: CODEC_ID_H264,
+        });
+
+        assert_eq!(videos(&outputs), encoded(true).data.len());
+        assert!(
+            acks(&outputs).is_empty(),
+            "a layer frame holds no compositor buffer: {outputs:?}"
+        );
+        assert_eq!(host.frames_in_flight(), 0);
+    }
+
+    /// An encoder that blocks until the test lets it go, so a completion can be
+    /// made to arrive only after the owner loop is already waiting for one.
+    struct GateEncoder {
+        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        encodes: Arc<AtomicUsize>,
+    }
+
+    impl FrameEncoder for GateEncoder {
+        fn encode(&mut self, _frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError> {
+            let (lock, wake) = &*self.gate;
+            let mut open = lock.lock().expect("unpoisoned");
+            while !*open {
+                open = wake.wait(open).expect("unpoisoned");
+            }
+            self.encodes.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![EncodedFrame {
+                data: vec![vec![0x33]],
+                keyframe: true,
+            }])
+        }
+
+        fn set_bitrate_kbps(&mut self, _kbps: u32) -> Result<(), EncodeError> {
+            Ok(())
+        }
+    }
+
+    struct GateFactory {
+        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        encodes: Arc<AtomicUsize>,
+    }
+
+    impl EncoderFactory for GateFactory {
+        fn create(
+            &mut self,
+            _profile: &ClientProfile,
+            _window: WindowId,
+        ) -> Result<Box<dyn FrameEncoder>, EncodeError> {
+            Ok(Box::new(GateEncoder {
+                gate: Arc::clone(&self.gate),
+                encodes: Arc::clone(&self.encodes),
+            }))
+        }
+    }
+
+    /// A worker's completion is what wakes the owner loop: the wait does not
+    /// complete on its own, and the drain that follows it produces the frame's
+    /// media and its ack.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_worker_completion_wakes_the_owner_loop() {
+        let store: Arc<CompositorFrameStore<TestImage>> = Arc::new(CompositorFrameStore::new());
+        let importer = TestImporter::default();
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let encodes = Arc::new(AtomicUsize::new(0));
+        let mut host = V4Host::new_with_catalog(
+            GateFactory {
+                gate: Arc::clone(&gate),
+                encodes: Arc::clone(&encodes),
+            },
+            Arc::clone(&store),
+            Box::new(importer),
+            Arc::new(SourceMap::new()),
+            V4HostConfig {
+                window: 0,
+                width: 0,
+                height: 0,
+                fps: 0,
+                codec_id: CODEC_ID_H264,
+            },
+        );
+        host.enable_worker_encodes();
+        host.handle(V4Event::Window(WindowIpc::Opened(catalog_window(
+            1, 1920, 1080,
+        ))));
+        host.handle(control(envelope(&hello())));
+        host.handle(control(envelope(&ControlMessage::Subscribe {
+            window: 1,
+            profile: profile(),
+        })));
+
+        let dispatched = host.handle(composer_event(1, 7, 1920, 1080));
+        assert!(
+            dispatched.is_empty(),
+            "the frame is held while its worker encodes: {dispatched:?}"
+        );
+        assert_eq!(host.frames_in_flight(), 1);
+
+        // A real wake, not a polling interval: nothing has completed, so the
+        // wait must not return by itself.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), host.encode_ready())
+                .await
+                .is_err(),
+            "the wake does not fire before a worker has a completion"
+        );
+
+        // Let the worker's encode return; it posts the completion and raises
+        // the host's wake from its own thread.
+        {
+            let (lock, wake) = &*gate;
+            *lock.lock().expect("unpoisoned") = true;
+            wake.notify_all();
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), host.encode_ready())
+            .await
+            .expect("a worker completion wakes the owner loop");
+
+        let outputs = host.poll_encode_results();
+        assert_eq!(
+            videos(&outputs),
+            1,
+            "the completion is turned into media on the owner loop: {outputs:?}"
+        );
+        assert_eq!(acks(&outputs), vec![(1, 7)]);
+        assert_eq!(encodes.load(Ordering::SeqCst), 1);
+        assert_eq!(host.frames_in_flight(), 0);
     }
 }

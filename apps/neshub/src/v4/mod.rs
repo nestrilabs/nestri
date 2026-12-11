@@ -13,6 +13,7 @@ pub mod compositor_import;
 mod e2e_tests;
 pub mod encode_worker;
 pub mod encoded;
+pub mod frame_holds;
 pub mod frame_store;
 pub mod host;
 pub mod hybrid_factory;
