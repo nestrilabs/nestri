@@ -157,6 +157,11 @@ struct State<F: StoredFrame> {
     /// Set when the worker thread has ended. A later submission is refused
     /// rather than queued for a thread that will never read it.
     finished: bool,
+    /// The first control command the encoder refused, waiting to be reported
+    /// to the host on its next control call. A control failure has no frame to
+    /// carry it, so it cannot ride the completion channel; without this it
+    /// would be a log line only.
+    control_error: Option<EncodeError>,
 }
 
 impl<F: StoredFrame> State<F> {
@@ -165,6 +170,7 @@ impl<F: StoredFrame> State<F> {
             queue: VecDeque::new(),
             stop_requested: false,
             finished: false,
+            control_error: None,
         }
     }
 
@@ -245,23 +251,54 @@ impl<F: StoredFrame> Shared<F> {
     fn take_pending(&self) -> Option<EncodeJob<F>> {
         self.lock().take_pending()
     }
+
+    /// Remember a control failure for the handle's next control call. The
+    /// first one wins: a later command cannot make the earlier refusal
+    /// disappear.
+    fn record_control_error(&self, error: EncodeError) {
+        let mut state = self.lock();
+        if state.control_error.is_none() {
+            state.control_error = Some(error);
+        }
+    }
+
+    /// Take the control failure the encoder reported, if any.
+    fn take_control_error(&self) -> Option<EncodeError> {
+        self.lock().control_error.take()
+    }
 }
 
 /// Marks the shared state finished however the worker thread ends.
 ///
-/// The normal path releases the pending frame explicitly; this guard is for an
-/// unexpected panic outside the encode call. Dropping the pending job there
-/// still releases its image, so a dead worker cannot leak a hold.
+/// The normal paths release the pending frame explicitly; this guard is for an
+/// unexpected panic outside a guarded encoder call. It still **reports** the
+/// pending frame as [`EncodeCompletion::Released`] rather than only dropping
+/// it: a dead worker must not leave the host's reader count waiting for a
+/// release that never arrives, which would keep the compositor buffer
+/// unacknowledged.
 struct FinishOnDrop<'a, F: StoredFrame> {
     shared: &'a Shared<F>,
+    completions: &'a SyncSender<EncodeCompletion>,
+    wake: &'a Option<Arc<Notify>>,
 }
 
 impl<F: StoredFrame> Drop for FinishOnDrop<'_, F> {
     fn drop(&mut self) {
         let mut state = self.shared.lock();
         state.finished = true;
-        drop(state.take_pending());
+        let pending = state.take_pending();
         drop(state);
+        if let Some(job) = pending {
+            // The host owns the ack; it cannot invent one for a frame it was
+            // never told about. A full or closed channel still releases the
+            // image, because dropping the job does.
+            let _ = self
+                .completions
+                .send(EncodeCompletion::Released { frame: job.frame });
+            if let Some(wake) = self.wake {
+                wake.notify_one();
+            }
+        }
         self.shared.wake.notify_all();
     }
 }
@@ -381,6 +418,17 @@ impl<F: StoredFrame> EncodeWorker<F> {
             Some(replaced) => EncodeSubmit::Replaced(replaced),
             None => EncodeSubmit::Queued,
         }
+    }
+
+    /// The encoder's most recent control-command refusal, if the handle has
+    /// not reported it yet.
+    ///
+    /// A control command is applied on the worker thread, after any encode in
+    /// flight, so its failure cannot be the return value of the call that
+    /// queued it. It is held here and returned by the next control call, which
+    /// is the first point the host can act on it.
+    pub fn take_control_error(&self) -> Option<EncodeError> {
+        self.shared.take_control_error()
     }
 
     /// Set this session's target bitrate, in kbit/s.
@@ -542,6 +590,11 @@ impl<F: StoredFrame + Send + Sync + 'static> EncodeWorkerHandle for WorkerDispat
     }
 
     fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError> {
+        // A refusal the encoder reported on the worker thread has no frame to
+        // ride; it is returned here instead of being only logged.
+        if let Some(error) = self.worker.take_control_error() {
+            return Err(error);
+        }
         if self.worker.is_finished() {
             return Err(EncodeError::Failed {
                 reason: "the encode worker has stopped".to_owned(),
@@ -552,6 +605,9 @@ impl<F: StoredFrame + Send + Sync + 'static> EncodeWorkerHandle for WorkerDispat
     }
 
     fn request_keyframe(&self) -> Result<(), EncodeError> {
+        if let Some(error) = self.worker.take_control_error() {
+            return Err(error);
+        }
         if self.worker.is_finished() {
             return Err(EncodeError::Failed {
                 reason: "the encode worker has stopped".to_owned(),
@@ -621,7 +677,9 @@ impl<F: StoredFrame + Send + Sync + 'static> EncodeWorkerFactory for WorkerDispa
     ) -> Result<Box<dyn EncodeWorkerHandle>, EncodeError> {
         let worker =
             EncodeWorker::spawn_waking(encoder, Some(Arc::clone(&self.wake))).map_err(|error| {
-                EncodeError::Failed {
+                // The OS refused a thread. That is a refusal to serve this
+                // profile, not an encode that existed and failed.
+                EncodeError::Refused {
                     reason: format!(
                         "could not start the encode worker for window {window}: {error}"
                     ),
@@ -644,7 +702,11 @@ fn run<F, E>(
     F: StoredFrame + Send + Sync + 'static,
     E: FrameEncoder,
 {
-    let _finish = FinishOnDrop { shared: &shared };
+    let _finish = FinishOnDrop {
+        shared: &shared,
+        completions: &completions,
+        wake: &wake,
+    };
     // One place posts a completion, so one place raises the host's wake: after
     // the completion is in its channel, never before (a wake that precedes the
     // result would make the loop drain nothing and wait again).
@@ -701,16 +763,42 @@ fn run<F, E>(
                 }
             }
             Command::SetBitrate(kbps) => {
-                if let Err(error) = encoder.set_bitrate_kbps(kbps) {
-                    // Nothing to report against a frame: the session's next
-                    // encode reports its own failure, and the host retires the
-                    // session with the existing encoder-error path.
-                    tracing::warn!(%error, kbps, "encoder refused a bitrate change");
+                match catch_unwind(AssertUnwindSafe(|| encoder.set_bitrate_kbps(kbps))) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        // No frame to carry this failure. Keep it for the
+                        // handle's next control call, which returns it as a
+                        // typed error instead of only logging it.
+                        tracing::warn!(%error, kbps, "encoder refused a bitrate change");
+                        shared.record_control_error(error);
+                    }
+                    Err(payload) => {
+                        // A panicking encoder has no state left to trust: end
+                        // the worker like an encode panic. The pending frame is
+                        // released below, so the host still gets its ack.
+                        tracing::error!(
+                            panic = %panic_message(payload.as_ref()),
+                            kbps,
+                            "encoder panicked applying a bitrate change"
+                        );
+                        break;
+                    }
                 }
             }
             Command::RequestKeyframe => {
-                if let Err(error) = encoder.request_keyframe() {
-                    tracing::warn!(%error, "encoder refused a keyframe request");
+                match catch_unwind(AssertUnwindSafe(|| encoder.request_keyframe())) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "encoder refused a keyframe request");
+                        shared.record_control_error(error);
+                    }
+                    Err(payload) => {
+                        tracing::error!(
+                            panic = %panic_message(payload.as_ref()),
+                            "encoder panicked applying a keyframe request"
+                        );
+                        break;
+                    }
                 }
             }
         }
@@ -802,6 +890,12 @@ mod tests {
         fail: Option<u32>,
         /// The sequence whose encode panics.
         panic: Option<u32>,
+        /// A bitrate command panics instead of returning.
+        panic_bitrate: bool,
+        /// A keyframe command panics instead of returning.
+        panic_keyframe: bool,
+        /// Return this error from every control command.
+        fail_control: Option<&'static str>,
     }
 
     struct Stub {
@@ -818,6 +912,9 @@ mod tests {
                         released: None,
                         fail: None,
                         panic: None,
+                        panic_bitrate: false,
+                        panic_keyframe: false,
+                        fail_control: None,
                     }),
                     Condvar::new(),
                 )),
@@ -839,6 +936,27 @@ mod tests {
         fn panicking(seq: u32) -> Self {
             let stub = Self::new();
             stub.state.0.lock().expect("unpoisoned").panic = Some(seq);
+            stub
+        }
+
+        /// A bitrate command panics; the worker must still release what it had.
+        fn panicking_bitrate() -> Self {
+            let stub = Self::new();
+            stub.state.0.lock().expect("unpoisoned").panic_bitrate = true;
+            stub
+        }
+
+        /// A keyframe command panics; the worker must still release what it had.
+        fn panicking_keyframe() -> Self {
+            let stub = Self::new();
+            stub.state.0.lock().expect("unpoisoned").panic_keyframe = true;
+            stub
+        }
+
+        /// Every control command fails with a typed error.
+        fn failing_control(reason: &'static str) -> Self {
+            let stub = Self::new();
+            stub.state.0.lock().expect("unpoisoned").fail_control = Some(reason);
             stub
         }
 
@@ -903,7 +1021,18 @@ mod tests {
             let mut state = lock.lock().expect("unpoisoned");
             state.calls.push(Call::Keyframe);
             wake.notify_all();
-            Ok(())
+            if state.panic_keyframe {
+                drop(state);
+                panic!("stub encoder panicked on a keyframe request");
+            }
+            let fail = state.fail_control;
+            drop(state);
+            match fail {
+                Some(reason) => Err(EncodeError::Failed {
+                    reason: reason.to_owned(),
+                }),
+                None => Ok(()),
+            }
         }
 
         fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), EncodeError> {
@@ -911,7 +1040,18 @@ mod tests {
             let mut state = lock.lock().expect("unpoisoned");
             state.calls.push(Call::Bitrate(kbps));
             wake.notify_all();
-            Ok(())
+            if state.panic_bitrate {
+                drop(state);
+                panic!("stub encoder panicked on a bitrate change");
+            }
+            let fail = state.fail_control;
+            drop(state);
+            match fail {
+                Some(reason) => Err(EncodeError::Failed {
+                    reason: reason.to_owned(),
+                }),
+                None => Ok(()),
+            }
         }
     }
 
@@ -1201,6 +1341,130 @@ mod tests {
             worker.stop().is_empty(),
             "there is nothing left to drain or join"
         );
+    }
+
+    /// Drive a control command that panics while one frame is in flight and
+    /// another waits. The worker must end like an encode panic, but the
+    /// waiting frame must come back as `Released` (not be silently dropped by
+    /// `FinishOnDrop`), so the host can acknowledge its compositor buffer.
+    fn control_panic_releases_the_pending_frame(
+        stub: Stub,
+        expected_control: Call,
+        apply: impl Fn(&EncodeWorker<TestFrame>),
+    ) {
+        stub.state.0.lock().expect("unpoisoned").block = Some(1);
+        let mut worker = worker(&stub);
+
+        let (first, _) = job(1);
+        assert_queued(worker.submit(first));
+        stub.wait_for(Call::Encode(1));
+
+        // The control command is queued after the frame that waits, and the
+        // newer frame replaces that waiting one, so the panic happens with a
+        // frame still pending behind it.
+        let (second, second_alive) = job(2);
+        assert_queued(worker.submit(second));
+        apply(&worker);
+        let (third, third_alive) = job(3);
+        let replaced = assert_replaced(worker.submit(third));
+        drop(replaced);
+        assert!(
+            !second_alive.load(Ordering::SeqCst),
+            "the replaced frame's image is released"
+        );
+
+        stub.release(1);
+
+        let EncodeCompletion::Encoded { frame: one, .. } = completion(&worker) else {
+            panic!("frame 1 encodes before the control command runs");
+        };
+        assert_eq!(one.seq, 1);
+        let released = completion(&worker);
+        match released {
+            EncodeCompletion::Released { frame } => {
+                assert_eq!(frame.seq, 3, "the pending frame is reported, not dropped");
+            }
+            other => panic!("expected the pending frame to be released, got {other:?}"),
+        }
+        assert!(
+            !third_alive.load(Ordering::SeqCst),
+            "the reported pending frame's image is freed"
+        );
+
+        let deadline = Instant::now() + WAIT;
+        while !worker.is_finished() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            worker.is_finished(),
+            "a control panic ends the worker like an encode panic"
+        );
+        assert_eq!(
+            stub.calls(),
+            vec![Call::Encode(1), expected_control],
+            "the waiting frame was never encoded after the control panic"
+        );
+
+        let (fourth, fourth_alive) = job(4);
+        let refused = assert_refused(worker.submit(fourth));
+        assert!(fourth_alive.load(Ordering::SeqCst));
+        drop(refused);
+        assert!(worker.stop().is_empty());
+    }
+
+    /// A bitrate panic must not strand the pending frame.
+    #[test]
+    fn a_bitrate_panic_releases_the_pending_frame_and_ends_the_worker() {
+        control_panic_releases_the_pending_frame(
+            Stub::panicking_bitrate(),
+            Call::Bitrate(500),
+            |worker| worker.set_bitrate(500),
+        );
+    }
+
+    /// A keyframe panic must not strand the pending frame either.
+    #[test]
+    fn a_keyframe_panic_releases_the_pending_frame_and_ends_the_worker() {
+        control_panic_releases_the_pending_frame(
+            Stub::panicking_keyframe(),
+            Call::Keyframe,
+            |worker| worker.request_keyframe(),
+        );
+    }
+
+    /// A control failure the encoder reports on the worker thread is not only
+    /// a log line: the next control call returns it as a typed error, which is
+    /// what the session layer's replace/retire policy acts on.
+    #[test]
+    fn an_encoders_control_failure_is_returned_by_the_next_control_call() {
+        let stub = Stub::failing_control("the stub refused a control command");
+        let store: Arc<CompositorFrameStore<TestFrame>> = Arc::new(CompositorFrameStore::new());
+        store.insert(frame(1).0);
+        let mut dispatch = WorkerDispatch::new(worker(&stub), Arc::clone(&store));
+
+        dispatch
+            .set_bitrate_kbps(400)
+            .expect("the command is queued before the worker sees it");
+        stub.wait_for(Call::Bitrate(400));
+
+        // The failure is recorded right after the encoder call returns. A
+        // completed encode is the ordered proof that the command was drained.
+        assert_eq!(dispatch.submit(captured(1)), WorkerSubmit::Queued);
+        assert!(matches!(
+            wait_for_dispatch(&dispatch),
+            WorkerResult::Encoded { frame, .. } if frame.seq == 1
+        ));
+
+        match dispatch.request_keyframe() {
+            Err(EncodeError::Failed { reason }) => assert!(
+                reason.contains("the stub refused a control command"),
+                "the encoder's own error is propagated: {reason}"
+            ),
+            other => panic!("expected the recorded control failure, got {other:?}"),
+        }
+
+        let _ = store.release(WINDOW, 1);
+        assert!(dispatch.shutdown().is_empty());
     }
 
     /// Stopping releases the waiting frame and never encodes it; a frame

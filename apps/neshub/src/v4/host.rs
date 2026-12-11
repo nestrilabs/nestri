@@ -2582,7 +2582,10 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         // — an inline encode, or a worker that refused it — is free by the time
         // this call returns, and is acked here.
         self.frames.begin(window, seq);
-        let mut outputs = self.session(HostInput::Frame(captured));
+        // Extend, never shadow: the catalog change, the resize retire's
+        // releases and its reconciling requests were produced by this same
+        // event and belong in its output. A fresh binding here dropped them.
+        outputs.extend(self.session(HostInput::Frame(captured)));
         if self.frames.is_free(window, seq) {
             if let Some(ack) = self.finish_frame(window, seq) {
                 tracing::debug!(
@@ -11266,6 +11269,86 @@ mod tests {
         assert!(
             acks(&fixture.host.poll_encode_results()).is_empty(),
             "the release is not acknowledged again on a later drain"
+        );
+    }
+
+    /// A resize with two sessions native to the window: one negotiated the old
+    /// picture and holds a frame, the other already negotiated the new one and
+    /// survives the retire. The event produces a catalog change, the retired
+    /// session's release and its ack, and the surviving session's dispatch —
+    /// all of them must come out together. A shadowing dispatch used to drop
+    /// the first two, leaving the old buffer unacknowledged and the client
+    /// without the new catalog size.
+    #[test]
+    fn a_two_session_resize_keeps_the_catalog_change_and_the_retired_release() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_as(&mut fixture, CLIENT, 1);
+
+        // The old-picture session takes a 1920 frame and holds it.
+        let dispatched = fixture.host.handle(composer_event(1, 7, 1920, 1080));
+        assert!(
+            acks(&dispatched).is_empty(),
+            "the encode worker still holds the old frame: {dispatched:?}"
+        );
+        assert!(fixture.worker(0).holds(7), "the old frame is in flight");
+
+        // A second client subscribes at the size the resize will commit, before
+        // the buffer arrives. Its session is not tied to the old picture.
+        fixture.host.handle(control_as(2, &hello_at(2560, 1440)));
+        let assigned = fixture.host.handle(control_as(
+            2,
+            &ControlMessage::Subscribe {
+                window: 1,
+                profile: profile_at(2560, 1440),
+            },
+        ));
+        assert!(
+            assigned.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(decode(bytes), ControlMessage::StreamAssigned { window: 1, .. })
+            )),
+            "the new-size session is assigned: {assigned:?}"
+        );
+        assert_eq!(fixture.workers().len(), 2, "one worker per session");
+
+        // The 2560 frame retires the 1920 session (releasing frame 7) while the
+        // 2560 session takes frame 8. WindowChanged, the release ack and the
+        // dispatch all belong to this one event.
+        let resized = fixture.host.handle(composer_event(1, 8, 2560, 1440));
+
+        assert!(
+            resized.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(decode(bytes), ControlMessage::WindowChanged(info)
+                        if info.id == 1 && info.width == 2560 && info.height == 1440)
+            )),
+            "the catalog change survives the dispatch: {resized:?}"
+        );
+        assert_eq!(
+            acks(&resized),
+            vec![(1, 7)],
+            "the retired session's old frame is released and acked once: {resized:?}"
+        );
+        assert_eq!(
+            fixture.host.session_count(),
+            1,
+            "only the new-picture session survives the retire"
+        );
+        assert!(
+            fixture.worker(1).holds(8),
+            "the surviving session took the new frame"
+        );
+        assert!(
+            !fixture.worker(0).holds(7),
+            "the retired worker let the old frame go"
+        );
+        assert_eq!(
+            fixture.host.window(1).map(|info| (info.width, info.height)),
+            Some((2560, 1440)),
+            "the catalog records the committed buffer size"
         );
     }
 }
