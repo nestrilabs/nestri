@@ -26,9 +26,8 @@
 //! Codec ids are opaque on the v4 wire. The harness names the two it uses and
 //! asserts on those numbers only; it does not claim the wire assigns them.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use nesclient::v4::{ClientInput, ClientOutput, ClientSession};
 use nesprotocol::v4::control::{
@@ -163,7 +162,7 @@ impl FactoryLog {
 }
 
 struct MockFactory {
-    log: Rc<RefCell<FactoryLog>>,
+    log: Arc<RwLock<FactoryLog>>,
     next_id: u64,
 }
 
@@ -175,15 +174,19 @@ impl EncoderFactory for MockFactory {
     ) -> Result<Box<dyn FrameEncoder>, EncodeError> {
         let id = self.next_id;
         self.next_id += 1;
-        self.log.borrow_mut().created.push(CreatedEncoder {
-            id,
-            codec_id: profile.codec_id,
-            window,
-        });
+        self.log
+            .write()
+            .expect("unpoisoned")
+            .created
+            .push(CreatedEncoder {
+                id,
+                codec_id: profile.codec_id,
+                window,
+            });
         Ok(Box::new(MockEncoder {
             id,
             codec_id: profile.codec_id,
-            log: Rc::clone(&self.log),
+            log: Arc::clone(&self.log),
         }))
     }
 }
@@ -191,12 +194,16 @@ impl EncoderFactory for MockFactory {
 struct MockEncoder {
     id: u64,
     codec_id: u16,
-    log: Rc<RefCell<FactoryLog>>,
+    log: Arc<RwLock<FactoryLog>>,
 }
 
 impl FrameEncoder for MockEncoder {
     fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError> {
-        self.log.borrow_mut().encodes.push((self.id, frame.seq));
+        self.log
+            .write()
+            .expect("unpoisoned")
+            .encodes
+            .push((self.id, frame.seq));
         // Two data packets per frame, as the plan specifies.
         Ok(vec![EncodedFrame {
             data: vec![
@@ -209,14 +216,19 @@ impl FrameEncoder for MockEncoder {
 
     fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), EncodeError> {
         self.log
-            .borrow_mut()
+            .write()
+            .expect("unpoisoned")
             .bitrate_calls
             .push((self.id, self.codec_id, kbps));
         Ok(())
     }
 
     fn request_keyframe(&mut self) -> Result<(), EncodeError> {
-        self.log.borrow_mut().keyframe_requests.push(self.id);
+        self.log
+            .write()
+            .expect("unpoisoned")
+            .keyframe_requests
+            .push(self.id);
         Ok(())
     }
 }
@@ -290,7 +302,7 @@ fn sorted_frames(mut frames: Vec<ReceivedFrame>) -> Vec<ReceivedFrame> {
 struct Loopback {
     host: HostSession,
     clients: BTreeMap<ClientId, ClientSession>,
-    log: Rc<RefCell<FactoryLog>>,
+    log: Arc<RwLock<FactoryLog>>,
     /// Every control envelope the harness put on a host-to-client connection.
     control_bytes: Vec<Vec<u8>>,
     /// Every control envelope the harness put on a client-to-host connection.
@@ -299,9 +311,9 @@ struct Loopback {
 
 impl Loopback {
     fn new() -> Self {
-        let log = Rc::new(RefCell::new(FactoryLog::default()));
+        let log = Arc::new(RwLock::new(FactoryLog::default()));
         let mut host = HostSession::new(MockFactory {
-            log: Rc::clone(&log),
+            log: Arc::clone(&log),
             next_id: 1,
         });
         // Seed the catalog before any client connects. The catalog is the
@@ -326,8 +338,8 @@ impl Loopback {
         self.clients.get_mut(&id).expect("client joined")
     }
 
-    fn log(&self) -> std::cell::Ref<'_, FactoryLog> {
-        self.log.borrow()
+    fn log(&self) -> RwLockReadGuard<'_, FactoryLog> {
+        self.log.read().expect("unpoisoned")
     }
 
     /// Join one client: the client core's own handshake, catalog replay, then

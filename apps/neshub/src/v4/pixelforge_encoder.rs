@@ -403,7 +403,7 @@ impl PixelforgeFactory<ImportedWindow, PixelforgeBackend> {
     }
 }
 
-impl<F: StoredFrame + 'static, B: EncodeBackend<F> + 'static> EncoderFactory
+impl<F: StoredFrame + Send + Sync + 'static, B: EncodeBackend<F> + Send + 'static> EncoderFactory
     for PixelforgeFactory<F, B>
 {
     fn create(
@@ -493,7 +493,9 @@ pub struct PixelforgeEncoder<
     _budget: BudgetSlot,
 }
 
-impl<F: StoredFrame, B: EncodeBackend<F>> FrameEncoder for PixelforgeEncoder<F, B> {
+impl<F: StoredFrame + Send + Sync, B: EncodeBackend<F> + Send> FrameEncoder
+    for PixelforgeEncoder<F, B>
+{
     fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError> {
         // `frame.bytes` is not read: the pixels are the store's imported image,
         // and a layer-style payload here would mean nothing.
@@ -834,7 +836,7 @@ mod tests {
         /// How many bytes the next packet holds.
         payload: AtomicUsize,
         /// Run inside an encode, before it returns, once.
-        during_encode: Mutex<Option<Box<dyn Fn()>>>,
+        during_encode: Mutex<Option<Box<dyn Fn() + Send>>>,
         /// Whether the frame was alive when the encode read it.
         tag_read: Mutex<Option<u8>>,
         next_id: AtomicUsize,

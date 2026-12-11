@@ -1857,9 +1857,9 @@ mod tests {
     };
     use nesprotocol::v4::report::{PathKind, ReceiverReport, StreamSample};
     use nesprotocol::v4::wire::{find_tlv, read_tlvs};
-    use std::cell::{Cell, RefCell};
     use std::collections::HashSet;
-    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
     fn profile(codec_id: u16, bitrate_kbps: u32) -> ClientProfile {
         ClientProfile {
@@ -1947,25 +1947,69 @@ mod tests {
         keyframe_requests: Vec<u16>,
     }
 
+    /// The shared mock log, behind a read-write lock so a mock encoder is
+    /// `Send` like every real `FrameEncoder`, while several assertions may
+    /// still read it at once. `borrow`/`borrow_mut` keep the tests' existing
+    /// spelling.
+    #[derive(Default)]
+    struct Log(RwLock<FactoryLog>);
+
+    impl Log {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn borrow(&self) -> RwLockReadGuard<'_, FactoryLog> {
+            self.0
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        fn borrow_mut(&self) -> RwLockWriteGuard<'_, FactoryLog> {
+            self.0
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+    }
+
+    /// A shared counter a `Send` mock can use where the tests previously used a
+    /// single-threaded `Cell`.
+    #[derive(Default)]
+    struct Counter(AtomicUsize);
+
+    impl Counter {
+        fn new(value: usize) -> Self {
+            Self(AtomicUsize::new(value))
+        }
+
+        fn get(&self) -> usize {
+            self.0.load(AtomicOrdering::SeqCst)
+        }
+
+        fn set(&self, value: usize) {
+            self.0.store(value, AtomicOrdering::SeqCst);
+        }
+    }
+
     struct MockFactory {
         budget: usize,
-        active: Rc<Cell<usize>>,
-        log: Rc<RefCell<FactoryLog>>,
+        active: Arc<Counter>,
+        log: Arc<Log>,
         frames_per_encode: usize,
-        encode_failures: Rc<Cell<usize>>,
-        bitrate_failures: Rc<Cell<usize>>,
-        keyframe_failures: Rc<Cell<usize>>,
-        create_failures: Rc<Cell<usize>>,
+        encode_failures: Arc<Counter>,
+        bitrate_failures: Arc<Counter>,
+        keyframe_failures: Arc<Counter>,
+        create_failures: Arc<Counter>,
     }
 
     struct MockEncoder {
-        active: Rc<Cell<usize>>,
-        log: Rc<RefCell<FactoryLog>>,
+        active: Arc<Counter>,
+        log: Arc<Log>,
         codec_id: u16,
         frames_per_encode: usize,
-        encode_failures: Rc<Cell<usize>>,
-        bitrate_failures: Rc<Cell<usize>>,
-        keyframe_failures: Rc<Cell<usize>>,
+        encode_failures: Arc<Counter>,
+        bitrate_failures: Arc<Counter>,
+        keyframe_failures: Arc<Counter>,
     }
 
     impl Drop for MockEncoder {
@@ -2052,19 +2096,19 @@ mod tests {
         }
     }
 
-    fn mock(budget: usize) -> (MockFactory, Rc<RefCell<FactoryLog>>, Rc<Cell<usize>>) {
-        let log = Rc::new(RefCell::new(FactoryLog::default()));
-        let active = Rc::new(Cell::new(0));
+    fn mock(budget: usize) -> (MockFactory, Arc<Log>, Arc<Counter>) {
+        let log = Arc::new(Log::new());
+        let active = Arc::new(Counter::new(0));
         (
             MockFactory {
                 budget,
                 active: active.clone(),
                 log: log.clone(),
                 frames_per_encode: 1,
-                encode_failures: Rc::new(Cell::new(0)),
-                bitrate_failures: Rc::new(Cell::new(0)),
-                keyframe_failures: Rc::new(Cell::new(0)),
-                create_failures: Rc::new(Cell::new(0)),
+                encode_failures: Arc::new(Counter::new(0)),
+                bitrate_failures: Arc::new(Counter::new(0)),
+                keyframe_failures: Arc::new(Counter::new(0)),
+                create_failures: Arc::new(Counter::new(0)),
             },
             log,
             active,
@@ -3367,17 +3411,17 @@ mod tests {
 
     #[test]
     fn a_keyframe_refusal_at_creation_refuses_the_subscription() {
-        let log = Rc::new(RefCell::new(FactoryLog::default()));
-        let active = Rc::new(Cell::new(0));
+        let log = Arc::new(Log::new());
+        let active = Arc::new(Counter::new(0));
         let factory = MockFactory {
             budget: 4,
             active: active.clone(),
             log: log.clone(),
             frames_per_encode: 1,
-            encode_failures: Rc::new(Cell::new(0)),
-            bitrate_failures: Rc::new(Cell::new(0)),
-            keyframe_failures: Rc::new(Cell::new(1)),
-            create_failures: Rc::new(Cell::new(0)),
+            encode_failures: Arc::new(Counter::new(0)),
+            bitrate_failures: Arc::new(Counter::new(0)),
+            keyframe_failures: Arc::new(Counter::new(1)),
+            create_failures: Arc::new(Counter::new(0)),
         };
         let mut host = HostSession::new(factory);
         host.window_opened(window(7));
@@ -3519,18 +3563,18 @@ mod tests {
 
     #[test]
     fn a_keyframe_request_failure_is_one_typed_error_for_the_requester() {
-        let log = Rc::new(RefCell::new(FactoryLog::default()));
-        let active = Rc::new(Cell::new(0));
-        let keyframe_failures = Rc::new(Cell::new(0));
+        let log = Arc::new(Log::new());
+        let active = Arc::new(Counter::new(0));
+        let keyframe_failures = Arc::new(Counter::new(0));
         let factory = MockFactory {
             budget: 4,
             active: active.clone(),
             log: log.clone(),
             frames_per_encode: 1,
-            encode_failures: Rc::new(Cell::new(0)),
-            bitrate_failures: Rc::new(Cell::new(0)),
+            encode_failures: Arc::new(Counter::new(0)),
+            bitrate_failures: Arc::new(Counter::new(0)),
             keyframe_failures: keyframe_failures.clone(),
-            create_failures: Rc::new(Cell::new(0)),
+            create_failures: Arc::new(Counter::new(0)),
         };
         let mut host = HostSession::new(factory);
         host.window_opened(window(7));

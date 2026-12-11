@@ -232,7 +232,7 @@ impl<F: StoredFrame, B: EncodeBackend<F>> HybridFactory<F, B> {
     }
 }
 
-impl<F: StoredFrame + 'static, B: EncodeBackend<F> + 'static> EncoderFactory
+impl<F: StoredFrame + Send + Sync + 'static, B: EncodeBackend<F> + Send + 'static> EncoderFactory
     for HybridFactory<F, B>
 {
     fn create(

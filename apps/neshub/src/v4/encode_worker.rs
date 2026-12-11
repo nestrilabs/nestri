@@ -272,17 +272,20 @@ pub struct EncodeWorker<F: StoredFrame = ImportedWindow> {
 impl<F: StoredFrame + Send + Sync + 'static> EncodeWorker<F> {
     /// Start a worker that owns `encoder` on a dedicated thread.
     ///
-    /// The encoder is created by the host (one per session) and moved here;
-    /// nothing else may touch it afterwards. An operating-system refusal
-    /// to create the thread is returned rather than hidden, because a session
-    /// without an encode thread cannot stream.
+    /// `encoder` is the value the session's factory produced — typically the
+    /// `Box<dyn FrameEncoder>` from `EncoderFactory::create` — and is moved
+    /// here; nothing else may touch it afterwards. [`FrameEncoder`] is `Send`,
+    /// and implemented for boxed encoders, so the factory's return type fits
+    /// without unwrapping it. An operating-system refusal to create the thread
+    /// is returned rather than hidden, because a session without an encode
+    /// thread cannot stream.
     ///
     /// # Errors
     ///
     /// [`std::io::Error`] when the thread could not be spawned.
     pub fn spawn<E>(encoder: E) -> std::io::Result<Self>
     where
-        E: FrameEncoder + Send + 'static,
+        E: FrameEncoder + 'static,
     {
         let shared = Arc::new(Shared::new());
         let (sender, completions) = mpsc::sync_channel(COMPLETION_CAPACITY);
@@ -1055,12 +1058,119 @@ mod tests {
         assert!(drained.is_empty());
     }
 
-    /// The production encoder is movable to its worker thread; if it stopped
-    /// being `Send`, Task 4 could not spawn the worker at all.
+    /// The boxed encoder a factory really returns is movable to the worker and
+    /// runs there. This is the path Task 4 takes: `EncoderFactory::create`
+    /// yields `Box<dyn FrameEncoder>`, and both the boxed forwarding impl and
+    /// the trait's `Send` bound are what make it constructible.
     #[test]
-    fn the_pixelforge_encoder_is_send() {
-        fn assert_send<T: Send>() {}
-        assert_send::<super::super::pixelforge_encoder::PixelforgeEncoder>();
+    fn a_factory_produced_boxed_encoder_spawns_and_encodes() {
+        use nesprotocol::v4::codec::CODEC_ID_H264;
+        use nesprotocol::v4::control::{AUDIO_LAYOUT_STEREO, ClientProfile};
+        use nessession::EncoderFactory;
+
+        use super::super::encoded::{CaptureCommands, CaptureFormat, PreEncodedFactory};
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Command {
+            Bitrate(u32),
+            Keyframe,
+        }
+
+        struct RecordingCommands {
+            seen: Arc<Mutex<Vec<Command>>>,
+        }
+
+        impl CaptureCommands for RecordingCommands {
+            fn request_keyframe(&self) -> Result<(), EncodeError> {
+                self.seen
+                    .lock()
+                    .expect("unpoisoned")
+                    .push(Command::Keyframe);
+                Ok(())
+            }
+
+            fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError> {
+                self.seen
+                    .lock()
+                    .expect("unpoisoned")
+                    .push(Command::Bitrate(kbps));
+                Ok(())
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut factory = PreEncodedFactory::new(
+            WINDOW,
+            CODEC_ID_H264,
+            CaptureFormat {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bit_depth: 8,
+                chroma: 0,
+            },
+            RecordingCommands {
+                seen: Arc::clone(&seen),
+            },
+        );
+        let slot = factory.slot(WINDOW).expect("the layer carries the window");
+        let profile = ClientProfile {
+            codec_id: CODEC_ID_H264,
+            bit_depth: 8,
+            chroma: 0,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            initial_bitrate_kbps: 8_000,
+            audio_layouts: AUDIO_LAYOUT_STEREO,
+        };
+        let encoder: Box<dyn FrameEncoder> = factory
+            .create(&profile, WINDOW)
+            .expect("the factory makes an encoder for the window");
+        let mut worker: EncodeWorker<TestFrame> =
+            EncodeWorker::spawn(encoder).expect("the factory's boxed encoder moves to the worker");
+
+        let first = EncodedFrame {
+            data: vec![b"factory packet 1".to_vec()],
+            keyframe: true,
+        };
+        slot.publish(1, first.clone());
+        let (first_job, _) = job(1);
+        assert!(
+            worker.submit(first_job).is_none(),
+            "the worker takes the frame"
+        );
+        let EncodeCompletion::Encoded { frame, encoded } = completion(&worker) else {
+            panic!("the factory's boxed encoder reports an encode");
+        };
+        assert_eq!(frame.seq, 1);
+        assert_eq!(encoded, vec![first], "the worker ran the factory's encoder");
+
+        // The box forwards the two post-negotiation calls as well; a second
+        // frame proves they were applied before the worker stops.
+        worker.set_bitrate(4_500);
+        worker.request_keyframe();
+        let second = EncodedFrame {
+            data: vec![b"factory packet 2".to_vec()],
+            keyframe: true,
+        };
+        slot.publish(2, second.clone());
+        let (second_job, _) = job(2);
+        assert!(
+            worker.submit(second_job).is_none(),
+            "the second frame is accepted"
+        );
+        let EncodeCompletion::Encoded { frame, encoded } = completion(&worker) else {
+            panic!("the boxed encoder encodes the second frame");
+        };
+        assert_eq!(frame.seq, 2);
+        assert_eq!(encoded, vec![second]);
+        assert_eq!(
+            *seen.lock().expect("unpoisoned"),
+            vec![Command::Bitrate(4_500), Command::Keyframe],
+            "the Box forwards set_bitrate and request_keyframe"
+        );
+        assert!(worker.stop().is_empty());
     }
 
     /// A blocked-forever worker must not make `stop` hold a lock a later

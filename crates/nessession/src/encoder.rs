@@ -257,7 +257,14 @@ pub trait EncoderFactory {
 }
 
 /// One concrete encoder, owned by exactly one client's session.
-pub trait FrameEncoder {
+///
+/// `Send` is part of the seam because the encoder is moved to the thread that
+/// runs it: the host creates it on its own loop and hands it to an encode
+/// worker. A factory's boxed return value is therefore movable too, and the
+/// boxed form is itself an encoder ([`FrameEncoder`] is implemented for
+/// `Box<T>`), so a worker can own exactly what `EncoderFactory::create`
+/// produces.
+pub trait FrameEncoder: Send {
     /// Encode one captured frame.
     ///
     /// # Errors
@@ -288,5 +295,26 @@ pub trait FrameEncoder {
     /// typed control error and never touches another session.
     fn request_keyframe(&mut self) -> Result<(), EncodeError> {
         Ok(())
+    }
+}
+
+/// The boxed form a factory returns is itself an encoder.
+///
+/// Forwarding, rather than a second adapter type, is what lets
+/// [`crate::EncoderFactory::create`]'s `Box<dyn FrameEncoder>` be handed
+/// directly to anything that owns a `FrameEncoder` — in particular an encode
+/// worker. The box is `Send` because the trait is, so there is nothing to
+/// unwrap and no concrete type the caller must know.
+impl<T: FrameEncoder + ?Sized> FrameEncoder for Box<T> {
+    fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError> {
+        (**self).encode(frame)
+    }
+
+    fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), EncodeError> {
+        (**self).set_bitrate_kbps(kbps)
+    }
+
+    fn request_keyframe(&mut self) -> Result<(), EncodeError> {
+        (**self).request_keyframe()
     }
 }
