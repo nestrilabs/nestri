@@ -185,6 +185,24 @@ pub trait EncoderFactory {
         window: WindowId,
     ) -> Result<Box<dyn FrameEncoder>, EncodeError>;
 
+    /// Whether an encoder this factory created for `window` may run on a
+    /// worker.
+    ///
+    /// A host that installed a worker factory has stated that it can move
+    /// encodes off its loop, but only the factory knows what the encoder reads.
+    /// A compositor encoder reads the frame store the worker dispatch holds a
+    /// reference to; a layer encoder reads the layer's own slot, and its frame
+    /// was never imported into that store. Sending a layer encode to a worker
+    /// would make the dispatch refuse every frame for a missing image, so the
+    /// window would stream nothing.
+    ///
+    /// The default is `false`: a factory that has not said its encoders can
+    /// outlive the host call keeps them inline, which is always safe.
+    fn wants_worker(&self, window: WindowId) -> bool {
+        let _ = window;
+        false
+    }
+
     /// Register that the layer in `window`'s process produces `codec_id` and
     /// `format`, so a later subscription can choose the layer path.
     ///

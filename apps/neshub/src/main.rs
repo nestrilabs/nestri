@@ -682,12 +682,13 @@ async fn run_v4_compositor(args: Args, max_encoders: usize, max_bitrate_kbps: u3
         },
     )
     .with_input_sink(Some(input_sink));
-    // One encode thread per session, before any client can subscribe: a
-    // session created under this factory hands its frame to a worker and
-    // reports the hold, so the compositor's buffer is acknowledged when the
-    // last reader is done instead of when the host loop returned. The owner
-    // loop selects on the host's encode wake, so a completion reaches it
-    // without a polling tick.
+    // A compositor encode runs on its own thread when its factory says the
+    // window may leave the loop, before any client can subscribe: the session
+    // then reports the hold, so the compositor's buffer is acknowledged when
+    // the last reader is done instead of when the host loop returned. A layer
+    // window stays inline — its frame never enters the store a worker reads.
+    // The owner loop selects on the host's encode wake, so a completion
+    // reaches it without a polling tick.
     host.enable_worker_encodes();
 
     let (events, events_rx) = tokio::sync::mpsc::channel::<V4Event>(64);

@@ -871,6 +871,11 @@ impl<F: StoredFrame + Send + Sync + 'static> V4Host<F> {
     /// host's [`Self::encode_wake`], so a completion always reaches the loop
     /// that is waiting for it.
     ///
+    /// It does not make every session a worker: the session factory decides per
+    /// window ([`nessession::EncoderFactory::wants_worker`]), and the hybrid
+    /// factory answers `false` for a layer window, whose frames never enter the
+    /// store a worker dispatch reads.
+    ///
     /// # Panics
     ///
     /// When this host has no frame store. That is a layer host, whose frames
@@ -1136,6 +1141,20 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         self.session_outputs(outputs)
     }
 
+    /// Apply the releases a session queued when it ended outside a call that
+    /// returns outputs.
+    ///
+    /// `HostSession::retire_window` (and its picture variant) returns only a
+    /// count; the frames its workers still held are queued for the next batch.
+    /// The compositor frame path retires sessions in the middle of an event and
+    /// can then return early — no subscriber, no store, a mismatched capture
+    /// record — so it drains them here, through the same funnel as every other
+    /// session output, and the last release acknowledges the frame.
+    fn drain_session_releases(&mut self) -> Vec<V4Output> {
+        let releases = self.host.drain_pending_releases();
+        self.session_outputs(releases)
+    }
+
     /// Give up one frame: drop its entry, release the store and ack it.
     ///
     /// Exactly once, because the tracker entry goes with it: a frame this
@@ -1187,11 +1206,12 @@ impl<F: StoredFrame + 'static> V4Host<F> {
 
     /// Run compositor encodes on one worker per session.
     ///
-    /// A compositor host calls this once, before any client subscribes: every
-    /// session created afterwards hands its frame to a worker and reports the
-    /// hold and the release through [`Self::poll_encode_results`]. A session
-    /// that already exists keeps the encoder it was born with, and a layer host
-    /// never calls it, so the layer path stays synchronous.
+    /// A compositor host calls this once, before any client subscribes. A
+    /// session created afterwards runs on a worker only when its factory says
+    /// this window's encoder may leave the loop, and reports the hold and the
+    /// release through [`Self::poll_encode_results`]. A layer window's factory
+    /// answer is `false`, so that path stays synchronous; a session that
+    /// already exists keeps the encoder it was born with.
     ///
     /// The factory is the caller's so a test can drive completions itself; a
     /// production host uses [`Self::enable_worker_encodes`], which builds the
@@ -2329,6 +2349,13 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         let retired = self
             .host
             .retire_window_for_picture(window, frame.width, frame.height);
+        // A retire stops the retired sessions' workers, and every frame they
+        // still held is queued as a release for this host to apply. They are
+        // taken here, before the early returns below: the no-subscriber one
+        // ends this event without another session call, and a release left
+        // queued would keep the old frame's buffer unacknowledged until some
+        // later, unrelated event drained it.
+        outputs.extend(self.drain_session_releases());
         if retired > 0 {
             tracing::info!(
                 window,
@@ -6205,6 +6232,12 @@ mod tests {
     }
 
     impl EncoderFactory for StoreFactory {
+        /// The encoder reads the same store the worker dispatch holds, so the
+        /// async fixtures may run it on a worker.
+        fn wants_worker(&self, _window: WindowId) -> bool {
+            true
+        }
+
         fn create(
             &mut self,
             _profile: &ClientProfile,
@@ -10505,10 +10538,12 @@ mod tests {
         fixture.host.handle(composer_event(1, 7, 1920, 1080));
         assert_eq!(fixture.host.frames_in_flight(), 1);
 
-        let switched = fixture.host.handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
-            sources: CaptureSources::NONE,
-            ..catalog_window(1, 1920, 1080)
-        })));
+        let switched = fixture
+            .host
+            .handle(V4Event::Window(WindowIpc::Changed(WindowInfo {
+                sources: CaptureSources::NONE,
+                ..catalog_window(1, 1920, 1080)
+            })));
 
         assert_eq!(
             acks(&switched),
@@ -10640,6 +10675,12 @@ mod tests {
     }
 
     impl EncoderFactory for GateFactory {
+        /// The worker-wake test moves this encoder to a real worker, so it
+        /// must say it may leave the host loop.
+        fn wants_worker(&self, _window: WindowId) -> bool {
+            true
+        }
+
         fn create(
             &mut self,
             _profile: &ClientProfile,
@@ -10724,5 +10765,180 @@ mod tests {
         assert_eq!(acks(&outputs), vec![(1, 7)]);
         assert_eq!(encodes.load(Ordering::SeqCst), 1);
         assert_eq!(host.frames_in_flight(), 0);
+    }
+
+    /// A hybrid host with worker encodes must not move a layer window's
+    /// encoder off the loop: the worker dispatch reads the compositor store,
+    /// and a layer window's frame was never imported there. The layer session
+    /// stays direct, sends the bytes it was given, and owes no `BufferAck`
+    /// because nescope holds no buffer for a layer frame.
+    #[test]
+    fn a_layer_window_on_a_worker_host_still_encodes_inline_and_is_never_acked() {
+        use crate::v4::hybrid_factory::HybridFactory;
+        use crate::v4::pixelforge_encoder::{EncodeBackend, EncodedPicture, PixelforgeFactory};
+
+        const LAYER_WINDOW: WindowId = 21;
+        const PID: u32 = 9001;
+
+        /// A compositor backend this test never runs: the window is on the
+        /// layer branch.
+        struct UnusedBackend;
+
+        impl EncodeBackend<TestImage> for UnusedBackend {
+            fn encode(&mut self, _frame: &TestImage) -> Result<EncodedPicture, EncodeError> {
+                Ok(EncodedPicture {
+                    data: b"compositor packet".to_vec(),
+                    keyframe: true,
+                })
+            }
+
+            fn request_idr(&mut self) {}
+
+            fn set_bitrate_kbps(&mut self, _kbps: u32) -> Result<(), EncodeError> {
+                Ok(())
+            }
+        }
+
+        let store: Arc<CompositorFrameStore<TestImage>> = Arc::new(CompositorFrameStore::new());
+        let importer = TestImporter::default();
+        let sources = Arc::new(SourceMap::new());
+        let factory = HybridFactory::new(
+            PixelforgeFactory::with_backend(
+                Arc::clone(&store),
+                8,
+                |_profile| Ok(()),
+                |_profile, _picture, _peak| Ok(UnusedBackend),
+            ),
+            PreEncodedFactory::empty(RecordingCommands::default()),
+            Arc::clone(&sources),
+        );
+        let mut host = V4Host::new_with_catalog(
+            factory,
+            Arc::clone(&store),
+            Box::new(importer),
+            sources,
+            V4HostConfig {
+                window: 0,
+                width: 0,
+                height: 0,
+                fps: 0,
+                codec_id: CODEC_ID_H264,
+            },
+        );
+        host.enable_worker_encodes();
+        assert!(
+            host.host.async_encode(),
+            "the host has the worker path installed; only the window decides"
+        );
+
+        host.handle(V4Event::Window(WindowIpc::Opened(WindowInfo {
+            sources: CaptureSources::LAYER,
+            ..catalog_window(LAYER_WINDOW, 1920, 1080)
+        })));
+        host.handle(V4Event::Window(WindowIpc::LayerStream {
+            window: LAYER_WINDOW,
+            pid: PID,
+            format: layer_format(),
+        }));
+
+        host.handle(control(envelope(&hello())));
+        let assigned = host.handle(control(envelope(&ControlMessage::Subscribe {
+            window: LAYER_WINDOW,
+            profile: profile(),
+        })));
+        assert!(
+            assigned.iter().any(|output| matches!(
+                output,
+                V4Output::Control { bytes, .. }
+                    if matches!(decode(bytes), ControlMessage::StreamAssigned { window, .. } if window == LAYER_WINDOW)
+            )),
+            "the layer window got a stream: {assigned:?}"
+        );
+
+        let outputs = host.handle(V4Event::LayerFrame(LayerCapture {
+            pid: PID,
+            captured: CapturedFrame {
+                window: UNMAPPED_WINDOW,
+                seq: SEQ,
+                width: 1920,
+                height: 1080,
+                sent_us: 1_000_000 + u64::from(SEQ),
+                bytes: Vec::new(),
+            },
+            encoded: EncodedFrame {
+                data: vec![vec![0x77, 0x88]],
+                keyframe: true,
+            },
+            codec_id: CODEC_ID_H264,
+        }));
+
+        assert_eq!(
+            videos(&outputs),
+            1,
+            "the layer session encoded its own frame on the host loop: {outputs:?}"
+        );
+        assert!(
+            acks(&outputs).is_empty(),
+            "a layer frame takes no compositor buffer and owes no ack: {outputs:?}"
+        );
+        assert_eq!(
+            host.frames_in_flight(),
+            0,
+            "a layer frame never enters the compositor frame holds"
+        );
+    }
+
+    /// A resize retires the sessions of the old picture in the middle of the
+    /// frame path. The retire stops the session's worker and queues the frame
+    /// it still held as a release; that release must be drained before the
+    /// no-subscriber return, or the old buffer is never acknowledged. Exactly
+    /// one ack names the old sequence.
+    #[test]
+    fn a_resize_retire_drains_the_old_frames_release_exactly_once() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_as(&mut fixture, CLIENT, 1);
+
+        let dispatched = fixture.host.handle(composer_event(1, 7, 1920, 1080));
+        assert!(
+            acks(&dispatched).is_empty(),
+            "the worker still holds the old frame: {dispatched:?}"
+        );
+        assert!(
+            fixture.workers().worker(0).holds(7),
+            "the old-size frame is in the worker"
+        );
+        assert_eq!(fixture.host.frames_in_flight(), 1);
+
+        let resized = fixture.host.handle(composer_event(1, 8, 2560, 1440));
+
+        let old_acks: Vec<(WindowId, u32)> = acks(&resized)
+            .into_iter()
+            .filter(|(_, seq)| *seq == 7)
+            .collect();
+        assert_eq!(
+            old_acks,
+            vec![(1, 7)],
+            "the retired session's release acks the old frame exactly once: {resized:?}"
+        );
+        assert_eq!(
+            acks(&resized),
+            vec![(1, 7), (1, 8)],
+            "the old release comes out with the unclaimed resize frame: {resized:?}"
+        );
+        assert_eq!(
+            fixture.host.session_count(),
+            0,
+            "the old-picture session is retired"
+        );
+        assert_eq!(
+            fixture.host.frames_in_flight(),
+            0,
+            "no frame is left held after the drain"
+        );
+        assert!(
+            acks(&fixture.host.poll_encode_results()).is_empty(),
+            "the release is not acknowledged again on a later drain"
+        );
     }
 }

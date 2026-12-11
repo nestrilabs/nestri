@@ -618,8 +618,9 @@ pub struct HostSession {
     ///
     /// `None` is the layer path and the default: `handle` encodes inline and
     /// returns the media datagrams. A compositor host installs one with
-    /// [`HostSession::enable_async_encode`]; sessions created afterwards own a
-    /// worker instead, and results are taken from
+    /// [`HostSession::enable_async_encode`]; a session created afterwards runs
+    /// on a worker only when its factory says this window's encoder may leave
+    /// the loop, and results are taken from
     /// [`HostSession::drain_encode_results`]. Sessions that already exist keep
     /// the encoder they were born with.
     worker_factory: Option<Box<dyn EncodeWorkerFactory>>,
@@ -666,17 +667,22 @@ impl HostSession {
 
     /// Make compositor encodes run on per-session workers.
     ///
-    /// A compositor host calls this once, before clients subscribe: every
-    /// session created afterwards hands its frame to a worker and reports the
-    /// result through [`Self::drain_encode_results`] instead of encoding
-    /// inline. The layer host never calls it, and a session that already
-    /// exists keeps the direct encoder it was created with, so the layer path
-    /// is unchanged.
+    /// A compositor host calls this once, before clients subscribe. A session
+    /// created afterwards asks its factory whether the window's encoder may
+    /// leave the loop ([`crate::EncoderFactory::wants_worker`]); a compositor
+    /// window does, a layer window does not, and the latter keeps encoding
+    /// inline. The direct path is then byte for byte what it was before. A
+    /// session that already exists keeps the encoder it was created with.
     pub fn enable_async_encode(&mut self, factory: impl EncodeWorkerFactory + 'static) {
         self.worker_factory = Some(Box::new(factory));
     }
 
-    /// Whether new sessions will encode on workers.
+    /// Whether a worker factory is installed.
+    ///
+    /// This is the host's statement that it can move encodes off its loop, not
+    /// that every session does: [`crate::EncoderFactory::wants_worker`] still
+    /// decides per window, so a layer window stays inline on a host that has
+    /// workers installed.
     pub fn async_encode(&self) -> bool {
         self.worker_factory.is_some()
     }
@@ -967,6 +973,19 @@ impl HostSession {
 
     fn take_pending_releases(&mut self) -> Vec<HostOutput> {
         std::mem::take(&mut self.pending_releases)
+    }
+
+    /// Take the releases a session queued when it ended outside a call that
+    /// returns outputs.
+    ///
+    /// [`Self::retire_window_for_picture`] stops the retired sessions' workers
+    /// and queues every frame they still held; it returns only a count, so its
+    /// caller has no other batch to return them in. A caller whose next step is
+    /// an early return — the compositor frame path does that when a resize
+    /// retires the last subscriber — must drain them here, or the old frame's
+    /// buffer stays held until some later event calls [`Self::handle`].
+    pub fn drain_pending_releases(&mut self) -> Vec<HostOutput> {
+        self.take_pending_releases()
     }
 
     /// One client's session for one window, if it has one.
@@ -1282,10 +1301,12 @@ impl HostSession {
                 return vec![Self::error_output(client, Self::host_error(&error))];
             }
         };
-        // A compositor host moves the encoder to its own worker here; a layer
-        // host keeps it on the host loop. A worker that cannot start is the
-        // same refusal as a factory that cannot make an encoder: the session
-        // never exists, and the encoder is already dropped.
+        // The session factory decides whether this window's encoder may leave
+        // the loop. A compositor host has a worker factory and a compositor
+        // window says yes; a layer window says no and keeps the direct path.
+        // A worker that cannot start is the same refusal as a factory that
+        // cannot make an encoder: the session never exists, and the encoder is
+        // already dropped.
         let encoder = match self.session_encoder(encoder, window) {
             Ok(encoder) => encoder,
             Err(error) => {
@@ -1695,17 +1716,23 @@ impl HostSession {
 
     /// Turn a factory's encoder into what this session will run it on.
     ///
-    /// A host with a worker factory hands the boxed encoder to a new worker,
-    /// so it never runs on this loop. A host without one keeps the direct
-    /// path, byte for byte as before.
+    /// A host with a worker factory asks the session factory whether this
+    /// window's encoder may leave the loop. A compositor window says yes and
+    /// runs on its own worker; a layer window says no and keeps the direct
+    /// path, byte for byte as before. The factory is the only thing that knows
+    /// what the encoder reads — the worker dispatch holds a compositor frame,
+    /// never a layer slot — so the decision cannot be the host's alone.
     fn session_encoder(
         &mut self,
         encoder: Box<dyn FrameEncoder>,
         window: WindowId,
     ) -> Result<SessionEncoder, EncodeError> {
+        let wants_worker = self.factory.wants_worker(window);
         match &mut self.worker_factory {
-            None => Ok(SessionEncoder::Direct(encoder)),
-            Some(factory) => factory.create(encoder, window).map(SessionEncoder::Worker),
+            Some(factory) if wants_worker => {
+                factory.create(encoder, window).map(SessionEncoder::Worker)
+            }
+            _ => Ok(SessionEncoder::Direct(encoder)),
         }
     }
 
@@ -4672,6 +4699,12 @@ mod tests {
         }
 
         impl EncoderFactory for WindowFactory {
+            /// These tests exercise the worker path; the stub dispatch keeps
+            /// its own frames, so every window may run on a worker.
+            fn wants_worker(&self, _window: WindowId) -> bool {
+                true
+            }
+
             fn create(
                 &mut self,
                 profile: &ClientProfile,
@@ -4722,6 +4755,12 @@ mod tests {
         }
 
         impl EncoderFactory for FlakyFactory {
+            /// The retry tests install a worker factory and expect the worker
+            /// to run the encoder.
+            fn wants_worker(&self, _window: WindowId) -> bool {
+                true
+            }
+
             fn create(
                 &mut self,
                 _profile: &ClientProfile,

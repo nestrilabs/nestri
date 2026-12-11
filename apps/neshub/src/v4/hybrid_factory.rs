@@ -235,6 +235,20 @@ impl<F: StoredFrame, B: EncodeBackend<F>> HybridFactory<F, B> {
 impl<F: StoredFrame + Send + Sync + 'static, B: EncodeBackend<F> + Send + 'static> EncoderFactory
     for HybridFactory<F, B>
 {
+    /// Only a compositor-backed window may encode on a worker.
+    ///
+    /// The worker dispatch looks the frame up in the compositor store, which
+    /// holds exactly the frames this host imported. A layer window's encoded
+    /// bytes arrive from the layer and never enter that store, so a worker
+    /// would refuse every frame and the window would stream nothing. The
+    /// source map is the same statement [`Self::create`] branches on, so the
+    /// encoder a session gets and where it runs cannot disagree.
+    fn wants_worker(&self, window: WindowId) -> bool {
+        self.sources
+            .get(window)
+            .is_some_and(|entry| entry.selected() == CaptureSources::COMPOSITOR)
+    }
+
     fn create(
         &mut self,
         profile: &ClientProfile,
@@ -756,6 +770,42 @@ mod tests {
                 .encode(&captured(LATE_WINDOW, SEQ))
                 .expect("the late window's frame"),
             vec![published]
+        );
+    }
+
+    #[test]
+    fn only_a_compositor_window_wants_a_worker() {
+        let store = Arc::new(CompositorFrameStore::<TestImage>::new());
+        let layer = layer_factory(vec![(LAYER_WINDOW, CODEC_ID_H264, layer_format())]);
+        let sources = Arc::new(SourceMap::new());
+        sources.set(COMPOSITOR_WINDOW, CaptureSources::COMPOSITOR, false);
+        sources.set(LAYER_WINDOW, CaptureSources::LAYER, false);
+        sources.set(
+            BOTH_WINDOW,
+            CaptureSources::COMPOSITOR | CaptureSources::LAYER,
+            false,
+        );
+        let hybrid = HybridFactory::new(
+            compositor_factory(Arc::clone(&store)),
+            layer,
+            Arc::clone(&sources),
+        );
+
+        assert!(
+            hybrid.wants_worker(COMPOSITOR_WINDOW),
+            "a compositor encoder reads the store a worker dispatch holds"
+        );
+        assert!(
+            hybrid.wants_worker(BOTH_WINDOW),
+            "the compositor is preferred when both sources exist"
+        );
+        assert!(
+            !hybrid.wants_worker(LAYER_WINDOW),
+            "a layer frame is never imported into the store, so a worker would refuse it"
+        );
+        assert!(
+            !hybrid.wants_worker(UNKNOWN_WINDOW),
+            "a window the map has not named has no encoder and no worker"
         );
     }
 

@@ -406,6 +406,13 @@ impl PixelforgeFactory<ImportedWindow, PixelforgeBackend> {
 impl<F: StoredFrame + Send + Sync + 'static, B: EncodeBackend<F> + Send + 'static> EncoderFactory
     for PixelforgeFactory<F, B>
 {
+    /// A pixelforge encoder reads the frame store by `(window, seq)`, which is
+    /// exactly what the worker dispatch holds for it, so it can run on a
+    /// worker.
+    fn wants_worker(&self, _window: WindowId) -> bool {
+        true
+    }
+
     fn create(
         &mut self,
         profile: &ClientProfile,
