@@ -304,7 +304,9 @@ struct ClientSession {
     /// re-run the encode on the host loop, so it resubmits the frame to the
     /// replacement worker and remembers the sequence. The next failure of that
     /// same frame is the retry failing and retires the session instead of
-    /// replacing the encoder again.
+    /// replacing the encoder again. The marker is cleared when the frame's
+    /// result comes back, and when a newer capture replaces the retry while it
+    /// is still waiting: that frame is then released, not retried.
     retrying: Option<u32>,
 }
 
@@ -560,7 +562,9 @@ pub enum HostOutput {
     ///
     /// Not a wire message. A compositor host consumes this for its buffer
     /// acknowledgement accounting: the session now holds the frame and its
-    /// `EncodeReleased` will come later. The layer path never emits it.
+    /// `EncodeReleased` will come later. Only a submission the worker actually
+    /// took is reported, so a refused frame never produces this and produces
+    /// `EncodeReleased` alone. The layer path never emits it.
     EncodeQueued {
         /// The session's client.
         client: ClientId,
@@ -572,10 +576,10 @@ pub enum HostOutput {
     /// One session no longer reads a frame.
     ///
     /// Not a wire message. Emitted when a worker replaces a still-waiting
-    /// frame, when a frame was never encoded, and when an encoded or failed
-    /// frame's result comes back: in every case the session's hold is gone and
-    /// the compositor buffer can be acknowledged once every target session has
-    /// released it.
+    /// frame, refuses a frame it never took, when a frame was never encoded,
+    /// and when an encoded or failed frame's result comes back: in every case
+    /// the session's hold is gone and the compositor buffer can be
+    /// acknowledged once every target session has released it.
     EncodeReleased {
         /// The session's client.
         client: ClientId,
@@ -1505,8 +1509,10 @@ impl HostSession {
                 Some(WorkerSubmit::Replaced(replaced)) => {
                     // The newer frame replaces the one that was still
                     // waiting: that frame is now free, and the new one was
-                    // taken.
+                    // taken. If the dropped frame was a replacement worker's
+                    // retry, it is no longer being retried.
                     outputs.push(Self::encode_released(client, replaced.window, replaced.seq));
+                    self.clear_retry(id, replaced.seq);
                     outputs.push(HostOutput::EncodeQueued {
                         client,
                         window: frame.window,
@@ -1621,8 +1627,10 @@ impl HostSession {
             WorkerSubmit::Replaced(replaced) => {
                 // A different frame was waiting in the replacement worker
                 // (it should not be, but a replacement must never strand
-                // one). It is not the retried frame's hold.
+                // one). It is not the retried frame's hold; if it was itself
+                // a retry that is now released, forget that marker too.
                 outputs.push(Self::encode_released(client, replaced.window, replaced.seq));
+                self.clear_retry(id, replaced.seq);
                 if let Some(session) = self.sessions.get_mut(&id) {
                     session.retrying = Some(frame.seq);
                 }
@@ -4942,6 +4950,78 @@ mod tests {
                 "the completed frame's hold is released"
             );
             assert_eq!(log.borrow().encoded_frames, 1);
+        }
+
+        /// A worker that refuses a frame never took it: the host reports only
+        /// its release and never claims it was queued.
+        #[test]
+        fn a_refused_submission_releases_the_frame_and_reports_no_queue() {
+            let (factory, _) = WindowFactory::new(Vec::new());
+            let workers = StubFactory::new(false);
+            let states = workers.workers();
+            let mut host = HostSession::new(factory);
+            host.enable_async_encode(workers);
+            open(&mut host, &[7]);
+            subscribe_client(&mut host, CLIENT, 7);
+
+            worker_state(&states, 0).lock().expect("unpoisoned").stopped = true;
+
+            let outputs = host.handle(HostInput::Frame(frame(7, 1)));
+            assert_eq!(
+                releases(&outputs),
+                vec![(7, 1)],
+                "the refused frame's hold is released"
+            );
+            assert!(
+                queued(&outputs).is_empty(),
+                "a refused frame is not a queued frame"
+            );
+        }
+
+        /// A retried frame that is still waiting in the replacement worker is
+        /// released when a newer capture replaces it, and the retry marker
+        /// goes with it.
+        #[test]
+        fn replacing_a_pending_retry_frame_clears_the_retry_marker() {
+            let log = Arc::new(Log::new());
+            let mut host = HostSession::new(FlakyFactory {
+                log: Arc::clone(&log),
+                failures: Arc::new(Counter::new(1)),
+            });
+            let workers = StubFactory::new(true);
+            let states = workers.workers();
+            host.enable_async_encode(workers);
+            open(&mut host, &[7]);
+            subscribe_client(&mut host, CLIENT, 7);
+
+            assert_eq!(
+                queued(&host.handle(HostInput::Frame(frame(7, 1)))),
+                vec![(7, 1)]
+            );
+            run_worker(&states, 0);
+            let outputs = host.drain_encode_results();
+            assert!(
+                releases(&outputs).is_empty(),
+                "the failed first attempt's hold carries over to the retry"
+            );
+            let id = host.session_id_for(CLIENT, 7).expect("the session is live");
+            assert_eq!(
+                host.sessions[&id].retrying,
+                Some(1),
+                "the retry is being tracked"
+            );
+
+            let outputs = host.handle(HostInput::Frame(frame(7, 2)));
+            assert_eq!(
+                releases(&outputs),
+                vec![(7, 1)],
+                "the waiting retry frame is released"
+            );
+            assert_eq!(queued(&outputs), vec![(7, 2)]);
+            assert_eq!(
+                host.sessions[&id].retrying, None,
+                "a released retry frame is no longer tracked"
+            );
         }
 
         /// Packetisation and FEC do not depend on where the encode ran: the

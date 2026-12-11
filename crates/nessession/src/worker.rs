@@ -104,7 +104,8 @@ pub trait EncodeWorkerHandle: Send {
     /// Returns [`WorkerSubmit::Replaced`] when a newer frame displaced one
     /// that was waiting, and [`WorkerSubmit::Refused`] when the worker cannot
     /// take this frame at all. In both cases the returned frame is the one the
-    /// caller must account for.
+    /// caller must account for. A refusal is not a queue: the worker never
+    /// held the frame, so a host must not report `EncodeQueued` for it.
     fn submit(&self, frame: CapturedFrame) -> WorkerSubmit;
 
     /// The next finished result, if one is ready.

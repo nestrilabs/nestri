@@ -12,9 +12,12 @@
 //! frame waiting. Capture may run ahead of the encoder (the export ring holds
 //! four buffers), but a session must not build a latency queue: when a frame is
 //! already waiting and a newer one arrives, the newer replaces the waiting one
-//! and the replaced [`EncodeJob`] is returned to [`EncodeWorker::submit`]'s
-//! caller, which drops it and thereby releases its hold on the imported image.
-//! No third frame is ever queued.
+//! and the replaced [`EncodeJob`] comes back as [`EncodeSubmit::Replaced`],
+//! which the caller drops to release its hold on the imported image. A worker
+//! that cannot take a frame at all (stopped, finished, or handed an image for
+//! another frame) answers [`EncodeSubmit::Refused`] instead; the two must not
+//! be confused, because only a replacement's frame was ever held by the
+//! worker. No third frame is ever queued.
 //!
 //! Replacement never forces a keyframe. The encoder's reference chain only
 //! sees frames it actually encodes, and the replaced frame was never part of
@@ -262,6 +265,27 @@ impl<F: StoredFrame> Drop for FinishOnDrop<'_, F> {
     }
 }
 
+/// What [`EncodeWorker::submit`] did with one job.
+///
+/// `Replaced` and `Refused` both hand a job back, but they mean different
+/// things. A replaced job had been accepted by the worker and was dropped when
+/// a newer frame arrived, so its hold must be acknowledged as released; a
+/// refused job was never taken, so the caller only learns that this frame was
+/// not encoded. An `Option` could not tell the two apart, which made a stopped
+/// worker's refusal look like a replacement.
+pub enum EncodeSubmit<F: StoredFrame = ImportedWindow> {
+    /// The worker took the job. It will be encoded unless a newer frame
+    /// replaces it first.
+    Queued,
+    /// The worker took the job, dropping and returning the frame that was
+    /// still waiting for the encoder.
+    Replaced(EncodeJob<F>),
+    /// The worker did not take the job: it has stopped or is stopping, or the
+    /// job's image is for another frame. The job comes back still held, so the
+    /// caller's bookkeeping is unchanged.
+    Refused(EncodeJob<F>),
+}
+
 /// One session's encoder, running on its own thread.
 ///
 /// The handle is the host-loop side: submissions, control requests and
@@ -308,18 +332,19 @@ impl<F: StoredFrame + Send + Sync + 'static> EncodeWorker<F> {
 impl<F: StoredFrame> EncodeWorker<F> {
     /// Hand `job` to the worker.
     ///
-    /// The job is encoded unless a newer submission replaces it first. `Some`
-    /// means the worker did not take this job: it was replaced by a newer one
-    /// already waiting (the returned job is the one that was waiting), or the
-    /// worker has stopped or been asked to stop (the returned job is `job`
-    /// itself). The caller must drop the returned job to release its image
-    /// hold, and acknowledge the frame if that is what the host's bookkeeping
-    /// expects. `None` means the job was accepted.
+    /// The job is encoded unless a newer submission replaces it first.
+    /// [`EncodeSubmit::Queued`] means the worker took it.
+    /// [`EncodeSubmit::Replaced`] returns the job that was already waiting and
+    /// is now dropped; [`EncodeSubmit::Refused`] returns `job` itself because
+    /// the worker never took it (it has stopped or been asked to stop). The
+    /// caller must drop a returned job to release its image hold, and
+    /// acknowledge the frame only in the replaced case — a refusal was never
+    /// held by the worker.
     ///
     /// A job whose image is not for its frame's `(window, seq)` is refused the
     /// same way: encoding another picture under this frame's timestamp would
     /// skip a reference the client needs.
-    pub fn submit(&self, job: EncodeJob<F>) -> Option<EncodeJob<F>> {
+    pub fn submit(&self, job: EncodeJob<F>) -> EncodeSubmit<F> {
         if job.frame.window != job.image.window() || job.frame.seq != job.image.seq() {
             tracing::warn!(
                 window = job.frame.window,
@@ -328,17 +353,20 @@ impl<F: StoredFrame> EncodeWorker<F> {
                 image_seq = job.image.seq(),
                 "refusing an encode job whose image is for another frame"
             );
-            return Some(job);
+            return EncodeSubmit::Refused(job);
         }
         let mut state = self.shared.lock();
         if state.stop_requested || state.finished {
-            return Some(job);
+            return EncodeSubmit::Refused(job);
         }
         let replaced = state.take_pending();
         state.queue.push_back(Command::Encode(job));
         drop(state);
         self.shared.wake.notify_one();
-        replaced
+        match replaced {
+            Some(replaced) => EncodeSubmit::Replaced(replaced),
+            None => EncodeSubmit::Queued,
+        }
     }
 
     /// Set this session's target bitrate, in kbit/s.
@@ -460,7 +488,8 @@ impl<F: StoredFrame> Drop for EncodeWorker<F> {
 /// dispatch looks it up by the frame's `(window, seq)` at submission time and
 /// hands the `Arc` to the worker, which keeps it across the encode. When the
 /// image is already gone the frame is refused rather than encoded from the
-/// wrong picture.
+/// wrong picture. The worker's typed [`EncodeSubmit`] maps one-to-one to
+/// [`WorkerSubmit`], so a refusal is never reported as a replacement.
 pub struct WorkerDispatch<F: StoredFrame = ImportedWindow> {
     worker: EncodeWorker<F>,
     store: Arc<CompositorFrameStore<F>>,
@@ -484,8 +513,9 @@ impl<F: StoredFrame + Send + Sync + 'static> EncodeWorkerHandle for WorkerDispat
             return WorkerSubmit::Refused(frame);
         };
         match self.worker.submit(EncodeJob::new(frame, image)) {
-            None => WorkerSubmit::Queued,
-            Some(replaced) => WorkerSubmit::Replaced(replaced.frame),
+            EncodeSubmit::Queued => WorkerSubmit::Queued,
+            EncodeSubmit::Replaced(replaced) => WorkerSubmit::Replaced(replaced.frame),
+            EncodeSubmit::Refused(refused) => WorkerSubmit::Refused(refused.frame),
         }
     }
 
@@ -865,6 +895,30 @@ mod tests {
         EncodeWorker::spawn(stub.clone()).expect("the worker thread starts")
     }
 
+    /// Assert the worker took a job with nothing to replace.
+    fn assert_queued(outcome: EncodeSubmit<TestFrame>) {
+        assert!(
+            matches!(outcome, EncodeSubmit::Queued),
+            "the worker should have taken the job"
+        );
+    }
+
+    /// The job a replacement handed back: the one that was still waiting.
+    fn assert_replaced(outcome: EncodeSubmit<TestFrame>) -> EncodeJob<TestFrame> {
+        match outcome {
+            EncodeSubmit::Replaced(job) => job,
+            _ => panic!("the newer submission should replace the pending frame"),
+        }
+    }
+
+    /// The job a refusal handed back: the one that was never taken.
+    fn assert_refused(outcome: EncodeSubmit<TestFrame>) -> EncodeJob<TestFrame> {
+        match outcome {
+            EncodeSubmit::Refused(job) => job,
+            _ => panic!("the worker should have refused the job"),
+        }
+    }
+
     fn completion(worker: &EncodeWorker<TestFrame>) -> EncodeCompletion {
         worker
             .recv_timeout(WAIT)
@@ -879,7 +933,7 @@ mod tests {
         let worker = worker(&stub);
 
         let (first, first_alive) = job(1);
-        assert!(worker.submit(first).is_none(), "the first job is accepted");
+        assert_queued(worker.submit(first));
         stub.wait_for(Call::Encode(1));
         assert!(
             first_alive.load(Ordering::SeqCst),
@@ -887,11 +941,9 @@ mod tests {
         );
 
         let (second, second_alive) = job(2);
-        assert!(worker.submit(second).is_none(), "nothing was pending yet");
+        assert_queued(worker.submit(second));
         let (third, third_alive) = job(3);
-        let replaced = worker
-            .submit(third)
-            .expect("the newer submission replaces the pending frame");
+        let replaced = assert_replaced(worker.submit(third));
         assert_eq!(replaced.frame.seq, 2, "the pending frame came back");
         assert_eq!(
             stub.calls(),
@@ -940,18 +992,18 @@ mod tests {
         let worker = worker(&stub);
 
         let (first, _) = job(1);
-        assert!(worker.submit(first).is_none());
+        assert_queued(worker.submit(first));
         stub.wait_for(Call::Encode(1));
 
         // Submitted while frame 1 is in flight: frame 2 waits, the bitrate and
         // keyframe follow it, and frame 3 replaces frame 2 at the newer
         // position, so the bitrate is applied before frame 3.
         let (second, second_alive) = job(2);
-        assert!(worker.submit(second).is_none());
+        assert_queued(worker.submit(second));
         worker.set_bitrate(250);
         worker.request_keyframe();
         let (third, _) = job(3);
-        let replaced = worker.submit(third).expect("frame 3 replaces frame 2");
+        let replaced = assert_replaced(worker.submit(third));
         assert_eq!(replaced.frame.seq, 2);
         drop(replaced);
         assert!(!second_alive.load(Ordering::SeqCst));
@@ -988,12 +1040,12 @@ mod tests {
         // Each frame finishes before the next is submitted, so the test is
         // about the failure report, not about a replacement race.
         let (first, _) = job(1);
-        assert!(worker.submit(first).is_none());
+        assert_queued(worker.submit(first));
         let first = completion(&worker);
         assert!(matches!(first, EncodeCompletion::Encoded { frame, .. } if frame.seq == 1));
 
         let (second, _) = job(2);
-        assert!(worker.submit(second).is_none());
+        assert_queued(worker.submit(second));
         match completion(&worker) {
             EncodeCompletion::Failed { frame, error } => {
                 assert_eq!(frame.seq, 2, "the failure names the frame it was for");
@@ -1008,7 +1060,7 @@ mod tests {
         }
 
         let (third, _) = job(3);
-        assert!(worker.submit(third).is_none());
+        assert_queued(worker.submit(third));
         let third = completion(&worker);
         assert!(
             matches!(third, EncodeCompletion::Encoded { frame, .. } if frame.seq == 3),
@@ -1035,18 +1087,18 @@ mod tests {
         let mut worker = worker(&stub);
 
         let (first, _) = job(1);
-        assert!(worker.submit(first).is_none());
+        assert_queued(worker.submit(first));
         stub.wait_for(Call::Encode(1));
         // Frame 2 is next and is gated inside its encode, so frame 3 can be
         // submitted while frame 2 runs and is guaranteed to be pending when
         // the panic happens.
         stub.state.0.lock().expect("unpoisoned").block = Some(2);
         let (second, _) = job(2);
-        assert!(worker.submit(second).is_none());
+        assert_queued(worker.submit(second));
         stub.release(1);
         stub.wait_for(Call::Encode(2));
         let (third, third_alive) = job(3);
-        assert!(worker.submit(third).is_none());
+        assert_queued(worker.submit(third));
         stub.release(2);
 
         let EncodeCompletion::Encoded { frame: one, .. } = completion(&worker) else {
@@ -1081,9 +1133,7 @@ mod tests {
         assert!(worker.is_finished(), "a panicking encoder ends the worker");
 
         let (fourth, fourth_alive) = job(4);
-        let refused = worker
-            .submit(fourth)
-            .expect("a finished worker refuses a frame instead of queueing it forever");
+        let refused = assert_refused(worker.submit(fourth));
         assert!(
             fourth_alive.load(Ordering::SeqCst),
             "the refused frame is handed back still held, for ack"
@@ -1108,10 +1158,10 @@ mod tests {
         let mut worker = worker(&stub);
 
         let (first, _) = job(1);
-        assert!(worker.submit(first).is_none());
+        assert_queued(worker.submit(first));
         stub.wait_for(Call::Encode(1));
         let (second, second_alive) = job(2);
-        assert!(worker.submit(second).is_none());
+        assert_queued(worker.submit(second));
         assert!(
             second_alive.load(Ordering::SeqCst),
             "the pending frame is held while the first encodes"
@@ -1148,9 +1198,7 @@ mod tests {
         );
 
         let (third, third_alive) = job(3);
-        let refused = worker
-            .submit(third)
-            .expect("a stopped worker refuses further frames");
+        let refused = assert_refused(worker.submit(third));
         assert!(third_alive.load(Ordering::SeqCst));
         drop(refused);
         assert!(worker.is_finished());
@@ -1164,9 +1212,7 @@ mod tests {
         let mut worker = worker(&stub);
 
         let (image, _) = frame(2);
-        let refused = worker
-            .submit(EncodeJob::new(captured(1), image))
-            .expect("the mismatched job is refused");
+        let refused = assert_refused(worker.submit(EncodeJob::new(captured(1), image)));
         assert_eq!(refused.frame.seq, 1);
         assert_eq!(refused.image.seq(), 2);
         assert!(stub.calls().is_empty(), "nothing was encoded");
@@ -1253,10 +1299,7 @@ mod tests {
         };
         slot.publish(1, first.clone());
         let (first_job, _) = job(1);
-        assert!(
-            worker.submit(first_job).is_none(),
-            "the worker takes the frame"
-        );
+        assert_queued(worker.submit(first_job));
         let EncodeCompletion::Encoded { frame, encoded } = completion(&worker) else {
             panic!("the factory's boxed encoder reports an encode");
         };
@@ -1273,10 +1316,7 @@ mod tests {
         };
         slot.publish(2, second.clone());
         let (second_job, _) = job(2);
-        assert!(
-            worker.submit(second_job).is_none(),
-            "the second frame is accepted"
-        );
+        assert_queued(worker.submit(second_job));
         let EncodeCompletion::Encoded { frame, encoded } = completion(&worker) else {
             panic!("the boxed encoder encodes the second frame");
         };
@@ -1297,12 +1337,12 @@ mod tests {
         let stub = Stub::blocking(1);
         let worker = worker(&stub);
         let (first, _) = job(1);
-        assert!(worker.submit(first).is_none());
+        assert_queued(worker.submit(first));
         stub.wait_for(Call::Encode(1));
 
         let started = Instant::now();
         let (second, _) = job(2);
-        assert!(worker.submit(second).is_none());
+        assert_queued(worker.submit(second));
         worker.set_bitrate(100);
         worker.request_keyframe();
         assert!(
@@ -1365,7 +1405,7 @@ mod tests {
         assert!(dispatch.shutdown().is_empty());
     }
 
-    /// A frame whose image is no longer stored is refused, so the host
+    /// A worker whose image is gone refuses the frame, so the host
     /// acknowledges it instead of encoding another picture.
     #[test]
     fn a_frame_without_a_stored_image_is_refused() {
@@ -1379,6 +1419,41 @@ mod tests {
         );
         assert!(dispatch.try_result().is_none(), "nothing was encoded");
         assert!(dispatch.shutdown().is_empty());
+    }
+
+    /// A stopped or finished worker refuses a frame the store still holds.
+    ///
+    /// The dispatch must report a refusal, not a replacement: nothing was
+    /// waiting behind it, and claiming a replacement would acknowledge a frame
+    /// the session never took while dropping the refused one silently.
+    #[test]
+    fn a_stopped_or_finished_worker_refuses_a_stored_frame() {
+        let store: Arc<CompositorFrameStore<TestFrame>> = Arc::new(CompositorFrameStore::new());
+        let (first, _) = frame(1);
+        let (second, _) = frame(2);
+        store.insert(first);
+        store.insert(second);
+
+        let stopped = worker(&Stub::new());
+        stopped.request_stop();
+        let mut stopped = WorkerDispatch::new(stopped, Arc::clone(&store));
+        assert_eq!(
+            stopped.submit(captured(1)),
+            WorkerSubmit::Refused(captured(1)),
+            "a worker asked to stop never took the frame"
+        );
+        assert!(stopped.try_result().is_none(), "nothing was encoded");
+        assert!(stopped.shutdown().is_empty());
+
+        let mut finished = worker(&Stub::new());
+        assert!(finished.stop().is_empty());
+        let mut finished = WorkerDispatch::new(finished, Arc::clone(&store));
+        assert_eq!(
+            finished.submit(captured(2)),
+            WorkerSubmit::Refused(captured(2)),
+            "a joined worker never took the frame"
+        );
+        assert!(finished.shutdown().is_empty());
     }
 
     /// Stopping a dispatch drains the in-flight result and releases the frame
