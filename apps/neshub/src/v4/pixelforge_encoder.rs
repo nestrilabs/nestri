@@ -1176,11 +1176,10 @@ mod tests {
         );
     }
 
-    /// Replacing the store entry during an encode does not free the image that
-    /// encode is reading, and the encode read the frame the store held when it
-    /// started.
+    /// Releasing the store entry during an encode does not free the image that
+    /// encode is reading, and the encode read the frame the event named.
     #[test]
-    fn a_replaced_frame_cannot_free_the_held_image() {
+    fn a_released_frame_cannot_free_the_held_image() {
         let mut pool = pool(4);
         let alive = insert(&pool, TestImage::new(WINDOW, 1, 7));
         let mut encoder = pool
@@ -1188,16 +1187,17 @@ mod tests {
             .create(&profile(), WINDOW)
             .expect("one encoder");
 
-        // While the encode runs, the compositor's next frame replaces the entry
-        // and the store drops its only handle to the frame being encoded.
+        // While the encode runs, the host releases the store's entry for the
+        // frame being encoded.
         let observed = Arc::new(AtomicBool::new(false));
         let observed_in_hook = Arc::clone(&observed);
         let image_alive = Arc::clone(&alive);
         let store = Arc::clone(&pool.store);
         *pool.script.during_encode.lock().expect("unpoisoned") = Some(Box::new(move || {
-            store.insert(Arc::new(TestImage::new(WINDOW, 2, 8)));
-            // The store's handle is gone; if the encode did not hold its own,
-            // the insert above would have destroyed the image.
+            let released = store.release(WINDOW, 1).expect("the store holds the frame");
+            // The store's handle is gone once this is dropped; if the encode
+            // did not hold its own, the release would have destroyed the image.
+            drop(released);
             observed_in_hook.store(image_alive.load(Ordering::SeqCst), Ordering::SeqCst);
         }));
 
@@ -1209,19 +1209,26 @@ mod tests {
         assert_eq!(
             *pool.script.tag_read.lock().expect("unpoisoned"),
             Some(7),
-            "the encode read the frame the event named, not the replacement"
+            "the encode read the frame the event named"
         );
         assert!(
             observed.load(Ordering::SeqCst),
-            "the image is alive after the store replaced it, while the encode reads it"
+            "the image is alive after the store released it, while the encode reads it"
         );
         assert!(
             pool.store.get_matching(WINDOW, 1).is_none(),
-            "the store has moved on to sequence 2"
+            "the frame's entry was released"
         );
         assert!(
             !alive.load(Ordering::SeqCst),
-            "with the encode done, the replaced frame's last handle is gone"
+            "with the encode done, the released frame's last handle is gone"
+        );
+        assert_eq!(
+            encoder
+                .encode(&captured(WINDOW, 1))
+                .expect("a released frame is not an error"),
+            Vec::<EncodedFrame>::new(),
+            "an event whose frame was released produces no packets"
         );
     }
 

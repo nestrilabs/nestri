@@ -1945,9 +1945,10 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     ///    negotiated for the old picture;
     /// 2. a window with no subscriber is acknowledged without importing
     ///    anything;
-    /// 3. otherwise the buffer is imported and published into the store, the
-    ///    capture is handed to [`HostSession`] in this same call, and the ack is
-    ///    emitted **after** that returns.
+    /// 3. otherwise the buffer is imported and published into the store by
+    ///    `(window, seq)`, the capture is handed to [`HostSession`] in this same
+    ///    call, the store releases its handle after every session has finished
+    ///    reading it, and the ack is emitted **after** that.
     ///
     /// Every path acknowledges, including a failed import: nescope holds the
     /// renderer buffer that produced the frame until the ack arrives, so a
@@ -2176,14 +2177,18 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         }
 
         // The encode happens here, in this task, between the insert above and
-        // the ack below. No await is possible, so no newer frame can replace
-        // this one under the session's timestamp.
+        // the release below. No await is possible, so another event cannot
+        // release this entry while its timestamp is being encoded. Every
+        // session that read the frame is done when `handle` returns, so the
+        // store can drop its handle; an encode still holding an `Arc` would
+        // keep the image alive on its own.
         let encoded: Vec<V4Output> = self
             .host
             .handle(HostInput::Frame(captured))
             .into_iter()
             .filter_map(encode_output)
             .collect();
+        let _ = store.release(window, seq);
         tracing::debug!(
             window,
             seq,
@@ -2461,10 +2466,9 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     /// not keep presenting a window whose producer is gone.
     fn on_compositor_gone(&mut self) -> Vec<V4Output> {
         // Its window ids and sequences are restarted at 1 by the next
-        // compositor, and the store's `seq <=` rule would otherwise reject
-        // every frame of the new session under an id it saw before. Clearing
-        // here, before any new catalog is accepted, is what makes a restart
-        // indistinguishable from a first start.
+        // compositor, and its images must not outlive the session that
+        // committed them. Clearing here, before any new catalog is accepted,
+        // is what makes a restart indistinguishable from a first start.
         if let Some(store) = &self.frame_store {
             store.clear();
         }
@@ -5787,6 +5791,19 @@ mod tests {
         }
     }
 
+    /// A frame the store holds for an in-flight encode. The host releases its
+    /// own handle when a synchronous encode finishes, so a test that checks
+    /// close, source-switch or restart release inserts this stand-in.
+    fn held_frame(window: WindowId, seq: u32) -> Arc<TestImage> {
+        Arc::new(TestImage {
+            window,
+            seq,
+            width: 1920,
+            height: 1080,
+            alive: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
     /// An encoder that encodes exactly the frames its store holds, so a media
     /// output proves the host inserted the frame before the session looked.
     struct StoreEncoder {
@@ -6010,6 +6027,10 @@ mod tests {
             1,
             "the encoder read the frame the host imported"
         );
+        assert!(
+            fixture.store.get_matching(1, 7).is_none(),
+            "the store released the frame after the session finished reading it"
+        );
     }
 
     /// A failed import must still acknowledge: the ack, not the media, is what
@@ -6042,10 +6063,14 @@ mod tests {
         open(&mut fixture, 1, 1920, 1080);
         subscribe_client(&mut fixture, 1);
         assert_eq!(fixture.host.session_count(), 1);
-        // The store holds a 1920x1080 picture from the current subscription.
+        // The first frame is encoded and released; the catalog keeps its
+        // picture from `buffer_sizes`.
         let first = fixture.host.handle(composer_event(1, 1, 1920, 1080));
         assert_eq!(videos(&first), 1);
-        assert!(fixture.store.get_matching(1, 1).is_some());
+        assert!(
+            fixture.store.get_matching(1, 1).is_none(),
+            "the encoded frame was released"
+        );
 
         let outputs = fixture.host.handle(composer_event(1, 2, 1280, 720));
 
@@ -6372,6 +6397,9 @@ mod tests {
         subscribe_client(&mut fixture, 1);
         fixture.host.handle(composer_event(1, 1, 1920, 1080));
         assert_eq!(fixture.host.session_count(), 1);
+        // A frame still held by an in-flight encode: the source loss must
+        // release it too.
+        assert!(fixture.store.insert(held_frame(1, 2)));
 
         let outputs = fixture
             .host
@@ -6395,6 +6423,10 @@ mod tests {
             Some(CaptureSources::NONE)
         );
         assert!(fixture.host.requested_windows().is_empty());
+        assert!(
+            fixture.store.get_matching(1, 2).is_none(),
+            "the source loss released the window's held frame"
+        );
         assert!(
             fixture.store.picture(1).is_none(),
             "the unpublishable picture is released"
@@ -6586,10 +6618,17 @@ mod tests {
         open(&mut fixture, 1, 1920, 1080);
         subscribe_client(&mut fixture, 1);
         fixture.host.handle(composer_event(1, 1, 1920, 1080));
+        // A frame still held by an in-flight encode at the old picture.
+        assert!(fixture.store.insert(held_frame(1, 9)));
 
-        // The first resize retires the 1920 session and leaves the store empty.
+        // The first resize retires the 1920 session and releases every frame of
+        // the old picture.
         fixture.host.handle(composer_event(1, 2, 1280, 720));
         assert_eq!(fixture.host.session_count(), 0);
+        assert!(
+            fixture.store.get_matching(1, 9).is_none(),
+            "the old-picture frame was released"
+        );
         assert!(fixture.store.picture(1).is_none());
 
         // The client re-subscribes at 1280 before any 1280 buffer arrives.
@@ -7539,15 +7578,22 @@ mod tests {
         open(&mut fixture, 1, 1920, 1080);
         subscribe_client(&mut fixture, 1);
         fixture.host.handle(composer_event(1, 3, 1920, 1080));
-        let alive = fixture
-            .importer
-            .state
-            .last_alive
-            .lock()
-            .expect("unpoisoned")
-            .clone()
-            .expect("the frame was imported");
         assert_eq!(fixture.host.session_count(), 1);
+        assert!(
+            fixture.store.get_matching(1, 3).is_none(),
+            "the encoded frame was released"
+        );
+
+        // Stand in for frames an in-flight encode still holds: the host drops
+        // its own handle when the synchronous encode finishes.
+        let first = held_frame(1, 4);
+        let second = held_frame(1, 5);
+        let first_alive = Arc::clone(&first.alive);
+        let second_alive = Arc::clone(&second.alive);
+        assert!(fixture.store.insert(Arc::clone(&first)));
+        assert!(fixture.store.insert(Arc::clone(&second)));
+        drop(first);
+        drop(second);
 
         let outputs = fixture.host.handle(V4Event::Window(WindowIpc::Closed(1)));
 
@@ -7562,20 +7608,31 @@ mod tests {
         assert_eq!(fixture.host.session_count(), 0, "its session is retired");
         assert_eq!(fixture.host.window_count(), 0);
         assert!(
-            fixture.store.get_matching(1, 3).is_none(),
-            "the store released the closed window's frame"
+            fixture.store.get_matching(1, 4).is_none()
+                && fixture.store.get_matching(1, 5).is_none(),
+            "the store released every frame of the closed window"
         );
-        assert!(!alive.load(Ordering::SeqCst), "the image was freed");
+        assert!(
+            !first_alive.load(Ordering::SeqCst) && !second_alive.load(Ordering::SeqCst),
+            "the images were freed once the store dropped its handles"
+        );
     }
 
     /// nescope restarts window ids and sequences at 1. A store that kept the
-    /// previous session's sequence would refuse every frame of the new one.
+    /// previous session's images must not let them leak into the new one.
     #[test]
     fn a_compositor_restart_starts_from_a_clean_frame_store() {
         let mut fixture = frame_host();
         open(&mut fixture, 1, 1920, 1080);
         subscribe_client(&mut fixture, 1);
         fixture.host.handle(composer_event(1, 5, 1920, 1080));
+        assert!(
+            fixture.store.get_matching(1, 5).is_none(),
+            "the encoded frame was released"
+        );
+        // A frame an in-flight encode still holds must not survive the
+        // compositor that produced it.
+        assert!(fixture.store.insert(held_frame(1, 5)));
         assert!(fixture.store.get_matching(1, 5).is_some());
 
         fixture.host.handle(V4Event::CompositorGone);
@@ -7594,8 +7651,8 @@ mod tests {
         assert_eq!(videos(&outputs), 1, "the restarted sequence encodes");
         assert_eq!(outputs.last(), Some(&ack(1, 1)));
         assert!(
-            fixture.store.get_matching(1, 1).is_some(),
-            "sequence 1 of the new session is the newest frame"
+            fixture.store.get_matching(1, 1).is_none(),
+            "the new session's frame was encoded and released"
         );
     }
 
@@ -8152,15 +8209,25 @@ mod tests {
         subscribe_window(&mut fixture, NEIGHBOUR_WINDOW);
         assert_eq!(fixture.host.session_count(), 2);
 
-        // Both windows have a frame and a request of their own.
+        // Both windows have a frame and a request of their own. The host
+        // released each encoded frame; stand in for frames an in-flight encode
+        // still holds so the switch's release is observable.
         fixture
             .host
             .handle(composer_event(SWITCH_WINDOW, 1, 1920, 1080));
         fixture
             .host
             .handle(composer_event(NEIGHBOUR_WINDOW, 1, 1920, 1080));
-        assert!(fixture.store.get_matching(SWITCH_WINDOW, 1).is_some());
-        assert!(fixture.store.get_matching(NEIGHBOUR_WINDOW, 1).is_some());
+        assert!(
+            fixture.store.get_matching(SWITCH_WINDOW, 1).is_none(),
+            "the switched window's encoded frame was released"
+        );
+        assert!(
+            fixture.store.get_matching(NEIGHBOUR_WINDOW, 1).is_none(),
+            "the other window's encoded frame was released"
+        );
+        assert!(fixture.store.insert(held_frame(SWITCH_WINDOW, 1)));
+        assert!(fixture.store.insert(held_frame(NEIGHBOUR_WINDOW, 1)));
         assert_eq!(
             fixture.host.requested_windows(),
             vec![SWITCH_WINDOW, NEIGHBOUR_WINDOW]
