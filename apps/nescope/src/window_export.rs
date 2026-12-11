@@ -20,7 +20,9 @@
 //! unacknowledged at once; once the ring is full, no newer frame is exported
 //! until an ack frees a slot. That lets capture run a few frames ahead of the
 //! encoder without ever releasing a buffer an importer may still read.
-//! `BufferCancel` and window close drop every hold with the request.
+//! `BufferCancel` and window close drop every hold with the request; a refusal
+//! that only withdraws the request (an export error, sequence exhaustion) keeps
+//! frames already sent, because the hub may still be reading them.
 //!
 //! # The fence is mandatory
 //!
@@ -165,12 +167,30 @@ impl WindowExportState {
         }
     }
 
+    /// Stop exporting `window` but keep every frame the hub may still be reading.
+    ///
+    /// Only the request is withdrawn: all held buffers stay alive, so a frame
+    /// the hub has not acknowledged cannot be released under an importer. This
+    /// is the right end for an export the compositor itself refuses (a fence
+    /// that went away, an exhausted sequence, a plane that would not duplicate):
+    /// the frames already sent are unaffected by the refusal, and the hub may
+    /// ack them normally. A real cancellation — `BufferCancel`, window close or
+    /// hub death — uses [`cancel`](Self::cancel).
+    ///
+    /// The sequence counter is kept, exactly as [`cancel`](Self::cancel) keeps
+    /// it.
+    pub fn cancel_request(&mut self, window: WindowId) {
+        if let Some(export) = self.windows.get_mut(&window) {
+            export.requested = false;
+        }
+    }
+
     /// Release the buffer held for `seq`, if one is.
     ///
-    /// Returns whether a hold was released. An ack that names an older or
-    /// already-released sequence is ignored: it is a late reply to a frame this
-    /// window has moved past, and acting on it would release the wrong buffer.
-    /// The remaining holds keep their order.
+    /// Returns whether a hold was released. An ack that names a sequence this
+    /// window is not holding — older, newer, already released, or never sent —
+    /// is ignored: acting on it would release the wrong buffer. The remaining
+    /// holds keep their order.
     pub fn ack(&mut self, window: WindowId, seq: u32) -> bool {
         let Some(export) = self.windows.get_mut(&window) else {
             return false;
@@ -233,6 +253,7 @@ impl WindowExportState {
     /// rather than evicting a frame an importer may still read. The commit path
     /// checks [`has_capacity`](Self::has_capacity) first, so a refusal here is a
     /// safety net, not the normal backpressure.
+    #[must_use = "a refused hold releases the frame's buffer while the hub may still read it"]
     pub fn hold(&mut self, window: WindowId, seq: u32, buffer: Buffer) -> bool {
         let export = self.entry(window);
         export.next_seq = export.next_seq.max(seq);
@@ -307,7 +328,7 @@ impl WindowExportState {
         self.held_seqs(window)
     }
 
-    /// Forget a window entirely: its request, its hold, its sequence and what
+    /// Forget a window entirely: its request, its holds, its sequence and what
     /// was learned about its buffer.
     ///
     /// Called when the window leaves the catalog. A retired id is never handed
@@ -1267,15 +1288,16 @@ mod tests {
         let mut state = WindowExportState::new();
 
         state.request(7);
-        state.hold(
+        assert!(state.hold(
             7,
             1,
             renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
-        );
+        ));
         assert!(state.has_hold(7));
         assert_eq!(state.held_seq(7), Some(1));
 
-        // A late ack for an older frame must not release the current one.
+        // A late ack for a newer, unknown frame must not release the current
+        // one.
         assert!(!state.ack(7, 2));
         assert_eq!(state.held_seq(7), Some(1));
 
@@ -1286,22 +1308,22 @@ mod tests {
             "an ack is not a cancel: the window keeps being exported"
         );
 
-        state.hold(
+        assert!(state.hold(
             7,
             2,
             renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
-        );
+        ));
         state.cancel(7);
         assert!(!state.has_hold(7), "a cancel drops the hold");
         assert!(!state.is_requested(7));
 
-        // A close forgets the window entirely, hold included.
+        // A close forgets the window entirely, holds included.
         state.request(8);
-        state.hold(
+        assert!(state.hold(
             8,
             1,
             renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
-        );
+        ));
         state.close(8);
         assert!(!state.has_hold(8));
         assert!(!state.is_requested(8));
@@ -1310,11 +1332,11 @@ mod tests {
         // A hub that goes away clears every request and hold — a held buffer
         // nobody can ack must not pin a client forever — but keeps sequences.
         state.request(9);
-        state.hold(
+        assert!(state.hold(
             9,
             3,
             renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
-        );
+        ));
         state.request(10);
         state.cancel_all();
         assert!(!state.is_requested(9) && !state.is_requested(10));
@@ -1538,6 +1560,75 @@ mod tests {
         }
     }
 
+    /// A request-only cancel ends the export but keeps every frame alive; only
+    /// an explicit cancel drops the buffers.
+    ///
+    /// An export refusal is the compositor's own decision, not the hub's
+    /// cancellation: the frames already sent are still the hub's to read, so
+    /// releasing them here would send `wl_buffer.release` under an importer.
+    #[test]
+    fn a_request_only_cancel_keeps_holds_and_cancel_still_drops_them() {
+        let (mut display, client, mut peer) = test_display();
+        let mut state = WindowExportState::new();
+        state.request(7);
+
+        let mut ids = Vec::new();
+        let mut buffers = Vec::new();
+        for _ in 0..MAX_HELD_FRAMES {
+            let buffer = renderer_buffer::<(), BufferDispatch>(&display, &client, ());
+            ids.push(buffer.id().protocol_id());
+            buffers.push(buffer);
+        }
+        for (index, buffer) in buffers.iter().enumerate() {
+            assert!(state.hold(7, index as u32 + 1, buffer.clone()));
+        }
+        drop(buffers);
+        display.flush_clients().expect("flushes client events");
+        for _ in 0..MAX_HELD_FRAMES {
+            assert_eq!(
+                next_event(&mut peer),
+                None,
+                "a held renderer buffer defers wl_buffer.release"
+            );
+        }
+
+        state.cancel_request(7);
+        assert!(!state.is_requested(7), "the request is withdrawn");
+        assert_eq!(
+            state.held_count(7),
+            MAX_HELD_FRAMES,
+            "a request-only cancel keeps every held frame"
+        );
+        assert_eq!(state.held_seqs(7), vec![1, 2, 3, 4]);
+        display.flush_clients().expect("flushes client events");
+        for _ in 0..MAX_HELD_FRAMES {
+            assert_eq!(
+                next_event(&mut peer),
+                None,
+                "a request-only cancel releases no buffer"
+            );
+        }
+
+        // The sequences are kept too, so a later request cannot replay one.
+        state.request(7);
+        assert_eq!(state.next_seq(7), Some(5));
+
+        // A real cancellation is still total.
+        state.cancel(7);
+        display.flush_clients().expect("flushes client events");
+        let mut released = Vec::new();
+        for _ in 0..MAX_HELD_FRAMES {
+            released.push(next_event(&mut peer).expect("every held buffer is released"));
+        }
+        for id in ids {
+            assert!(
+                released.contains(&(id, 0)),
+                "an explicit cancel must release buffer {id}"
+            );
+        }
+        assert!(!state.has_hold(7), "an explicit cancel drops every hold");
+    }
+
     /// The hold is the renderer's `Arc`, not the raw resource.
     ///
     /// `wl_buffer.release` is sent from `InnerBuffer::drop`, so the only way to
@@ -1552,7 +1643,7 @@ mod tests {
         let mut state = WindowExportState::new();
 
         state.request(7);
-        state.hold(7, 1, buffer.clone());
+        assert!(state.hold(7, 1, buffer.clone()));
         // What Smithay's renderer surface state does when a new buffer is
         // attached: it drops its own reference to the previous one.
         drop(buffer);
@@ -1680,11 +1771,11 @@ mod tests {
         let mut state = WindowExportState::new();
 
         state.request(7);
-        state.hold(
+        assert!(state.hold(
             7,
             1,
             renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
-        );
+        ));
 
         assert_eq!(
             state.hide(7),
@@ -1711,20 +1802,20 @@ mod tests {
         );
 
         // And the other ends a hold may have: a cancel, and a close.
-        state.hold(
+        assert!(state.hold(
             7,
             2,
             renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
-        );
+        ));
         state.cancel(7);
         assert!(!state.has_hold(7), "a cancel ends the hold");
 
         state.request(8);
-        state.hold(
+        assert!(state.hold(
             8,
             1,
             renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
-        );
+        ));
         state.hide(8);
         assert!(state.has_hold(8), "hiding does not end a hold");
         state.close(8);
@@ -1884,11 +1975,11 @@ mod tests {
             "peeking does not consume a sequence"
         );
 
-        state.hold(
+        assert!(state.hold(
             1,
             1,
             renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
-        );
+        ));
         assert_eq!(
             state.next_seq(1),
             Some(2),
@@ -1900,21 +1991,21 @@ mod tests {
             "each window has its own sequence"
         );
 
-        state.hold(
+        assert!(state.hold(
             2,
             1,
             renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
-        );
+        ));
         assert_eq!(state.next_seq(2), Some(2));
 
         // Only a frame that was actually sent consumes a sequence: frame 2 of
         // window 1 is the next one either way.
         assert_eq!(state.next_seq(1), Some(2));
-        state.hold(
+        assert!(state.hold(
             1,
             2,
             renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
-        );
+        ));
         assert!(state.ack(1, 2));
 
         state.cancel(1);
@@ -1931,11 +2022,11 @@ mod tests {
         );
 
         // Exhaustion is a stop, not a panic and not a wrap.
-        state.hold(
+        assert!(state.hold(
             1,
             u32::MAX,
             renderer_buffer::<(), BufferDispatch>(&display, &client, ()),
-        );
+        ));
         assert_eq!(state.next_seq(1), None, "a window cannot reuse a sequence");
     }
 }

@@ -145,7 +145,7 @@ struct SourcesWritten {
     /// the compositor component is the one the record already advertised.
     ///
     /// A commit must not export on this: the same ioctl fails again and the
-    /// refusal would cancel the hub's request and drop the source.
+    /// refusal would withdraw the hub's request and drop the source.
     probe_failed: bool,
 }
 
@@ -600,7 +600,7 @@ impl NescopeState {
         self.close_window(identity);
     }
 
-    /// Close a window: catalog entry, buffer request, hold and sequence.
+    /// Close a window: catalog entry, buffer request, holds and sequence.
     ///
     /// A closed id is retired, so nothing may survive against it — a held
     /// `wl_buffer` on a window that no longer exists would keep a client's
@@ -728,8 +728,9 @@ impl NescopeState {
     ///
     /// The failure is reported to the caller as well as absorbed here. A commit
     /// that could not ask the question must not then try to *export*: the same
-    /// ioctl fails again, and the export path's refusal drops the hub's request
-    /// and the source, turning a transient `EIO` into a lost session.
+    /// ioctl fails again, and the export path's refusal withdraws the hub's
+    /// request and drops the source, turning a transient `EIO` into a lost
+    /// session.
     ///
     /// `LayerStream` is a pid binding, not a source claim: it is sent here
     /// whenever the layer bit turns on (a surface appearing, a popup closing),
@@ -851,7 +852,9 @@ impl NescopeState {
     /// A window that fails to *export* keeps the sources it has — including
     /// `LAYER` — and loses its request: retrying a buffer the kernel will not
     /// fence would log once per commit and never succeed. The hub can ask
-    /// again.
+    /// again. Frames already exported keep their holds: the refusal says
+    /// nothing about frames the hub may still be reading, only about the one
+    /// that could not be made.
     pub(crate) fn publish_committed_buffer(&mut self, window: &Window) {
         let Some(identity) = identity_of(window) else {
             return;
@@ -887,9 +890,9 @@ impl NescopeState {
 
         // The readiness question could not be asked, so it must not be answered
         // by *doing* the export: the same fence ioctl would fail, and the
-        // export path's refusal cancels the hub's request and drops the source
-        // — a transient `EIO` turning into a lost stream, which is the one
-        // thing `ProbeFailed` exists to prevent. The record is written; the
+        // export path's refusal withdraws the hub's request and drops the
+        // source — a transient `EIO` turning into a lost stream, which is the
+        // one thing `ProbeFailed` exists to prevent. The record is written; the
         // next commit asks again.
         if written.probe_failed {
             return;
@@ -912,12 +915,14 @@ impl NescopeState {
         // sequence, because the hub has never seen that number.
         let Some(seq) = self.window_export.next_seq(id) else {
             // Every sequence this window may use has been sent. Reusing one
-            // would let the hub ack the wrong frame, so the window stops.
+            // would let the hub ack the wrong frame, so the window stops
+            // exporting. Only the request is withdrawn: frames already sent
+            // stay held until the hub acks them.
             tracing::warn!(
                 window = id,
                 "window frame sequence exhausted — stopping its export"
             );
-            self.window_export.cancel(id);
+            self.window_export.cancel_request(id);
             return;
         };
 
@@ -941,7 +946,23 @@ impl NescopeState {
                     planes = raw.len() - 1,
                     "exported a window buffer"
                 );
-                self.window_export.hold(id, seq, buffer.clone());
+                let held = self.window_export.hold(id, seq, buffer.clone());
+                if !held {
+                    // The capacity check above makes this impossible on the
+                    // single-threaded export path; if it ever happens, a frame
+                    // was sent whose buffer is not held. Say so loudly in
+                    // release and fail the debug build, because the hub may
+                    // release that buffer under an importer.
+                    tracing::warn!(
+                        window = id,
+                        seq,
+                        "exported frame was not held: the hold ring is full"
+                    );
+                }
+                debug_assert!(
+                    held,
+                    "publish_commit checked capacity before exporting, so a refused hold is a bug"
+                );
             }
             Err(error) => {
                 // The availability probe passed and the export still failed:
@@ -952,7 +973,9 @@ impl NescopeState {
                     %error,
                     "window buffer export refused — the window is not a compositor source"
                 );
-                self.window_export.cancel(id);
+                // Withdraw only the request: the frames already exported are
+                // still in the hub's hands and must keep their holds.
+                self.window_export.cancel_request(id);
                 self.publish_export_refusal(identity, has_overlays);
             }
         }
@@ -2057,8 +2080,8 @@ mod tests {
         );
     }
 
-    /// An export refusal cancels the request; it does not erase a layer source
-    /// that can still carry the window.
+    /// An export refusal withdraws the request; it does not erase a layer
+    /// source that can still carry the window.
     #[test]
     fn an_export_failure_keeps_the_layer_bit() {
         let (_display, mut state) = headless();
@@ -2098,7 +2121,7 @@ mod tests {
 
     /// A probe that fails is a question that could not be asked. A commit must
     /// keep the source and the hub's request, and export nothing: attempting the
-    /// export would fail on the same ioctl and the refusal would cancel the
+    /// export would fail on the same ioctl and the refusal would withdraw the
     /// request and publish `NONE`, turning a transient error into a lost stream.
     #[test]
     fn a_failed_probe_does_not_export_or_drop_the_source() {
