@@ -2,6 +2,7 @@
 //! encoder per `(client, window, codec, profile)`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 use nesprotocol::v4::audio::{AudioStreamDescriptor, LAYOUT_ID_STEREO};
 use nesprotocol::v4::control::{
@@ -383,6 +384,46 @@ impl SessionEncoder {
             Self::Worker(worker) => worker.shutdown(),
         }
     }
+
+    /// Ask the worker to stop, without waiting for it.
+    ///
+    /// A direct encoder has no worker and nothing to ask.
+    fn request_stop(&mut self) {
+        if let Self::Worker(worker) = self {
+            worker.request_stop();
+        }
+    }
+
+    /// Whether this session's encoder has nothing left running.
+    ///
+    /// A direct encoder is always finished: it ran on the loop, so there is no
+    /// thread to wait for.
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Direct(_) => true,
+            Self::Worker(worker) => worker.is_finished(),
+        }
+    }
+
+    /// The frames a stopped worker still held, or `None` when it is running.
+    ///
+    /// `Some` means the worker may be joined without waiting: it has ended, so
+    /// [`Self::shutdown`](EncodeWorkerHandle::shutdown) returns at once with
+    /// every completion it had not delivered. `None` is the abandonment
+    /// decision — the worker is still inside an encode, and neither its frames
+    /// nor its encoder may be touched from this loop.
+    fn take_finished_releases(&mut self) -> Option<Vec<WorkerResult>> {
+        match self {
+            Self::Direct(_) => Some(Vec::new()),
+            Self::Worker(worker) => {
+                if worker.is_finished() {
+                    Some(worker.shutdown())
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 impl ClientSession {
@@ -481,6 +522,24 @@ impl AudioRoute {
             descriptor: StreamDescriptor::Audio(self.descriptor.clone()),
         }
     }
+}
+
+/// What ending every session at shutdown did.
+#[derive(Debug, Default)]
+pub struct WorkerShutdown {
+    /// The frames a finished worker still held, as `EncodeReleased` outputs.
+    ///
+    /// Each one names a frame whose session is gone and which the caller must
+    /// release and acknowledge, exactly as a close reports its worker's frames.
+    pub releases: Vec<HostOutput>,
+    /// Workers detached instead of joined.
+    ///
+    /// Each of them may still be reading a frame it was encoding. Nothing was
+    /// reported for it, so the caller must **not** acknowledge that frame:
+    /// acknowledging it would let the producer reuse a buffer the encoder is
+    /// still reading. Closing the producer's connection is what releases those
+    /// holds.
+    pub abandoned: usize,
 }
 
 /// A read-only view of a session, for callers that do not own its encoder.
@@ -605,6 +664,14 @@ const DESCRIPTOR_FEC: FecParams = FecParams {
     group_count: 1,
     group_index: 0,
 };
+
+/// How often a deadline-bounded shutdown re-checks its encode workers.
+///
+/// A worker that ends signals nothing to the session layer — its completion
+/// channel is a `std::sync::mpsc` the host drains on its own loop — so the one
+/// place a shutdown can wait is this poll. It is short enough to notice a stop
+/// promptly and long enough not to spin a core for the whole deadline.
+const WORKER_STOP_POLL: Duration = Duration::from_millis(2);
 
 /// The host's window catalog, clients and encode sessions.
 ///
@@ -839,6 +906,107 @@ impl HostSession {
             self.remove_session(id);
         }
         count
+    }
+
+    /// End every session, waiting at most `timeout` for its encode worker.
+    ///
+    /// This is the host's shutdown, not a close: nothing is left to serve, so
+    /// no session survives it. Every worker is asked to stop **first**, and
+    /// they are then waited for together, so the deadline is one bound for all
+    /// of them rather than one per session.
+    ///
+    /// A worker that finished reports every frame it still held, exactly as a
+    /// close would, and the caller releases and acknowledges each one. A worker
+    /// that misses the deadline is **abandoned**: it is detached, not joined,
+    /// because the encode it is inside cannot be interrupted. Nothing is
+    /// reported for the encode it was in, so the frame it may still be reading
+    /// stays unreleased and the caller must not acknowledge it — the producer's
+    /// connection being closed is what releases that buffer.
+    ///
+    /// A direct (layer) session has no worker to wait for and is simply
+    /// removed, so the layer path is unchanged.
+    pub fn shutdown_workers(&mut self, timeout: Duration) -> WorkerShutdown {
+        for session in self.sessions.values_mut() {
+            session.encoder.request_stop();
+        }
+
+        // Take completed work while waiting. A worker blocked on a full
+        // completion channel cannot reach the stop it was sent, and every
+        // completion it posted names a frame this shutdown releases anyway.
+        let mut releases = Vec::new();
+        let started = Instant::now();
+        loop {
+            self.take_completions(&mut releases);
+            if self
+                .sessions
+                .values()
+                .all(|session| session.encoder.is_finished())
+            {
+                break;
+            }
+            let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(WORKER_STOP_POLL));
+        }
+
+        let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        let mut abandoned = 0;
+        for id in ids {
+            let Some(mut session) = self.sessions.remove(&id) else {
+                continue;
+            };
+            // A worker that is still running may already have finished an
+            // earlier frame: those releases are known done and are taken here.
+            Self::drain_completions(
+                session.client,
+                session.window,
+                &session.encoder,
+                &mut releases,
+            );
+            match session.encoder.take_finished_releases() {
+                Some(results) => releases.extend(results.into_iter().map(|result| {
+                    Self::encode_released(session.client, session.window, result.frame().seq)
+                })),
+                // Dropping the session drops the handle without joining it: the
+                // concrete worker detaches its thread, and the frame it is
+                // still encoding keeps the image alive through its own `Arc`
+                // until that encode returns.
+                None => abandoned += 1,
+            }
+            self.forget_session(session.client, session.window, &session.profile);
+        }
+        releases.extend(self.take_pending_releases());
+        WorkerShutdown {
+            releases,
+            abandoned,
+        }
+    }
+
+    /// Turn every completion the workers have posted into a release.
+    ///
+    /// Used while a shutdown waits: the payload is dropped (the session is
+    /// ending), but each frame's hold is reported so the caller can acknowledge
+    /// it once its last reader is gone.
+    fn take_completions(&mut self, releases: &mut Vec<HostOutput>) {
+        for session in self.sessions.values() {
+            Self::drain_completions(session.client, session.window, &session.encoder, releases);
+        }
+    }
+
+    /// Append one session's finished results to `releases`.
+    fn drain_completions(
+        client: ClientId,
+        window: WindowId,
+        encoder: &SessionEncoder,
+        releases: &mut Vec<HostOutput>,
+    ) {
+        while let Some(result) = encoder.try_result() {
+            releases.push(Self::encode_released(client, window, result.frame().seq));
+        }
     }
 
     /// Move the primary-window hint and normalise the catalog to it.
@@ -4781,6 +4949,8 @@ mod tests {
             results: VecDeque<WorkerResult>,
             hold: bool,
             stopped: bool,
+            /// A worker that never ends, so a shutdown has to abandon it.
+            stuck: bool,
         }
 
         impl StubWorkerState {
@@ -4852,12 +5022,27 @@ mod tests {
                 }
                 drained
             }
+
+            fn request_stop(&mut self) {
+                let mut state = self.state.lock().expect("unpoisoned");
+                // A stuck worker is the case the deadline exists for: it was
+                // asked to stop and did not.
+                if !state.stuck {
+                    state.stopped = true;
+                }
+            }
+
+            fn is_finished(&self) -> bool {
+                self.state.lock().expect("unpoisoned").stopped
+            }
         }
 
         /// Creates stub workers and keeps their state, so a test can run the
         /// waiting frame or inspect what was stopped.
         struct StubFactory {
             hold: bool,
+            /// Workers that never end, for the abandonment path.
+            stuck: bool,
             workers: Arc<Mutex<Vec<Arc<Mutex<StubWorkerState>>>>>,
         }
 
@@ -4865,8 +5050,15 @@ mod tests {
             fn new(hold: bool) -> Self {
                 Self {
                     hold,
+                    stuck: false,
                     workers: Arc::new(Mutex::new(Vec::new())),
                 }
+            }
+
+            /// Every worker this factory makes ignores its stop request.
+            fn stuck(mut self) -> Self {
+                self.stuck = true;
+                self
             }
 
             fn workers(&self) -> Arc<Mutex<Vec<Arc<Mutex<StubWorkerState>>>>> {
@@ -4886,6 +5078,7 @@ mod tests {
                     results: VecDeque::new(),
                     hold: self.hold,
                     stopped: false,
+                    stuck: self.stuck,
                 }));
                 self.workers
                     .lock()
@@ -5260,6 +5453,148 @@ mod tests {
                 "a frame released at close is never encoded"
             );
             assert!(host.drain_encode_results().is_empty());
+        }
+
+        /// Shutdown asks every worker to stop and waits for them together, so
+        /// each finished worker's frame is reported once, before the sessions
+        /// are gone.
+        #[test]
+        fn shutdown_workers_asks_every_worker_and_reports_what_they_held() {
+            let (factory, log) = WindowFactory::new(Vec::new());
+            let workers = StubFactory::new(true);
+            let states = workers.workers();
+            let mut host = HostSession::new(factory);
+            host.enable_async_encode(workers);
+            open(&mut host, &[7, 8]);
+            subscribe_client(&mut host, 1, 7);
+            subscribe_client(&mut host, 2, 8);
+            host.handle(HostInput::Frame(frame(7, 1)));
+            host.handle(HostInput::Frame(frame(8, 1)));
+            assert_eq!(host.session_count(), 2);
+
+            let ended = host.shutdown_workers(Duration::from_millis(250));
+
+            let mut released = releases(&ended.releases);
+            released.sort_unstable();
+            assert_eq!(
+                released,
+                vec![(7, 1), (8, 1)],
+                "both workers released their waiting frame"
+            );
+            assert_eq!(ended.abandoned, 0, "both workers ended inside the bound");
+            assert_eq!(host.session_count(), 0, "shutdown ends every session");
+            for index in 0..2 {
+                assert!(
+                    worker_state(&states, index)
+                        .lock()
+                        .expect("unpoisoned")
+                        .stopped,
+                    "worker {index} was asked to stop"
+                );
+            }
+            assert_eq!(
+                log.borrow().encoded_frames,
+                0,
+                "a frame still waiting at shutdown is released, never encoded"
+            );
+        }
+
+        /// A worker that is still inside its encode when the deadline passes is
+        /// abandoned: its frame is not reported, so the caller cannot ack a
+        /// buffer the encoder may still be reading.
+        #[test]
+        fn shutdown_workers_abandons_a_worker_that_misses_the_deadline() {
+            let (factory, _) = WindowFactory::new(Vec::new());
+            let workers = StubFactory::new(true).stuck();
+            let states = workers.workers();
+            let mut host = HostSession::new(factory);
+            host.enable_async_encode(workers);
+            open(&mut host, &[7]);
+            subscribe_client(&mut host, CLIENT, 7);
+            host.handle(HostInput::Frame(frame(7, 1)));
+            assert_eq!(host.session_count(), 1);
+
+            let timeout = Duration::from_millis(30);
+            let started = Instant::now();
+            let ended = host.shutdown_workers(timeout);
+            let elapsed = started.elapsed();
+
+            assert!(
+                ended.releases.is_empty(),
+                "an abandoned worker reports nothing: {ended:?}"
+            );
+            assert_eq!(ended.abandoned, 1, "the worker was detached, not joined");
+            assert!(
+                elapsed >= timeout,
+                "the whole deadline was waited before abandoning: {elapsed:?}"
+            );
+            assert_eq!(
+                host.session_count(),
+                0,
+                "the abandoned session is gone even though its worker is not"
+            );
+            assert!(
+                !worker_state(&states, 0).lock().expect("unpoisoned").stopped,
+                "the stub never ended; nothing joined it"
+            );
+        }
+
+        /// A direct (layer) session has no worker: shutdown removes it without
+        /// waiting and without reporting a release it never held.
+        #[test]
+        fn shutdown_workers_ends_a_direct_session_without_a_worker() {
+            let (factory, log) = WindowFactory::new(Vec::new());
+            let mut host = HostSession::new(factory);
+            assert!(!host.async_encode());
+            open(&mut host, &[7]);
+            subscribe_client(&mut host, CLIENT, 7);
+
+            let ended = host.shutdown_workers(Duration::from_millis(250));
+
+            assert!(
+                ended.releases.is_empty(),
+                "an inline encoder holds no frame"
+            );
+            assert_eq!(ended.abandoned, 0);
+            assert_eq!(host.session_count(), 0);
+            assert_eq!(
+                log.borrow().keyframe_requests.len(),
+                1,
+                "the layer path is unchanged: only the creation keyframe was asked for"
+            );
+        }
+
+        /// A worker stuck in one encode still reports the frame it finished
+        /// before it: only the encode in flight is unknown, so only that frame
+        /// is left for the producer to release.
+        #[test]
+        fn shutdown_reports_a_stuck_workers_finished_frame() {
+            let (factory, _) = WindowFactory::new(Vec::new());
+            let workers = StubFactory::new(true);
+            let states = workers.workers();
+            let mut host = HostSession::new(factory);
+            host.enable_async_encode(workers);
+            open(&mut host, &[7]);
+            subscribe_client(&mut host, CLIENT, 7);
+
+            host.handle(HostInput::Frame(frame(7, 1)));
+            run_worker(&states, 0);
+            host.handle(HostInput::Frame(frame(7, 2)));
+            // Frame 2 is now the encode in flight, and the stub will never
+            // leave it: the stop request is ignored.
+            worker_state(&states, 0).lock().expect("unpoisoned").stuck = true;
+
+            let ended = host.shutdown_workers(Duration::from_millis(20));
+
+            assert_eq!(
+                releases(&ended.releases),
+                vec![(7, 1)],
+                "the frame that finished before the stuck encode is released"
+            );
+            assert_eq!(
+                ended.abandoned, 1,
+                "the worker is abandoned with only its in-flight frame unreleased"
+            );
         }
 
         /// Without async encode the session encodes inline, exactly as the

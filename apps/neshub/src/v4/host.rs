@@ -167,6 +167,17 @@ const OWNER_EVENT_QUEUE: usize = 64;
 /// acked, so the compositor is not stalled and the client is told why.
 const IMPORT_FAILURE_LIMIT: u32 = 3;
 
+/// How long a shutdown waits for encode workers to finish.
+///
+/// A worker inside a GPU encode cannot be interrupted, so joining it can take
+/// arbitrarily long — a hung encoder would keep the hub from ever exiting.
+/// The shutdown asks every worker to stop first and waits this long for all of
+/// them together. A worker that misses it is detached, and the frames it still
+/// reads are left unacknowledged: acknowledging a buffer an encoder is still
+/// reading would let the compositor reuse it, and closing the compositor
+/// connection (`cancel_all` on its side) is what releases those holds.
+const ENCODE_SHUTDOWN_BOUND: Duration = Duration::from_millis(250);
+
 /// The application close code for a connection that did not speak [`ALPN_V4`].
 ///
 /// The endpoint advertises one ALPN; a peer that negotiated another one asked
@@ -634,6 +645,13 @@ pub struct V4Host<F: StoredFrame + 'static = ImportedWindow> {
     /// submit reports a release the tracker never counted in. Both are
     /// expected, and neither may panic or free a frame twice.
     ignored_encode_results: u64,
+    /// Encode workers a shutdown detached instead of joining.
+    ///
+    /// Counted, not logged per worker: each one was inside an encode that
+    /// outlived [`ENCODE_SHUTDOWN_BOUND`], so its frame was left
+    /// unacknowledged for the compositor's own `cancel_all` to release. A
+    /// non-zero count is how an operator sees that the bound was hit.
+    abandoned_encode_workers: u64,
     /// Compositor frames whose import failed, since start.
     import_failures: u64,
     /// `(window, modifier)` pairs already reported at `warn`.
@@ -836,6 +854,7 @@ impl V4Host<ImportedWindow> {
             frames: FrameHolds::new(),
             encode_wake: Arc::new(Notify::new()),
             ignored_encode_results: 0,
+            abandoned_encode_workers: 0,
             import_failures: 0,
             import_warned: BTreeSet::new(),
             import_streaks: BTreeMap::new(),
@@ -951,6 +970,7 @@ impl<F: StoredFrame + 'static> V4Host<F> {
             frames: FrameHolds::new(),
             encode_wake: Arc::new(Notify::new()),
             ignored_encode_results: 0,
+            abandoned_encode_workers: 0,
             import_failures: 0,
             import_warned: BTreeSet::new(),
             import_streaks: BTreeMap::new(),
@@ -1023,30 +1043,33 @@ impl<F: StoredFrame + 'static> V4Host<F> {
         self.session_outputs(results)
     }
 
-    /// End every session, release every held frame and acknowledge each once.
+    /// End every session, release every frame whose readers are done, and
+    /// acknowledge each of those once.
     ///
-    /// Called when the host stops serving: the sessions' workers are stopped,
-    /// the frames they still held are released, and every frame this host is
-    /// still tracking is acknowledged, so no compositor buffer is left held
-    /// for a hub that has finished. A frame already acked is not acked again
-    /// (`FrameHolds::take_all` empties the tracker).
+    /// Called when the host stops serving. Every worker is asked to stop and
+    /// they are waited for together, for at most [`ENCODE_SHUTDOWN_BOUND`]; a
+    /// worker that misses the bound is detached rather than joined, because the
+    /// encode it is inside cannot be interrupted and a hung encoder must not
+    /// keep the hub alive. What a finished worker still held is released and
+    /// acknowledged exactly as a close would; what an abandoned one may still
+    /// be reading is **not** acknowledged, and closing the compositor
+    /// connection is what releases those buffers.
+    ///
+    /// A frame already acked is not acked again: the tracker forgets it when
+    /// its last holder releases it, and a release that arrives afterwards is
+    /// ignored and counted.
     pub fn shutdown(&mut self) -> Vec<V4Output> {
-        // One window may have several sessions; retiring the window ends all
-        // of them, and each worker reports the frames it still held as
-        // releases.
-        let mut windows: Vec<WindowId> = self
-            .host
-            .sessions()
-            .iter()
-            .map(|session| session.window)
-            .collect();
-        windows.sort_unstable();
-        windows.dedup();
-        for window in windows {
-            self.host.retire_window(window);
+        let ended = self.host.shutdown_workers(ENCODE_SHUTDOWN_BOUND);
+        let mut outputs = self.session_outputs(ended.releases);
+        if ended.abandoned > 0 {
+            self.abandoned_encode_workers += ended.abandoned as u64;
+            tracing::warn!(
+                workers = ended.abandoned,
+                bound_ms = ENCODE_SHUTDOWN_BOUND.as_millis(),
+                "abandoned encode workers at shutdown; their frames are left to the compositor's cancel_all"
+            );
         }
-        let mut outputs = self.poll_encode_results();
-        outputs.extend(self.release_all_frames());
+        outputs.extend(self.release_free_frames());
         outputs
     }
 
@@ -1068,6 +1091,16 @@ impl<F: StoredFrame + 'static> V4Host<F> {
     #[allow(dead_code)] // Read by the frame-hold tests; the count is also logged.
     pub fn ignored_encode_results(&self) -> u64 {
         self.ignored_encode_results
+    }
+
+    /// Encode workers a shutdown detached instead of joining.
+    ///
+    /// Each one missed [`ENCODE_SHUTDOWN_BOUND`] inside an encode, so the frame
+    /// it was reading was left unacknowledged. Read by the shutdown tests; the
+    /// count is also logged.
+    #[allow(dead_code)]
+    pub fn abandoned_encode_workers(&self) -> u64 {
+        self.abandoned_encode_workers
     }
 
     /// Apply one batch of session outputs to the frame holds.
@@ -1194,12 +1227,41 @@ impl<F: StoredFrame + 'static> V4Host<F> {
 
     /// Give up every frame this host holds, acking each exactly once.
     ///
-    /// Used at shutdown and when the compositor that exported them restarts.
+    /// Used when the compositor that exported them restarts. Every session on
+    /// those windows has been closed first, so no worker still reads any of
+    /// these frames and acknowledging all of them is safe; the next compositor
+    /// starts a fresh sequence space, so none may survive the boundary.
     fn release_all_frames(&mut self) -> Vec<V4Output> {
         let held = self.frames.take_all();
         let mut outputs = Vec::with_capacity(held.len());
         for (window, seq) in held {
             outputs.push(self.ack_frame(window, seq));
+        }
+        outputs
+    }
+
+    /// Give up every frame no reader still holds, acking each exactly once.
+    ///
+    /// Used at shutdown. A frame a finished worker released is free by the time
+    /// this runs, and so is one no session ever took; both are acknowledged
+    /// here. A frame that still has a holder belongs to a worker the shutdown
+    /// abandoned, and is deliberately **not** acknowledged: that worker may
+    /// still be reading the pixels, and an ack would let the compositor hand
+    /// the buffer to a new frame underneath it. Closing the compositor
+    /// connection is what releases those holds, so they are left in the tracker
+    /// rather than acked.
+    fn release_free_frames(&mut self) -> Vec<V4Output> {
+        let free = self.frames.take_free();
+        let mut outputs = Vec::with_capacity(free.len());
+        for (window, seq) in free {
+            outputs.push(self.ack_frame(window, seq));
+        }
+        let still_held = self.frames.len();
+        if still_held > 0 {
+            tracing::warn!(
+                frames = still_held,
+                "leaving compositor frames unacknowledged: an abandoned encode worker may still read them"
+            );
         }
         outputs
     }
@@ -4135,8 +4197,13 @@ impl<F: StoredFrame + 'static> V4Server<F> {
         }
 
         // Nothing is left to serve. End the sessions so their workers stop,
-        // and acknowledge every compositor frame still held: a buffer left
-        // held outlives this host in nescope's export ring.
+        // and acknowledge every compositor frame whose readers are done: a
+        // buffer left held outlives this host in nescope's export ring. The
+        // stop is bounded — a worker stuck in an encode is detached instead of
+        // joined — and a frame that worker may still be reading is deliberately
+        // left unacknowledged. Closing the window IPC (dropping `window` with
+        // this future) is what releases those holds, through nescope's
+        // `cancel_all` for the connection.
         let outputs = host.shutdown();
         if !outputs.is_empty() {
             dispatch_outputs(&mut host, &mut clients, window.as_deref(), outputs).await;
@@ -10092,6 +10159,13 @@ mod tests {
         results: Mutex<VecDeque<WorkerResult>>,
         /// Refuse every submission, as a stopped or finished worker does.
         refuse: AtomicBool,
+        /// The worker was asked to stop and has ended.
+        stopped: AtomicBool,
+        /// The worker is stuck inside an encode: a stop request does not end
+        /// it, so a shutdown has to abandon it.
+        stuck: AtomicBool,
+        /// Keyframe requests this worker was asked for.
+        keyframes: AtomicUsize,
     }
 
     impl StubWorkerState {
@@ -10157,6 +10231,17 @@ mod tests {
         fn refuse_submits(&self) {
             self.refuse.store(true, Ordering::SeqCst);
         }
+
+        /// Stay inside an encode forever: a stop request does not end this
+        /// worker, which is what makes a shutdown hit its deadline.
+        fn stick(&self) {
+            self.stuck.store(true, Ordering::SeqCst);
+        }
+
+        /// How many keyframes this worker was asked for.
+        fn keyframes(&self) -> usize {
+            self.keyframes.load(Ordering::SeqCst)
+        }
     }
 
     struct StubWorker {
@@ -10165,7 +10250,8 @@ mod tests {
 
     impl EncodeWorkerHandle for StubWorker {
         fn submit(&self, frame: CapturedFrame) -> WorkerSubmit {
-            if self.state.refuse.load(Ordering::SeqCst) {
+            if self.state.refuse.load(Ordering::SeqCst) || self.state.stopped.load(Ordering::SeqCst)
+            {
                 // A refusal hands the frame back untouched: the session never
                 // held it and must report a release, never a queue.
                 return WorkerSubmit::Refused(frame);
@@ -10190,10 +10276,12 @@ mod tests {
         }
 
         fn request_keyframe(&self) -> Result<(), EncodeError> {
+            self.state.keyframes.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
         fn shutdown(&mut self) -> Vec<WorkerResult> {
+            self.state.stopped.store(true, Ordering::SeqCst);
             let mut results: Vec<WorkerResult> =
                 std::mem::take(&mut *self.state.results.lock().expect("unpoisoned"))
                     .into_iter()
@@ -10202,6 +10290,18 @@ mod tests {
                 results.push(WorkerResult::Released { frame });
             }
             results
+        }
+
+        fn request_stop(&mut self) {
+            // A stuck worker is the case a deadline exists for: it was asked
+            // to stop and is still inside its encode.
+            if !self.state.stuck.load(Ordering::SeqCst) {
+                self.state.stopped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn is_finished(&self) -> bool {
+            self.state.stopped.load(Ordering::SeqCst)
         }
     }
 
@@ -10445,6 +10545,110 @@ mod tests {
         );
     }
 
+    /// Capture runs ahead of a slow session: two more frames arrive while the
+    /// worker is still encoding the first, and each one replaces the frame that
+    /// was waiting. Only the newest is left, every replaced frame is released
+    /// and acknowledged once, and no replacement asks for a keyframe — the
+    /// encoder's reference chain only ever sees the frames it encodes.
+    #[test]
+    fn captures_during_one_encode_leave_only_the_newest_and_ack_each_replaced_frame_once() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_as(&mut fixture, CLIENT, 1);
+        let keyframes = fixture.worker(0).keyframes();
+        assert_eq!(keyframes, 1, "the new session asked for its first keyframe");
+
+        let first = fixture.host.handle(composer_event(1, 7, 1920, 1080));
+        assert!(
+            acks(&first).is_empty(),
+            "the worker took frame 7: {first:?}"
+        );
+        assert_eq!(fixture.host.frames_in_flight(), 1);
+
+        // Two frames while 7 is in flight: 8 replaces 7, 9 replaces 8.
+        let second = fixture.host.handle(composer_event(1, 8, 1920, 1080));
+        assert_eq!(
+            acks(&second),
+            vec![(1, 7)],
+            "the replaced frame is free at once: {second:?}"
+        );
+        let third = fixture.host.handle(composer_event(1, 9, 1920, 1080));
+        assert_eq!(
+            acks(&third),
+            vec![(1, 8)],
+            "the second replaced frame is acked once, not twice: {third:?}"
+        );
+
+        assert_eq!(
+            fixture.host.frames_in_flight(),
+            1,
+            "only the newest frame is still held"
+        );
+        assert!(
+            fixture.worker(0).holds(9),
+            "the newest frame is the one waiting for the encoder"
+        );
+        assert!(
+            !fixture.worker(0).holds(7) && !fixture.worker(0).holds(8),
+            "neither replaced frame is still in the worker"
+        );
+        assert!(
+            fixture.store.get_matching(1, 7).is_none()
+                && fixture.store.get_matching(1, 8).is_none(),
+            "a replaced frame leaves the store with its ack"
+        );
+        assert!(
+            fixture.store.get_matching(1, 9).is_some(),
+            "the newest frame stays in the store for its encode"
+        );
+        assert_eq!(
+            fixture.worker(0).keyframes(),
+            keyframes,
+            "replacing a captured frame never forces a keyframe"
+        );
+
+        fixture.worker(0).finish(9);
+        let finished = fixture.host.poll_encode_results();
+        assert_eq!(videos(&finished), 1, "the newest frame encodes once");
+        assert_eq!(
+            acks(&finished),
+            vec![(1, 9)],
+            "the encoded frame is acknowledged after its reader is done"
+        );
+        assert_eq!(fixture.host.frames_in_flight(), 0);
+        assert_eq!(
+            fixture.host.ignored_encode_results(),
+            0,
+            "every release named a frame the tracker still counted"
+        );
+    }
+
+    /// Two frames during one in-flight encode: the first is replaced and acked
+    /// immediately, and the second is what the worker encodes.
+    #[test]
+    fn two_captures_during_one_encode_ack_the_replaced_frame_once() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_as(&mut fixture, CLIENT, 1);
+
+        fixture.host.handle(composer_event(1, 7, 1920, 1080));
+        let replaced = fixture.host.handle(composer_event(1, 8, 1920, 1080));
+
+        assert_eq!(acks(&replaced), vec![(1, 7)]);
+        assert_eq!(fixture.host.frames_in_flight(), 1);
+        assert!(fixture.worker(0).holds(8));
+
+        fixture.worker(0).finish(8);
+        let finished = fixture.host.poll_encode_results();
+        assert_eq!(videos(&finished), 1);
+        assert_eq!(acks(&finished), vec![(1, 8)]);
+        assert_eq!(
+            fixture.host.frames_in_flight(),
+            0,
+            "nothing is left held after the newest frame's ack"
+        );
+    }
+
     /// A session whose encode fails twice is retired on its own: its hold is
     /// released and the other session's frame is untouched until it finishes.
     #[test]
@@ -10615,6 +10819,129 @@ mod tests {
             acks(&fixture.host.shutdown()).is_empty(),
             "a second shutdown acks nothing"
         );
+    }
+
+    /// A worker that finishes inside the shutdown deadline is drained like a
+    /// close: its frame is encoded, sent and acknowledged. A worker that is
+    /// still inside its encode when the deadline passes is abandoned, and its
+    /// frame is deliberately **not** acknowledged — the encoder may still be
+    /// reading that buffer, and closing the compositor connection is what
+    /// releases it.
+    #[test]
+    fn shutdown_acks_a_finished_workers_frame_and_leaves_an_abandoned_one_unacked() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        open(&mut fixture, 2, 1920, 1080);
+        subscribe_as(&mut fixture, CLIENT, 1);
+        subscribe_as(&mut fixture, 2, 2);
+        assert_eq!(fixture.workers().len(), 2, "one worker per session");
+
+        fixture.host.handle(composer_event(1, 7, 1920, 1080));
+        fixture.host.handle(composer_event(2, 7, 1920, 1080));
+        assert_eq!(fixture.host.frames_in_flight(), 2);
+        // Window 1's encode is done and its result is waiting; window 2's
+        // worker is stuck inside its encode and will never return.
+        fixture.worker(0).finish(7);
+        fixture.worker(1).stick();
+
+        let started = std::time::Instant::now();
+        let outputs = fixture.host.shutdown();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "shutdown is bounded, not a join of a stuck encode: {elapsed:?}"
+        );
+        assert_eq!(
+            videos(&outputs),
+            0,
+            "a closing session's last encode is not sent to a connection that is going away: {outputs:?}"
+        );
+        assert_eq!(
+            acks(&outputs),
+            vec![(1, 7)],
+            "the finished worker's frame is acked once: {outputs:?}"
+        );
+        assert_eq!(
+            fixture.host.abandoned_encode_workers(),
+            1,
+            "the stuck worker was detached instead of joined"
+        );
+        assert_eq!(
+            fixture.host.session_count(),
+            0,
+            "every session ends even when a worker is abandoned"
+        );
+        assert_eq!(
+            fixture.host.frames_in_flight(),
+            1,
+            "the abandoned frame is still held, so it cannot be acked again"
+        );
+        assert!(
+            fixture.store.get_matching(2, 7).is_some(),
+            "the abandoned worker's image is not released under it"
+        );
+        assert!(
+            acks(&fixture.host.shutdown()).is_empty(),
+            "a second shutdown does not ack the abandoned frame either"
+        );
+        assert_eq!(fixture.host.abandoned_encode_workers(), 1);
+    }
+
+    /// A completion that arrives after its frame was already acknowledged is
+    /// ignored and counted, even when it is drained by the shutdown.
+    #[test]
+    fn a_late_completion_drained_by_shutdown_is_ignored_and_counted() {
+        let mut fixture = async_frame_host();
+        open(&mut fixture, 1, 1920, 1080);
+        subscribe_as(&mut fixture, CLIENT, 1);
+
+        fixture.host.handle(composer_event(1, 7, 1920, 1080));
+        fixture.worker(0).finish(7);
+        let finished = fixture.host.poll_encode_results();
+        assert_eq!(acks(&finished), vec![(1, 7)]);
+        assert_eq!(fixture.host.frames_in_flight(), 0);
+
+        // The worker reports the same frame once more; the shutdown drains it.
+        fixture.worker(0).release_late(7);
+        let outputs = fixture.host.shutdown();
+
+        assert!(
+            acks(&outputs).is_empty(),
+            "the frame was already acked: {outputs:?}"
+        );
+        assert_eq!(
+            fixture.host.ignored_encode_results(),
+            1,
+            "the late release named a frame the tracker had already finished"
+        );
+        assert_eq!(fixture.host.frames_in_flight(), 0);
+        assert_eq!(fixture.host.abandoned_encode_workers(), 0);
+    }
+
+    /// A layer host has no worker: shutdown ends its inline sessions at once
+    /// and reports nothing, exactly as before the compositor path existed.
+    #[test]
+    fn a_layer_hosts_shutdown_ends_its_inline_sessions_without_waiting() {
+        let (mut host, _seen) = host();
+        host.handle(control(envelope(&hello())));
+        host.handle(control(envelope(&subscribe())));
+        assert_eq!(host.session_count(), 1);
+
+        let started = std::time::Instant::now();
+        let outputs = host.shutdown();
+
+        assert!(
+            outputs.is_empty(),
+            "an inline session holds no buffer to ack: {outputs:?}"
+        );
+        assert!(
+            started.elapsed() < ENCODE_SHUTDOWN_BOUND,
+            "no worker means no deadline to wait for"
+        );
+        assert_eq!(host.session_count(), 0);
+        assert_eq!(host.abandoned_encode_workers(), 0);
+        assert_eq!(host.frames_in_flight(), 0);
     }
 
     /// The 2A layer host never installs a worker: its frames arrive already

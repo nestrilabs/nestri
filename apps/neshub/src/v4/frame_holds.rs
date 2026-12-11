@@ -20,7 +20,9 @@
 //!   once: a second release for the same frame answers [`Released::Unknown`].
 //! - A frame with no holders at all (`begin` then nothing) is free
 //!   immediately: `is_free` is what tells the host to ack a frame no session
-//!   took.
+//!   took. [`FrameHolds::take_free`] is the same rule at shutdown: it gives up
+//!   every frame no reader still holds and leaves the rest, because a holder
+//!   that outlived the shutdown may still be reading that buffer.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -144,10 +146,31 @@ impl FrameHolds {
         sequences
     }
 
+    /// Forget every frame no reader still holds, returning their sequences.
+    ///
+    /// Used at shutdown: a frame whose readers are all known done can be
+    /// acknowledged, and one that still has a holder must not be — the host
+    /// may have abandoned the worker that holds it, and acknowledging a buffer
+    /// an encoder is still reading would let the producer reuse it.
+    pub fn take_free(&mut self) -> Vec<(WindowId, u32)> {
+        let mut free = Vec::new();
+        self.holders.retain(|key, holders| {
+            if holders.is_empty() {
+                free.push(*key);
+                false
+            } else {
+                true
+            }
+        });
+        free
+    }
+
     /// Forget every frame, returning them in `(window, seq)` order.
     ///
-    /// Used at shutdown and when the compositor that exported them restarts:
-    /// its sequences start again at 1, so nothing may survive that boundary.
+    /// Used when the compositor that exported them restarts: its sequences
+    /// start again at 1, so nothing may survive that boundary. Every session
+    /// on those windows has been closed first, so no worker is still reading
+    /// a frame this returns.
     pub fn take_all(&mut self) -> Vec<(WindowId, u32)> {
         std::mem::take(&mut self.holders)
             .into_keys()
@@ -290,5 +313,35 @@ mod tests {
         assert!(holds.is_empty());
         assert_eq!(holds.release(WINDOW, SEQ, 1), Released::Unknown);
         assert!(holds.release(WINDOW, SEQ, 1).is_stale());
+    }
+
+    /// Shutdown acknowledges only the frames whose readers are done: a frame a
+    /// reader still holds stays tracked, because acknowledging it could hand
+    /// its pixels to a new frame while an encoder is still reading them.
+    #[test]
+    fn take_free_returns_only_frames_no_reader_holds() {
+        let mut holds = FrameHolds::new();
+        holds.begin(WINDOW, 1);
+        holds.begin(WINDOW, 2);
+        assert!(holds.hold(WINDOW, 2, 1));
+        holds.begin(WINDOW + 1, 3);
+
+        assert_eq!(
+            holds.take_free(),
+            vec![(WINDOW, 1), (WINDOW + 1, 3)],
+            "the frames with no holder are given up in key order"
+        );
+        assert_eq!(
+            holds.holders(WINDOW, 2),
+            Some(1),
+            "the frame a reader still holds is untouched"
+        );
+        assert_eq!(
+            holds.take_all(),
+            vec![(WINDOW, 2)],
+            "the held frame is only forgotten when the reader is"
+        );
+        assert!(holds.is_empty());
+        assert!(holds.take_free().is_empty());
     }
 }

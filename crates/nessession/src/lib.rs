@@ -12,5 +12,7 @@ pub use encoder::{
     CaptureFormat, CapturedFrame, EncodeError, EncodedFrame, EncodedSlot, EncoderFactory,
     FrameEncoder,
 };
-pub use session::{HostError, HostInput, HostOutput, HostSession, SessionInfo, WindowCatalog};
+pub use session::{
+    HostError, HostInput, HostOutput, HostSession, SessionInfo, WindowCatalog, WorkerShutdown,
+};
 pub use worker::{EncodeWorkerFactory, EncodeWorkerHandle, WorkerResult, WorkerSubmit};

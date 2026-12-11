@@ -25,7 +25,12 @@
 //!   the worker stops is `Released`, so the host can drop its hold.
 //! - [`EncodeWorkerHandle::shutdown`] stops and joins the worker and returns
 //!   every completion that was not taken yet, so destroying a session loses no
-//!   frame and leaks no hold.
+//!   frame and leaks no hold. It waits for the encode in flight, which cannot
+//!   be interrupted.
+//! - [`EncodeWorkerHandle::request_stop`] plus
+//!   [`EncodeWorkerHandle::is_finished`] are the same stop with a deadline the
+//!   caller chooses: a shutdown that cannot wait for a stuck encode detaches
+//!   the worker instead of joining it.
 //! - No packetisation, FEC, queue or control-message work happens behind this
 //!   trait.
 
@@ -126,12 +131,33 @@ pub trait EncodeWorkerHandle: Send {
     /// Ordered with queued frames like [`Self::set_bitrate_kbps`].
     fn request_keyframe(&self) -> Result<(), EncodeError>;
 
+    /// Ask the worker to stop, without waiting for it.
+    ///
+    /// The worker finishes the encode already in flight (if any), releases
+    /// the frame that was still waiting, and ends. A submission or control
+    /// request after this is refused. What it still held comes back from
+    /// [`Self::shutdown`], which is how a caller that can wait collects the
+    /// frames; [`Self::is_finished`] is how a caller with a deadline decides
+    /// whether it may wait at all.
+    fn request_stop(&mut self);
+
+    /// Whether the worker has ended.
+    ///
+    /// True after a stop, after an encoder panic, or when the thread outlived
+    /// a caller that dropped its handle. A caller that sees this may call
+    /// [`Self::shutdown`], which then joins immediately and returns every
+    /// completion the worker had not delivered.
+    ///
+    /// False means the worker is still running: it may be inside an encode
+    /// that cannot be interrupted, so joining it could take arbitrarily long.
+    fn is_finished(&self) -> bool;
+
     /// Stop the worker and return every result it had not delivered.
     ///
     /// The caller owns those frames and their acknowledgement. The wait is
     /// bounded only by the encode already in flight; a caller with a hard
-    /// deadline uses `request_stop`-style behaviour on the concrete worker
-    /// instead of this method.
+    /// deadline waits on [`Self::is_finished`] instead and drops a worker that
+    /// misses it.
     fn shutdown(&mut self) -> Vec<WorkerResult>;
 }
 

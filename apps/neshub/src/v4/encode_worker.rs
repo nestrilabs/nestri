@@ -564,6 +564,19 @@ impl<F: StoredFrame + Send + Sync + 'static> EncodeWorkerHandle for WorkerDispat
     fn shutdown(&mut self) -> Vec<WorkerResult> {
         self.worker.stop().into_iter().map(worker_result).collect()
     }
+
+    fn request_stop(&mut self) {
+        self.worker.request_stop();
+    }
+
+    fn is_finished(&self) -> bool {
+        // An idle worker waiting for a command is not finished: `request_stop`
+        // wakes it, and the deadline is what waits for the thread to notice.
+        // A worker inside an encode stays unfinished until the GPU call
+        // returns, which is exactly what a caller with a deadline must see
+        // instead of joining it.
+        self.worker.is_finished()
+    }
 }
 
 /// The session-layer completion for one worker completion.
@@ -1537,6 +1550,66 @@ mod tests {
             !second_alive.load(Ordering::SeqCst),
             "the replaced frame's image is freed with its release"
         );
+    }
+
+    /// A stopped dispatch reports whether its thread has really ended, so a
+    /// deadline-based shutdown can tell "finished, drain it" from "still inside
+    /// an encode, abandon it".
+    #[test]
+    fn a_stopped_dispatch_reports_finished_only_after_the_encode_returns() {
+        let stub = Stub::blocking(1);
+        let store: Arc<CompositorFrameStore<TestFrame>> = Arc::new(CompositorFrameStore::new());
+        store.insert(frame(1).0);
+        store.insert(frame(2).0);
+        let mut dispatch = WorkerDispatch::new(worker(&stub), Arc::clone(&store));
+
+        assert_eq!(dispatch.submit(captured(1)), WorkerSubmit::Queued);
+        stub.wait_for(Call::Encode(1));
+        assert_eq!(dispatch.submit(captured(2)), WorkerSubmit::Queued);
+        assert!(
+            !dispatch.is_finished(),
+            "a worker encoding a frame has not finished"
+        );
+
+        dispatch.request_stop();
+        // The worker is gated inside `encode`, so a stop request cannot end
+        // it: give the thread a moment to notice the request and confirm it is
+        // still running.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            !dispatch.is_finished(),
+            "the stop request cannot interrupt the encode in flight"
+        );
+
+        stub.release(1);
+        let deadline = Instant::now() + WAIT;
+        while !dispatch.is_finished() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            dispatch.is_finished(),
+            "once the encode returns, the stop takes effect and the thread ends"
+        );
+
+        // Joining now cannot wait: the thread has ended, and everything it had
+        // not delivered comes back here.
+        let drained = dispatch.shutdown();
+        assert_eq!(
+            drained,
+            vec![
+                WorkerResult::Encoded {
+                    frame: captured(1),
+                    encoded: vec![EncodedFrame {
+                        data: vec![vec![1]],
+                        keyframe: true,
+                    }],
+                },
+                WorkerResult::Released { frame: captured(2) },
+            ],
+            "the finished worker's encode and its released pending frame"
+        );
+        drop(store.release(WINDOW, 1));
+        drop(store.release(WINDOW, 2));
     }
 
     /// The factory is what a compositor host installs; the handle it returns
