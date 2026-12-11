@@ -639,11 +639,13 @@ impl NescopeState {
         let Some(id) = self.catalog.window_id(&identity) else {
             return;
         };
-        if let Some(seq) = self.window_export.hide(id) {
+        let held = self.window_export.hide(id);
+        if !held.is_empty() {
             tracing::debug!(
                 window = id,
-                seq,
-                "window hidden while a frame is unacknowledged; keeping its buffer held"
+                held = held.len(),
+                ?held,
+                "window hidden while frames are unacknowledged; keeping their buffers held"
             );
         }
         // A window with no compositor buffer can still be shown by its layer:
@@ -902,7 +904,7 @@ impl NescopeState {
         let Some(buffer) = buffer else {
             return;
         };
-        if !self.window_export.is_requested(id) || self.window_export.has_hold(id) {
+        if !self.window_export.is_requested(id) || self.window_export.is_full(id) {
             return;
         }
 

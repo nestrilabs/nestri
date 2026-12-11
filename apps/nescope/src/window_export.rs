@@ -9,17 +9,18 @@
 //! # Only a requested window is exported
 //!
 //! [`WindowExportState`] holds the hub's requests. A commit is exported only
-//! when the hub asked for that window (`BufferRequest`) and no earlier frame is
-//! still unacknowledged. A window nobody asked for costs a catalog record and
+//! when the hub asked for that window (`BufferRequest`) and the window's hold
+//! ring is not full. A window nobody asked for costs a catalog record and
 //! nothing else.
 //!
 //! # Backpressure is the ack, not a timer
 //!
 //! The `wl_buffer` that produced a frame is held until the hub's `BufferAck`
-//! arrives. While a hold is outstanding, no newer frame is exported for that
-//! window: exporting a second buffer would mean either two live holds or
-//! releasing the first early, and the hub has no use for frames it cannot
-//! import yet. `BufferCancel` and window close drop the holds with the request.
+//! arrives. Each window may have [`MAX_HELD_FRAMES`] exported frames
+//! unacknowledged at once; once the ring is full, no newer frame is exported
+//! until an ack frees a slot. That lets capture run a few frames ahead of the
+//! encoder without ever releasing a buffer an importer may still read.
+//! `BufferCancel` and window close drop every hold with the request.
 //!
 //! # The fence is mandatory
 //!
@@ -38,7 +39,7 @@
 //! No plane is ever mapped, read or copied here. A plane's bytes move only
 //! between the client's GPU work and the encoder's import.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -97,9 +98,16 @@ struct WindowExport {
     requested: bool,
     /// The last sequence handed out for this window; 0 before the first.
     next_seq: u32,
-    /// The frame the hub has not acknowledged yet, if any.
-    held: Option<HeldFrame>,
+    /// Frames the hub has not acknowledged yet, oldest first.
+    held: VecDeque<HeldFrame>,
 }
+
+/// The most frames one window may have exported and unacknowledged at once.
+///
+/// Four matches `nescapture`'s capture ring and bounds how far the compositor
+/// can run ahead of the hub's encoders. It is a constant, not a knob: a fifth
+/// commit waits for an ack rather than growing the ring.
+pub const MAX_HELD_FRAMES: usize = 4;
 
 /// One exported frame that is still in the hub's hands.
 #[derive(Debug)]
@@ -146,31 +154,32 @@ impl WindowExportState {
         self.entry(window).requested = true;
     }
 
-    /// Stop exporting `window` and drop anything held for it.
+    /// Stop exporting `window` and drop every hold for it.
     ///
     /// The sequence counter is kept, so a later request continues from where
     /// this one stopped rather than replaying sequences the hub has seen.
     pub fn cancel(&mut self, window: WindowId) {
         if let Some(export) = self.windows.get_mut(&window) {
             export.requested = false;
-            export.held = None;
+            export.held.clear();
         }
     }
 
-    /// Release the buffer held for `seq`, if that is the outstanding frame.
+    /// Release the buffer held for `seq`, if one is.
     ///
-    /// Returns whether a hold was released. An ack that names an older sequence
-    /// is ignored: it is a late reply to a frame this window has moved past,
-    /// and acting on it would release the wrong buffer.
+    /// Returns whether a hold was released. An ack that names an older or
+    /// already-released sequence is ignored: it is a late reply to a frame this
+    /// window has moved past, and acting on it would release the wrong buffer.
+    /// The remaining holds keep their order.
     pub fn ack(&mut self, window: WindowId, seq: u32) -> bool {
         let Some(export) = self.windows.get_mut(&window) else {
             return false;
         };
-        let releases = export.held.as_ref().is_some_and(|held| held.seq == seq);
-        if releases {
-            export.held = None;
-        }
-        releases
+        let Some(index) = export.held.iter().position(|held| held.seq == seq) else {
+            return false;
+        };
+        export.held.remove(index);
+        true
     }
 
     /// Whether the hub wants this window's buffers.
@@ -191,7 +200,7 @@ impl WindowExportState {
     pub fn cancel_all(&mut self) {
         for export in self.windows.values_mut() {
             export.requested = false;
-            export.held = None;
+            export.held.clear();
         }
         // What was learned about a buffer is worthless once nobody is watching
         // it, and the cache holds a `WlBuffer` per window.
@@ -200,9 +209,10 @@ impl WindowExportState {
 
     /// The sequence this window's next frame would carry, if one is available.
     ///
-    /// Peek, not reserve: the counter only moves when a frame is actually held
-    /// ([`hold`](Self::hold)), so an export the kernel refuses does not burn a
-    /// sequence. Per window, starting at 1 and never going backwards.
+    /// Peek, not reserve: the counter only moves when a frame reaches
+    /// [`hold`](Self::hold), so an export the kernel refuses does not burn a
+    /// sequence — while a frame that was sent but found the ring full still
+    /// consumes its number.
     ///
     /// `None` means this window has used every sequence. Wrapping would name two
     /// frames the same, so the caller stops exporting it rather than reusing
@@ -217,30 +227,70 @@ impl WindowExportState {
     /// Hold `buffer` as the buffer behind the frame numbered `seq`.
     ///
     /// This is also where the sequence is consumed: the counter moves to `seq`,
-    /// so nothing at or below it is handed out again. The caller exports at most
-    /// one frame per ack, so this replaces nothing: [`has_hold`](Self::has_hold)
-    /// is checked before a frame is exported.
-    pub fn hold(&mut self, window: WindowId, seq: u32, buffer: Buffer) {
+    /// so nothing at or below it is handed out again — even when the ring is
+    /// full and the frame cannot be held, because the caller has already sent
+    /// it. Returns whether the frame was held: a full ring refuses the hold
+    /// rather than evicting a frame an importer may still read. The commit path
+    /// checks [`has_capacity`](Self::has_capacity) first, so a refusal here is a
+    /// safety net, not the normal backpressure.
+    pub fn hold(&mut self, window: WindowId, seq: u32, buffer: Buffer) -> bool {
         let export = self.entry(window);
         export.next_seq = export.next_seq.max(seq);
-        export.held = Some(HeldFrame { seq, buffer });
+        if export.held.len() >= MAX_HELD_FRAMES {
+            return false;
+        }
+        export.held.push_back(HeldFrame { seq, buffer });
+        true
     }
 
-    /// The sequence of the frame the hub has not acknowledged, if any.
+    /// The newest sequence this window holds, if any.
+    ///
+    /// Not read by the commit path; kept beside [`held_seqs`](Self::held_seqs)
+    /// as the state's query surface.
+    #[allow(dead_code)]
     pub fn held_seq(&self, window: WindowId) -> Option<u32> {
         self.windows
             .get(&window)
-            .and_then(|export| export.held.as_ref().map(|held| held.seq))
+            .and_then(|export| export.held.back().map(|held| held.seq))
+    }
+
+    /// How many frames this window holds unacknowledged.
+    pub fn held_count(&self, window: WindowId) -> usize {
+        self.windows
+            .get(&window)
+            .map_or(0, |export| export.held.len())
+    }
+
+    /// Every sequence this window holds unacknowledged, oldest first.
+    pub fn held_seqs(&self, window: WindowId) -> Vec<u32> {
+        self.windows
+            .get(&window)
+            .map(|export| export.held.iter().map(|held| held.seq).collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether this window can export another frame now.
+    pub fn has_capacity(&self, window: WindowId) -> bool {
+        self.held_count(window) < MAX_HELD_FRAMES
+    }
+
+    /// Whether this window's hold ring is full.
+    pub fn is_full(&self, window: WindowId) -> bool {
+        !self.has_capacity(window)
     }
 
     /// Whether a frame of this window is waiting for an ack.
+    ///
+    /// The commit path asks [`has_capacity`](Self::has_capacity) instead; this
+    /// stays as the state's query surface and the tests' readable form.
+    #[allow(dead_code)]
     pub fn has_hold(&self, window: WindowId) -> bool {
-        self.held_seq(window).is_some()
+        self.held_count(window) > 0
     }
 
     /// A window that stopped being presented.
     ///
-    /// Deliberately does **not** end a hold. A frame the hub has not
+    /// Deliberately does **not** end any hold. A frame the hub has not
     /// acknowledged is still the hub's to read, and dropping the renderer
     /// `Buffer` here would send `wl_buffer.release` — telling the client it may
     /// draw over a frame somebody is still importing. Holds end on `ack`,
@@ -250,11 +300,11 @@ impl WindowExportState {
     /// buffer nobody can see any more, and it holds a `WlBuffer` alive.
     ///
     /// The request stays: an X11 client unmaps and remaps on fullscreen and
-    /// minimise, and a remap should not need a new request. Returns the
+    /// minimise, and a remap should not need a new request. Returns every
     /// sequence still held, so the caller can say what it is keeping alive.
-    pub fn hide(&mut self, window: WindowId) -> Option<u32> {
+    pub fn hide(&mut self, window: WindowId) -> Vec<u32> {
         self.probed.remove(&window);
-        self.held_seq(window)
+        self.held_seqs(window)
     }
 
     /// Forget a window entirely: its request, its hold, its sequence and what
@@ -1281,6 +1331,213 @@ mod tests {
         );
     }
 
+    /// Four frames fit; a fifth is refused, and a refused frame still consumes
+    /// its sequence so it can never be handed out again.
+    #[test]
+    fn the_hold_ring_takes_four_frames_and_refuses_a_fifth() {
+        let (display, client, _peer) = test_display();
+        let mut state = WindowExportState::new();
+        state.request(7);
+
+        for seq in 1..=MAX_HELD_FRAMES as u32 {
+            assert_eq!(state.next_seq(7), Some(seq));
+            assert!(
+                state.hold(
+                    7,
+                    seq,
+                    renderer_buffer::<(), BufferDispatch>(&display, &client, ())
+                ),
+                "frame {seq} fits in the ring"
+            );
+        }
+        assert_eq!(state.held_count(7), MAX_HELD_FRAMES);
+        assert_eq!(state.held_seqs(7), vec![1, 2, 3, 4]);
+        assert!(state.is_full(7));
+        assert!(!state.has_capacity(7));
+        assert_eq!(state.held_seq(7), Some(4), "the newest hold is last");
+
+        let fifth = state.next_seq(7).expect("a fifth sequence is available");
+        assert_eq!(fifth, MAX_HELD_FRAMES as u32 + 1);
+        assert!(
+            !state.hold(
+                7,
+                fifth,
+                renderer_buffer::<(), BufferDispatch>(&display, &client, ())
+            ),
+            "a fifth unacknowledged frame is refused"
+        );
+        assert_eq!(state.held_count(7), MAX_HELD_FRAMES);
+        assert_eq!(
+            state.next_seq(7),
+            Some(fifth + 1),
+            "a refused frame still consumes its sequence"
+        );
+
+        // One ack frees exactly one slot.
+        assert!(state.ack(7, 2));
+        assert!(state.has_capacity(7));
+        assert_eq!(state.held_seqs(7), vec![1, 3, 4]);
+    }
+
+    /// An ack names one frame, and only that frame leaves the ring.
+    #[test]
+    fn an_ack_releases_only_its_own_sequence_in_any_order() {
+        let (display, client, _peer) = test_display();
+        let mut state = WindowExportState::new();
+        state.request(7);
+        for seq in 1..=4 {
+            assert!(state.hold(
+                7,
+                seq,
+                renderer_buffer::<(), BufferDispatch>(&display, &client, ())
+            ));
+        }
+
+        assert!(state.ack(7, 3), "the middle frame can be acknowledged");
+        assert_eq!(state.held_seqs(7), vec![1, 2, 4]);
+        assert!(!state.ack(7, 3), "a duplicate ack is ignored");
+        assert!(!state.ack(7, 99), "an unknown ack is ignored");
+        assert_eq!(
+            state.held_seqs(7),
+            vec![1, 2, 4],
+            "an ignored ack releases nothing"
+        );
+
+        assert!(state.ack(7, 1));
+        assert_eq!(state.held_seqs(7), vec![2, 4], "the ring keeps its order");
+        assert!(state.ack(7, 4));
+        assert!(state.ack(7, 2));
+        assert!(state.held_seqs(7).is_empty());
+        assert!(
+            !state.ack(7, 2),
+            "a late ack for a released frame is ignored"
+        );
+    }
+
+    /// Every way a window can stop exporting drops all of its holds.
+    #[test]
+    fn cancel_close_and_cancel_all_drop_every_hold() {
+        let (display, client, _peer) = test_display();
+        let mut state = WindowExportState::new();
+
+        state.request(7);
+        for seq in 1..=3 {
+            assert!(state.hold(
+                7,
+                seq,
+                renderer_buffer::<(), BufferDispatch>(&display, &client, ())
+            ));
+        }
+        state.cancel(7);
+        assert_eq!(state.held_count(7), 0, "a cancel drops every hold");
+        assert!(!state.has_hold(7));
+
+        // Sequences continue where the cancel left them, and a close is equally
+        // total.
+        state.request(7);
+        assert_eq!(state.next_seq(7), Some(4));
+        for seq in 4..=6 {
+            assert!(state.hold(
+                7,
+                seq,
+                renderer_buffer::<(), BufferDispatch>(&display, &client, ())
+            ));
+        }
+        state.close(7);
+        assert_eq!(state.held_count(7), 0, "a close drops every hold");
+
+        state.request(8);
+        state.request(9);
+        for seq in 1..=2 {
+            assert!(state.hold(
+                8,
+                seq,
+                renderer_buffer::<(), BufferDispatch>(&display, &client, ())
+            ));
+            assert!(state.hold(
+                9,
+                seq,
+                renderer_buffer::<(), BufferDispatch>(&display, &client, ())
+            ));
+        }
+        state.cancel_all();
+        for window in [8, 9] {
+            assert_eq!(
+                state.held_count(window),
+                0,
+                "cancel_all clears window {window}"
+            );
+        }
+    }
+
+    /// A hide ends the source, not the frames the hub may still be reading.
+    #[test]
+    fn a_hide_keeps_every_held_frame() {
+        let (display, client, _peer) = test_display();
+        let mut state = WindowExportState::new();
+        state.request(7);
+        for seq in 1..=4 {
+            assert!(state.hold(
+                7,
+                seq,
+                renderer_buffer::<(), BufferDispatch>(&display, &client, ())
+            ));
+        }
+
+        assert_eq!(state.hide(7), vec![1, 2, 3, 4]);
+        assert_eq!(state.held_count(7), 4);
+        assert_eq!(state.held_seqs(7), vec![1, 2, 3, 4]);
+        assert!(
+            state.is_requested(7),
+            "hiding is not a cancel: a remap resumes the request"
+        );
+    }
+
+    /// A cancel must drop the renderer `Buffer`s themselves, not just forget
+    /// their sequences: the last drop is what sends `wl_buffer.release`.
+    #[test]
+    fn a_cancel_drops_every_held_renderer_buffer() {
+        let (mut display, client, mut peer) = test_display();
+        let mut state = WindowExportState::new();
+        state.request(7);
+
+        let mut ids = Vec::new();
+        let mut buffers = Vec::new();
+        for _ in 0..MAX_HELD_FRAMES {
+            let buffer = renderer_buffer::<(), BufferDispatch>(&display, &client, ());
+            ids.push(buffer.id().protocol_id());
+            buffers.push(buffer);
+        }
+        for (index, buffer) in buffers.iter().enumerate() {
+            assert!(state.hold(7, index as u32 + 1, buffer.clone()));
+        }
+        // What the renderer surface state does when the client attaches a new
+        // buffer: only the holds keep these alive now.
+        drop(buffers);
+        display.flush_clients().expect("flushes client events");
+        for _ in 0..MAX_HELD_FRAMES {
+            assert_eq!(
+                next_event(&mut peer),
+                None,
+                "a held renderer buffer defers wl_buffer.release"
+            );
+        }
+
+        state.cancel(7);
+        display.flush_clients().expect("flushes client events");
+        let mut released = Vec::new();
+        for _ in 0..MAX_HELD_FRAMES {
+            released.push(next_event(&mut peer).expect("every held buffer is released"));
+        }
+        assert_eq!(released.len(), MAX_HELD_FRAMES);
+        for id in ids {
+            assert!(
+                released.contains(&(id, 0)),
+                "cancelling must release buffer {id}"
+            );
+        }
+    }
+
     /// The hold is the renderer's `Arc`, not the raw resource.
     ///
     /// `wl_buffer.release` is sent from `InnerBuffer::drop`, so the only way to
@@ -1431,7 +1688,7 @@ mod tests {
 
         assert_eq!(
             state.hide(7),
-            Some(1),
+            vec![1],
             "a hidden window keeps an unacknowledged frame"
         );
         assert!(state.has_hold(7), "hiding must not release the buffer");
@@ -1447,7 +1704,11 @@ mod tests {
             "the ack releases the frame the hub finished with"
         );
         assert!(!state.has_hold(7));
-        assert_eq!(state.hide(7), None, "nothing is left to keep alive");
+        assert_eq!(
+            state.hide(7),
+            Vec::<u32>::new(),
+            "nothing is left to keep alive"
+        );
 
         // And the other ends a hold may have: a cancel, and a close.
         state.hold(
