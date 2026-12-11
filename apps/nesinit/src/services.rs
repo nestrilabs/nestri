@@ -911,10 +911,7 @@ mod tests {
     #[test]
     fn the_system_bus_is_waited_for_before_what_connects_to_it() {
         let bus = STACK.iter().find(|s| s.name == "dbus-system").unwrap();
-        assert!(
-            bus.ready.is_some(),
-            "polkitd and rtkit would find no socket"
-        );
+        assert!(bus.ready.is_some(), "polkitd and rtkit would find no socket");
         for name in ["polkitd", "rtkit"] {
             let svc = STACK.iter().find(|s| s.name == name).unwrap();
             assert!(svc.ready_name.is_some(), "{name} is reached by name");
