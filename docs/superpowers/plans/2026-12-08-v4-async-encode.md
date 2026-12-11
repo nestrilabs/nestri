@@ -5,7 +5,7 @@ session, and compositor buffers are acknowledged only when no encoder still
 reads them.
 
 **Design:** `docs/superpowers/specs/2026-12-08-v4-async-encode-design.md`.
-**Status:** 0/6 tasks complete.
+**Status:** 6/6 tasks complete; acceptance recorded in `docs/v4-async-encode-acceptance.md`.
 
 ## Task 1 — nescope four-buffer export ring
 
