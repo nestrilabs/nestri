@@ -1,0 +1,1091 @@
+//! One encode thread per client session.
+//!
+//! The compositor path encodes on the host loop today: `FrameEncoder::encode`
+//! waits for the GPU inside the call, so one slow client delays capture and
+//! every other client. This module moves that call to a thread the session
+//! owns. The host loop only hands over a capture event and takes completions
+//! back; packetisation, FEC, queues and control stay where they are.
+//!
+//! # One in flight, one pending
+//!
+//! A worker encodes exactly one frame at a time and keeps at most one newer
+//! frame waiting. Capture may run ahead of the encoder (the export ring holds
+//! four buffers), but a session must not build a latency queue: when a frame is
+//! already waiting and a newer one arrives, the newer replaces the waiting one
+//! and the replaced [`EncodeJob`] is returned to [`EncodeWorker::submit`]'s
+//! caller, which drops it and thereby releases its hold on the imported image.
+//! No third frame is ever queued.
+//!
+//! Replacement never forces a keyframe. The encoder's reference chain only
+//! sees frames it actually encodes, and the replaced frame was never part of
+//! it, so `frame_seq` in the encoded stream stays contiguous.
+//!
+//! # Ordering
+//!
+//! Bitrate and keyframe requests go through the same queue as frames and are
+//! applied in the order they were submitted. A request made while an encode is
+//! running waits for that encode to finish, exactly as the host loop used to
+//! apply it between encodes. A frame replaced by a newer submission moves to
+//! the newer submission's position in that order.
+//!
+//! # Failures and shutdown
+//!
+//! An [`EncodeError`] is reported as [`EncodeCompletion::Failed`] for the frame
+//! it was produced for; the worker keeps running, because retiring a session is
+//! host policy. A panic in the encoder is caught at the thread boundary, turned
+//! into one [`EncodeError::Failed`] for that frame, and ends the worker: a
+//! panicking encoder has no state left to trust, but the process and every
+//! other session continue.
+//!
+//! [`EncodeWorker::stop`] signals the worker, drains completions (so a full
+//! completion channel cannot deadlock the join), releases any still-pending
+//! frame as [`EncodeCompletion::Released`], and joins. The only wait it cannot
+//! bound is the encode already in flight — a synchronous GPU call cannot be
+//! interrupted — so callers that must shut down within a deadline use
+//! [`EncodeWorker::request_stop`] plus [`EncodeWorker::is_finished`] and drop
+//! the worker when the deadline passes; dropping detaches the thread and the
+//! worker's own holds are released when it eventually ends.
+//!
+//! No network, control, queue or FEC work runs on this thread.
+
+// The host wires the worker in Task 4; until then the binary has no caller.
+// Every item is exercised by the unit tests, so this is not a place to hide
+// untested code.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::any::Any;
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use nessession::{CapturedFrame, EncodeError, EncodedFrame, FrameEncoder};
+
+use super::compositor_import::ImportedWindow;
+use super::frame_store::StoredFrame;
+
+/// How many completions may wait for the host before the worker blocks.
+///
+/// A session can only produce one completion per encoded frame, and the host
+/// drains them on its own loop; the bound exists so a host that stops reading
+/// cannot let a worker grow an unbounded result queue. It is comfortably above
+/// the two completions a shutdown can produce (the in-flight frame and the
+/// released pending frame).
+const COMPLETION_CAPACITY: usize = 8;
+
+/// One frame handed to a worker: the capture event and the image it reads.
+///
+/// The image is held for the whole encode, so the frame store can release its
+/// own entry without freeing pixels an encoder is reading. Dropping an
+/// [`EncodeJob`] without encoding it — because it was replaced, or because the
+/// worker stopped — releases that hold, which is what lets the caller
+/// acknowledge the compositor buffer.
+pub struct EncodeJob<F: StoredFrame = ImportedWindow> {
+    /// The frame as capture took it. Its `sent_us` is the timestamp the encode
+    /// produces packets under; the worker never invents one.
+    pub frame: CapturedFrame,
+    /// The imported image the encode reads. It must be the image for
+    /// `frame.window` and `frame.seq`; [`EncodeWorker::submit`] refuses a job
+    /// where it is not.
+    pub image: Arc<F>,
+}
+
+impl<F: StoredFrame> EncodeJob<F> {
+    /// A job for `frame`, read from `image`.
+    pub fn new(frame: CapturedFrame, image: Arc<F>) -> Self {
+        Self { frame, image }
+    }
+}
+
+/// What a worker reports back to the host loop.
+///
+/// `Encoded` and `Failed` name the frame the worker took, so the host can
+/// packetise under that frame's timestamp or retire only that session.
+/// `Released` names a frame the worker will never encode: the pending frame at
+/// shutdown, or the one left waiting by a panicking encoder. Its image was
+/// already dropped when this completion was sent, so the host only has to
+/// release its own bookkeeping for the frame and acknowledge the buffer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EncodeCompletion {
+    /// The frame was encoded.
+    Encoded {
+        /// The frame the encode was for.
+        frame: CapturedFrame,
+        /// The encoder's packets for that frame. Empty when the encoder
+        /// produced none — the keyframe gate holding a delta, or a frame the
+        /// store no longer has — which is still a completed frame.
+        encoded: Vec<EncodedFrame>,
+    },
+    /// The encoder refused or failed the frame.
+    Failed {
+        /// The frame the encode was for.
+        frame: CapturedFrame,
+        /// What the encoder reported.
+        error: EncodeError,
+    },
+    /// The frame was dropped without being encoded.
+    Released {
+        /// The frame that was released.
+        frame: CapturedFrame,
+    },
+}
+
+/// The commands a worker applies, in submission order.
+enum Command<F: StoredFrame> {
+    Encode(EncodeJob<F>),
+    SetBitrate(u32),
+    RequestKeyframe,
+}
+
+/// The work a worker has not taken yet.
+struct State<F: StoredFrame> {
+    /// Control commands and at most one `Encode`, in submission order.
+    queue: VecDeque<Command<F>>,
+    /// Set by `stop`/`request_stop`; the worker finishes what it is doing,
+    /// releases anything still queued, and exits.
+    stop_requested: bool,
+    /// Set when the worker thread has ended. A later submission is refused
+    /// rather than queued for a thread that will never read it.
+    finished: bool,
+}
+
+impl<F: StoredFrame> State<F> {
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            stop_requested: false,
+            finished: false,
+        }
+    }
+
+    /// Take the waiting frame, if there is one, leaving control commands in
+    /// place.
+    ///
+    /// There is at most one: every submission replaces the previous one, so a
+    /// second frame can never accumulate behind the first.
+    fn take_pending(&mut self) -> Option<EncodeJob<F>> {
+        let index = self
+            .queue
+            .iter()
+            .position(|command| matches!(command, Command::Encode(_)))?;
+        match self.queue.remove(index) {
+            Some(Command::Encode(job)) => Some(job),
+            _ => None, // `index` named an `Encode`; the queue did not change.
+        }
+    }
+}
+
+/// The state and wakeup a worker and its handle share.
+///
+/// A mutex and a condvar rather than a channel: `submit` must answer with the
+/// frame it replaced immediately, without waiting for the worker to come back
+/// for it, and that answer is a property of the pending slot.
+struct Shared<F: StoredFrame> {
+    state: Mutex<State<F>>,
+    wake: Condvar,
+}
+
+impl<F: StoredFrame> Shared<F> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(State::new()),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// The lock, recovered from a panic in a holder.
+    ///
+    /// The state is a leaf: a panicking submit or worker cannot leave it in a
+    /// shape this module relies on, so a poisoned lock must not wedge every
+    /// later command.
+    fn lock(&self) -> MutexGuard<'_, State<F>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The next command, waiting until one arrives or the worker is stopped.
+    ///
+    /// `None` means stop was requested; queued commands are then left for the
+    /// caller to release, never applied or encoded.
+    fn next_command(&self) -> Option<Command<F>> {
+        let mut state = self.lock();
+        loop {
+            if state.stop_requested {
+                return None;
+            }
+            if let Some(command) = state.queue.pop_front() {
+                return Some(command);
+            }
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.lock().stop_requested
+    }
+
+    fn finished(&self) -> bool {
+        self.lock().finished
+    }
+
+    fn take_pending(&self) -> Option<EncodeJob<F>> {
+        self.lock().take_pending()
+    }
+}
+
+/// Marks the shared state finished however the worker thread ends.
+///
+/// The normal path releases the pending frame explicitly; this guard is for an
+/// unexpected panic outside the encode call. Dropping the pending job there
+/// still releases its image, so a dead worker cannot leak a hold.
+struct FinishOnDrop<'a, F: StoredFrame> {
+    shared: &'a Shared<F>,
+}
+
+impl<F: StoredFrame> Drop for FinishOnDrop<'_, F> {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.finished = true;
+        drop(state.take_pending());
+        drop(state);
+        self.shared.wake.notify_all();
+    }
+}
+
+/// One session's encoder, running on its own thread.
+///
+/// The handle is the host-loop side: submissions, control requests and
+/// completions. It never blocks on an encode.
+pub struct EncodeWorker<F: StoredFrame = ImportedWindow> {
+    shared: Arc<Shared<F>>,
+    completions: Receiver<EncodeCompletion>,
+    /// Taken by `stop`; `None` once joined or detached.
+    thread: Option<JoinHandle<()>>,
+}
+
+impl<F: StoredFrame + Send + Sync + 'static> EncodeWorker<F> {
+    /// Start a worker that owns `encoder` on a dedicated thread.
+    ///
+    /// The encoder is created by the host (one per session) and moved here;
+    /// nothing else may touch it afterwards. An operating-system refusal
+    /// to create the thread is returned rather than hidden, because a session
+    /// without an encode thread cannot stream.
+    ///
+    /// # Errors
+    ///
+    /// [`std::io::Error`] when the thread could not be spawned.
+    pub fn spawn<E>(encoder: E) -> std::io::Result<Self>
+    where
+        E: FrameEncoder + Send + 'static,
+    {
+        let shared = Arc::new(Shared::new());
+        let (sender, completions) = mpsc::sync_channel(COMPLETION_CAPACITY);
+        let worker_shared = Arc::clone(&shared);
+        let thread = thread::Builder::new()
+            .name("neshub-encode".to_owned())
+            .spawn(move || run(encoder, worker_shared, sender))?;
+        Ok(Self {
+            shared,
+            completions,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl<F: StoredFrame> EncodeWorker<F> {
+    /// Hand `job` to the worker.
+    ///
+    /// The job is encoded unless a newer submission replaces it first. `Some`
+    /// means the worker did not take this job: it was replaced by a newer one
+    /// already waiting (the returned job is the one that was waiting), or the
+    /// worker has stopped or been asked to stop (the returned job is `job`
+    /// itself). The caller must drop the returned job to release its image
+    /// hold, and acknowledge the frame if that is what the host's bookkeeping
+    /// expects. `None` means the job was accepted.
+    ///
+    /// A job whose image is not for its frame's `(window, seq)` is refused the
+    /// same way: encoding another picture under this frame's timestamp would
+    /// skip a reference the client needs.
+    pub fn submit(&self, job: EncodeJob<F>) -> Option<EncodeJob<F>> {
+        if job.frame.window != job.image.window() || job.frame.seq != job.image.seq() {
+            tracing::warn!(
+                window = job.frame.window,
+                seq = job.frame.seq,
+                image_window = job.image.window(),
+                image_seq = job.image.seq(),
+                "refusing an encode job whose image is for another frame"
+            );
+            return Some(job);
+        }
+        let mut state = self.shared.lock();
+        if state.stop_requested || state.finished {
+            return Some(job);
+        }
+        let replaced = state.take_pending();
+        state.queue.push_back(Command::Encode(job));
+        drop(state);
+        self.shared.wake.notify_one();
+        replaced
+    }
+
+    /// Set this session's target bitrate, in kbit/s.
+    ///
+    /// Applied in submission order relative to encodes. A request made after
+    /// the worker stopped is ignored: there is no encoder left to change.
+    pub fn set_bitrate(&self, kbps: u32) {
+        self.push(Command::SetBitrate(kbps));
+    }
+
+    /// Ask for a keyframe at this encoder's next opportunity.
+    ///
+    /// Applied in submission order relative to encodes, like
+    /// [`Self::set_bitrate`].
+    pub fn request_keyframe(&self) {
+        self.push(Command::RequestKeyframe);
+    }
+
+    fn push(&self, command: Command<F>) {
+        let mut state = self.shared.lock();
+        if state.stop_requested || state.finished {
+            return;
+        }
+        state.queue.push_back(command);
+        drop(state);
+        self.shared.wake.notify_one();
+    }
+
+    /// The next completion, if one is ready.
+    ///
+    /// # Errors
+    ///
+    /// [`TryRecvError::Empty`] when the worker has not finished a frame yet,
+    /// [`TryRecvError::Disconnected`] when the worker has ended.
+    pub fn try_completion(&self) -> Result<EncodeCompletion, TryRecvError> {
+        self.completions.try_recv()
+    }
+
+    /// Wait up to `timeout` for the next completion.
+    ///
+    /// # Errors
+    ///
+    /// [`RecvTimeoutError::Timeout`] when nothing finished in time,
+    /// [`RecvTimeoutError::Disconnected`] when the worker has ended.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<EncodeCompletion, RecvTimeoutError> {
+        self.completions.recv_timeout(timeout)
+    }
+
+    /// Ask the worker to stop, without waiting for it.
+    ///
+    /// The worker finishes the encode already in flight (if any), reports it,
+    /// releases the pending frame as [`EncodeCompletion::Released`], and ends.
+    /// A submission or control request after this is refused.
+    pub fn request_stop(&self) {
+        let mut state = self.shared.lock();
+        state.stop_requested = true;
+        drop(state);
+        self.shared.wake.notify_all();
+    }
+
+    /// Whether the worker thread has ended.
+    ///
+    /// True after a normal stop, after an encoder panic, or if the thread
+    /// outlived a caller that dropped the handle.
+    pub fn is_finished(&self) -> bool {
+        if self.shared.finished() {
+            return true;
+        }
+        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    /// Stop the worker and wait for it, returning every completion the caller
+    /// had not taken yet.
+    ///
+    /// Completions are drained while joining so that a full bounded completion
+    /// channel cannot deadlock the shutdown. The returned list holds the
+    /// in-flight frame's `Encoded`/`Failed` completion, if one was running, and
+    /// the `Released` pending frame, if one was waiting; the caller owns the
+    /// frames and their acknowledgement.
+    ///
+    /// The wait is bounded by the encode already in flight; queued frames are
+    /// never encoded, and no other work is waited for. A caller with a hard
+    /// deadline uses [`Self::request_stop`] and [`Self::is_finished`] instead
+    /// and drops a worker that misses it.
+    pub fn stop(&mut self) -> Vec<EncodeCompletion> {
+        self.request_stop();
+        let mut drained = Vec::new();
+        if let Some(thread) = self.thread.take() {
+            loop {
+                match self.completions.recv() {
+                    Ok(completion) => drained.push(completion),
+                    // The worker ended and dropped its sender.
+                    Err(_) => break,
+                }
+            }
+            if thread.join().is_err() {
+                tracing::error!("an encode worker's thread panicked outside the encode call");
+            }
+        }
+        drained
+    }
+}
+
+impl<F: StoredFrame> Drop for EncodeWorker<F> {
+    fn drop(&mut self) {
+        // Signal and detach rather than join: destroying a session must not
+        // wait for a GPU encode that has not returned. The worker exits on its
+        // own, and dropping the receiver makes a completion it cannot deliver
+        // fail immediately instead of blocking it.
+        self.request_stop();
+    }
+}
+
+/// The worker thread: apply commands until stopped or an encoder panics.
+fn run<F, E>(mut encoder: E, shared: Arc<Shared<F>>, completions: SyncSender<EncodeCompletion>)
+where
+    F: StoredFrame + Send + Sync + 'static,
+    E: FrameEncoder,
+{
+    let _finish = FinishOnDrop { shared: &shared };
+    loop {
+        let Some(command) = shared.next_command() else {
+            break;
+        };
+        // Stop may have been requested after the command was taken but before
+        // it ran: no frame is encoded once the flag is set, and a control
+        // request has no encoder worth changing.
+        if shared.stop_requested() {
+            if let Command::Encode(job) = command {
+                let _ = completions.send(EncodeCompletion::Released { frame: job.frame });
+            }
+            break;
+        }
+        match command {
+            Command::Encode(job) => {
+                let EncodeJob { frame, image } = job;
+                // The encoder looks the picture up itself, by the frame's
+                // `(window, seq)`. This handle is the session's hold on it and
+                // stays alive across the whole call, including the GPU wait
+                // inside it, so the store can drop its own entry without
+                // freeing pixels being read. Dropping it here is this
+                // session's release of the frame.
+                let result = catch_unwind(AssertUnwindSafe(|| encoder.encode(&frame)));
+                drop(image);
+                let panicked = result.is_err();
+                let completion = match result {
+                    Ok(Ok(encoded)) => EncodeCompletion::Encoded { frame, encoded },
+                    Ok(Err(error)) => EncodeCompletion::Failed { frame, error },
+                    Err(payload) => EncodeCompletion::Failed {
+                        frame,
+                        error: EncodeError::Failed {
+                            reason: format!(
+                                "encoder panicked: {}",
+                                panic_message(payload.as_ref())
+                            ),
+                        },
+                    },
+                };
+                if completions.send(completion).is_err() {
+                    return;
+                }
+                if panicked {
+                    break;
+                }
+            }
+            Command::SetBitrate(kbps) => {
+                if let Err(error) = encoder.set_bitrate_kbps(kbps) {
+                    // Nothing to report against a frame: the session's next
+                    // encode reports its own failure, and the host retires the
+                    // session with the existing encoder-error path.
+                    tracing::warn!(%error, kbps, "encoder refused a bitrate change");
+                }
+            }
+            Command::RequestKeyframe => {
+                if let Err(error) = encoder.request_keyframe() {
+                    tracing::warn!(%error, "encoder refused a keyframe request");
+                }
+            }
+        }
+    }
+    // A frame still waiting when the worker ends is never encoded: hand it
+    // back so the host releases its reader and acknowledges the buffer.
+    if let Some(job) = shared.take_pending() {
+        let _ = completions.send(EncodeCompletion::Released { frame: job.frame });
+    }
+}
+
+/// The text a panic payload carries, for the one `Failed` completion.
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    use nesprotocol::v4::ids::WindowId;
+    use pf_ash::vk;
+
+    const WINDOW: WindowId = 7;
+    /// Long enough for any scheduled thread to make progress, short enough
+    /// that a broken worker fails the suite rather than hanging it.
+    const WAIT: Duration = Duration::from_secs(5);
+
+    struct TestFrame {
+        window: WindowId,
+        seq: u32,
+        alive: Arc<AtomicBool>,
+    }
+
+    impl Drop for TestFrame {
+        fn drop(&mut self) {
+            self.alive.store(false, Ordering::SeqCst);
+        }
+    }
+
+    impl StoredFrame for TestFrame {
+        fn window(&self) -> WindowId {
+            self.window
+        }
+
+        fn seq(&self) -> u32 {
+            self.seq
+        }
+
+        fn width(&self) -> u32 {
+            1920
+        }
+
+        fn height(&self) -> u32 {
+            1080
+        }
+
+        fn format(&self) -> vk::Format {
+            vk::Format::B8G8R8A8_UNORM
+        }
+    }
+
+    /// What the stub encoder was asked to do, in order.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Call {
+        Encode(u32),
+        Bitrate(u32),
+        Keyframe,
+    }
+
+    /// The stub's state, shared with the test that drives it.
+    ///
+    /// One mutex and condvar serve both directions: the encoder records calls
+    /// and can block inside `encode` until the test releases it, while the test
+    /// waits for a call to appear.
+    struct StubState {
+        calls: Vec<Call>,
+        /// The sequence whose encode waits for its release.
+        block: Option<u32>,
+        /// The sequence whose blocked encode may now return.
+        released: Option<u32>,
+        /// The sequence whose encode returns an error.
+        fail: Option<u32>,
+        /// The sequence whose encode panics.
+        panic: Option<u32>,
+    }
+
+    struct Stub {
+        state: Arc<(Mutex<StubState>, Condvar)>,
+    }
+
+    impl Stub {
+        fn new() -> Self {
+            Self {
+                state: Arc::new((
+                    Mutex::new(StubState {
+                        calls: Vec::new(),
+                        block: None,
+                        released: None,
+                        fail: None,
+                        panic: None,
+                    }),
+                    Condvar::new(),
+                )),
+            }
+        }
+
+        fn blocking(seq: u32) -> Self {
+            let stub = Self::new();
+            stub.state.0.lock().expect("unpoisoned").block = Some(seq);
+            stub
+        }
+
+        fn failing(seq: u32) -> Self {
+            let stub = Self::new();
+            stub.state.0.lock().expect("unpoisoned").fail = Some(seq);
+            stub
+        }
+
+        fn panicking(seq: u32) -> Self {
+            let stub = Self::new();
+            stub.state.0.lock().expect("unpoisoned").panic = Some(seq);
+            stub
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            self.state.0.lock().expect("unpoisoned").calls.clone()
+        }
+
+        /// Wait until `call` has been made. The condvar is notified on every
+        /// recorded call, so this never polls.
+        fn wait_for(&self, call: Call) {
+            let (lock, wake) = &*self.state;
+            let mut state = lock.lock().expect("unpoisoned");
+            while !state.calls.contains(&call) {
+                state = wake.wait(state).expect("unpoisoned");
+            }
+        }
+
+        /// Let the blocked `encode` for `seq` return.
+        fn release(&self, seq: u32) {
+            let (lock, wake) = &*self.state;
+            lock.lock().expect("unpoisoned").released = Some(seq);
+            wake.notify_all();
+        }
+    }
+
+    impl Clone for Stub {
+        fn clone(&self) -> Self {
+            Self {
+                state: Arc::clone(&self.state),
+            }
+        }
+    }
+
+    impl FrameEncoder for Stub {
+        fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError> {
+            let (lock, wake) = &*self.state;
+            let mut state = lock.lock().expect("unpoisoned");
+            state.calls.push(Call::Encode(frame.seq));
+            wake.notify_all();
+            while state.block == Some(frame.seq) && state.released != Some(frame.seq) {
+                state = wake.wait(state).expect("unpoisoned");
+            }
+            if state.panic == Some(frame.seq) {
+                drop(state);
+                panic!("stub encoder refused frame {}", frame.seq);
+            }
+            if state.fail == Some(frame.seq) {
+                drop(state);
+                return Err(EncodeError::Failed {
+                    reason: format!("stub failed frame {}", frame.seq),
+                });
+            }
+            drop(state);
+            Ok(vec![EncodedFrame {
+                data: vec![vec![frame.seq as u8]],
+                keyframe: true,
+            }])
+        }
+
+        fn request_keyframe(&mut self) -> Result<(), EncodeError> {
+            let (lock, wake) = &*self.state;
+            let mut state = lock.lock().expect("unpoisoned");
+            state.calls.push(Call::Keyframe);
+            wake.notify_all();
+            Ok(())
+        }
+
+        fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), EncodeError> {
+            let (lock, wake) = &*self.state;
+            let mut state = lock.lock().expect("unpoisoned");
+            state.calls.push(Call::Bitrate(kbps));
+            wake.notify_all();
+            Ok(())
+        }
+    }
+
+    fn captured(seq: u32) -> CapturedFrame {
+        CapturedFrame {
+            window: WINDOW,
+            seq,
+            width: 1920,
+            height: 1080,
+            sent_us: 1_000_000 + u64::from(seq),
+            bytes: Vec::new(),
+        }
+    }
+
+    /// A frame and the flag that says whether its image is still alive.
+    fn frame(seq: u32) -> (Arc<TestFrame>, Arc<AtomicBool>) {
+        let alive = Arc::new(AtomicBool::new(true));
+        (
+            Arc::new(TestFrame {
+                window: WINDOW,
+                seq,
+                alive: Arc::clone(&alive),
+            }),
+            alive,
+        )
+    }
+
+    fn job(seq: u32) -> (EncodeJob<TestFrame>, Arc<AtomicBool>) {
+        let (image, alive) = frame(seq);
+        (EncodeJob::new(captured(seq), image), alive)
+    }
+
+    fn worker(stub: &Stub) -> EncodeWorker<TestFrame> {
+        EncodeWorker::spawn(stub.clone()).expect("the worker thread starts")
+    }
+
+    fn completion(worker: &EncodeWorker<TestFrame>) -> EncodeCompletion {
+        worker
+            .recv_timeout(WAIT)
+            .expect("a completion arrives before the deadline")
+    }
+
+    /// A frame being encoded is held; the next submission waits; the one after
+    /// replaces it; and the worker only ever runs one encode.
+    #[test]
+    fn one_encode_in_flight_and_the_newest_pending_replaces_the_older() {
+        let stub = Stub::blocking(1);
+        let worker = worker(&stub);
+
+        let (first, first_alive) = job(1);
+        assert!(worker.submit(first).is_none(), "the first job is accepted");
+        stub.wait_for(Call::Encode(1));
+        assert!(
+            first_alive.load(Ordering::SeqCst),
+            "the in-flight frame's image is held by the encoder"
+        );
+
+        let (second, second_alive) = job(2);
+        assert!(worker.submit(second).is_none(), "nothing was pending yet");
+        let (third, third_alive) = job(3);
+        let replaced = worker
+            .submit(third)
+            .expect("the newer submission replaces the pending frame");
+        assert_eq!(replaced.frame.seq, 2, "the pending frame came back");
+        assert_eq!(
+            stub.calls(),
+            vec![Call::Encode(1)],
+            "only the first frame has been encoded; a second never started"
+        );
+
+        drop(replaced);
+        assert!(
+            !second_alive.load(Ordering::SeqCst),
+            "dropping the replaced job releases its image"
+        );
+
+        stub.release(1);
+        let EncodeCompletion::Encoded { frame: encoded, .. } = completion(&worker) else {
+            panic!("the first frame encodes");
+        };
+        assert_eq!(encoded.seq, 1);
+        assert!(
+            !first_alive.load(Ordering::SeqCst),
+            "the encoder released the image when it finished"
+        );
+
+        let EncodeCompletion::Encoded { frame: latest, .. } = completion(&worker) else {
+            panic!("the newest pending frame encodes");
+        };
+        assert_eq!(latest.seq, 3, "the newest submission is the one encoded");
+        assert!(
+            !third_alive.load(Ordering::SeqCst),
+            "the encoded frame's image is released"
+        );
+        assert_eq!(
+            stub.calls(),
+            vec![Call::Encode(1), Call::Encode(3)],
+            "the replaced frame was never encoded"
+        );
+        drop(worker);
+    }
+
+    /// Control requests and frames are applied in the order they were
+    /// submitted, and a replacement takes the position of the newer
+    /// submission.
+    #[test]
+    fn bitrate_and_keyframe_requests_run_in_order_with_encodes() {
+        let stub = Stub::blocking(1);
+        let worker = worker(&stub);
+
+        let (first, _) = job(1);
+        assert!(worker.submit(first).is_none());
+        stub.wait_for(Call::Encode(1));
+
+        // Submitted while frame 1 is in flight: frame 2 waits, the bitrate and
+        // keyframe follow it, and frame 3 replaces frame 2 at the newer
+        // position, so the bitrate is applied before frame 3.
+        let (second, second_alive) = job(2);
+        assert!(worker.submit(second).is_none());
+        worker.set_bitrate(250);
+        worker.request_keyframe();
+        let (third, _) = job(3);
+        let replaced = worker.submit(third).expect("frame 3 replaces frame 2");
+        assert_eq!(replaced.frame.seq, 2);
+        drop(replaced);
+        assert!(!second_alive.load(Ordering::SeqCst));
+
+        stub.release(1);
+        let EncodeCompletion::Encoded { frame: one, .. } = completion(&worker) else {
+            panic!("frame 1 encodes");
+        };
+        assert_eq!(one.seq, 1);
+        let EncodeCompletion::Encoded { frame: three, .. } = completion(&worker) else {
+            panic!("frame 3 encodes");
+        };
+        assert_eq!(three.seq, 3);
+        assert_eq!(
+            stub.calls(),
+            vec![
+                Call::Encode(1),
+                Call::Bitrate(250),
+                Call::Keyframe,
+                Call::Encode(3),
+            ],
+            "commands are applied in submission order, between encodes"
+        );
+        drop(worker);
+    }
+
+    /// An encoder refusal is reported for its frame and the worker keeps
+    /// serving the session.
+    #[test]
+    fn a_failed_encode_reports_its_frame_and_the_worker_continues() {
+        let stub = Stub::failing(2);
+        let worker = worker(&stub);
+
+        // Each frame finishes before the next is submitted, so the test is
+        // about the failure report, not about a replacement race.
+        let (first, _) = job(1);
+        assert!(worker.submit(first).is_none());
+        let first = completion(&worker);
+        assert!(matches!(first, EncodeCompletion::Encoded { frame, .. } if frame.seq == 1));
+
+        let (second, _) = job(2);
+        assert!(worker.submit(second).is_none());
+        match completion(&worker) {
+            EncodeCompletion::Failed { frame, error } => {
+                assert_eq!(frame.seq, 2, "the failure names the frame it was for");
+                assert_eq!(
+                    error,
+                    EncodeError::Failed {
+                        reason: "stub failed frame 2".to_owned()
+                    }
+                );
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+
+        let (third, _) = job(3);
+        assert!(worker.submit(third).is_none());
+        let third = completion(&worker);
+        assert!(
+            matches!(third, EncodeCompletion::Encoded { frame, .. } if frame.seq == 3),
+            "a refusal does not retire the worker"
+        );
+        assert!(
+            matches!(
+                worker.try_completion(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "the worker has no further completion ready"
+        );
+        drop(worker);
+    }
+
+    /// A panic is one failure for that frame; the worker then ends, releasing
+    /// the frame that was waiting behind it.
+    #[test]
+    fn a_panicking_encoder_reports_failure_and_stops_the_worker() {
+        let stub = Stub::panicking(2);
+        // Frame 1 is held so frames 2 (panics) and 3 (waits) are both handed
+        // over before either is taken.
+        stub.state.0.lock().expect("unpoisoned").block = Some(1);
+        let mut worker = worker(&stub);
+
+        let (first, _) = job(1);
+        assert!(worker.submit(first).is_none());
+        stub.wait_for(Call::Encode(1));
+        // Frame 2 is next and is gated inside its encode, so frame 3 can be
+        // submitted while frame 2 runs and is guaranteed to be pending when
+        // the panic happens.
+        stub.state.0.lock().expect("unpoisoned").block = Some(2);
+        let (second, _) = job(2);
+        assert!(worker.submit(second).is_none());
+        stub.release(1);
+        stub.wait_for(Call::Encode(2));
+        let (third, third_alive) = job(3);
+        assert!(worker.submit(third).is_none());
+        stub.release(2);
+
+        let EncodeCompletion::Encoded { frame: one, .. } = completion(&worker) else {
+            panic!("frame 1 encodes");
+        };
+        assert_eq!(one.seq, 1);
+        let failed = completion(&worker);
+        match failed {
+            EncodeCompletion::Failed { frame, error } => {
+                assert_eq!(frame.seq, 2);
+                assert!(
+                    matches!(&error, EncodeError::Failed { reason } if reason.contains("panicked")),
+                    "the panic is reported as an encoder failure: {error:?}"
+                );
+            }
+            other => panic!("expected a panic report, got {other:?}"),
+        }
+        let released = completion(&worker);
+        match released {
+            EncodeCompletion::Released { frame } => assert_eq!(frame.seq, 3),
+            other => panic!("expected the pending frame to be released, got {other:?}"),
+        }
+        assert!(
+            !third_alive.load(Ordering::SeqCst),
+            "the released pending frame's image is freed"
+        );
+
+        let deadline = Instant::now() + WAIT;
+        while !worker.is_finished() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(worker.is_finished(), "a panicking encoder ends the worker");
+
+        let (fourth, fourth_alive) = job(4);
+        let refused = worker
+            .submit(fourth)
+            .expect("a finished worker refuses a frame instead of queueing it forever");
+        assert!(
+            fourth_alive.load(Ordering::SeqCst),
+            "the refused frame is handed back still held, for ack"
+        );
+        drop(refused);
+        assert_eq!(
+            stub.calls(),
+            vec![Call::Encode(1), Call::Encode(2)],
+            "no frame is encoded after the panic"
+        );
+        assert!(
+            worker.stop().is_empty(),
+            "there is nothing left to drain or join"
+        );
+    }
+
+    /// Stopping releases the waiting frame and never encodes it; a frame
+    /// submitted afterwards comes straight back.
+    #[test]
+    fn stop_releases_pending_and_no_frame_is_encoded_afterwards() {
+        let stub = Stub::blocking(1);
+        let mut worker = worker(&stub);
+
+        let (first, _) = job(1);
+        assert!(worker.submit(first).is_none());
+        stub.wait_for(Call::Encode(1));
+        let (second, second_alive) = job(2);
+        assert!(worker.submit(second).is_none());
+        assert!(
+            second_alive.load(Ordering::SeqCst),
+            "the pending frame is held while the first encodes"
+        );
+
+        // Stop is requested while frame 1 is in flight, so the deterministic
+        // question is whether frame 2 is ever encoded after the flag is set.
+        worker.request_stop();
+        stub.release(1);
+
+        let drained = worker.stop();
+        assert!(
+            !second_alive.load(Ordering::SeqCst),
+            "stop released the pending frame's image"
+        );
+        assert_eq!(
+            drained,
+            vec![
+                EncodeCompletion::Encoded {
+                    frame: captured(1),
+                    encoded: vec![EncodedFrame {
+                        data: vec![vec![1]],
+                        keyframe: true,
+                    }],
+                },
+                EncodeCompletion::Released { frame: captured(2) },
+            ],
+            "the in-flight frame is reported, then the pending frame is released"
+        );
+        assert_eq!(
+            stub.calls(),
+            vec![Call::Encode(1)],
+            "the pending frame was never encoded"
+        );
+
+        let (third, third_alive) = job(3);
+        let refused = worker
+            .submit(third)
+            .expect("a stopped worker refuses further frames");
+        assert!(third_alive.load(Ordering::SeqCst));
+        drop(refused);
+        assert!(worker.is_finished());
+    }
+
+    /// A job whose image is for another sequence is refused rather than
+    /// encoded under this frame's timestamp.
+    #[test]
+    fn a_job_whose_image_is_for_another_frame_is_refused() {
+        let stub = Stub::new();
+        let mut worker = worker(&stub);
+
+        let (image, _) = frame(2);
+        let refused = worker
+            .submit(EncodeJob::new(captured(1), image))
+            .expect("the mismatched job is refused");
+        assert_eq!(refused.frame.seq, 1);
+        assert_eq!(refused.image.seq(), 2);
+        assert!(stub.calls().is_empty(), "nothing was encoded");
+
+        let drained = worker.stop();
+        assert!(drained.is_empty());
+    }
+
+    /// The production encoder is movable to its worker thread; if it stopped
+    /// being `Send`, Task 4 could not spawn the worker at all.
+    #[test]
+    fn the_pixelforge_encoder_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<super::super::pixelforge_encoder::PixelforgeEncoder>();
+    }
+
+    /// A blocked-forever worker must not make `stop` hold a lock a later
+    /// submission needs.
+    #[test]
+    fn submitting_while_an_encode_runs_does_not_block() {
+        let stub = Stub::blocking(1);
+        let worker = worker(&stub);
+        let (first, _) = job(1);
+        assert!(worker.submit(first).is_none());
+        stub.wait_for(Call::Encode(1));
+
+        let started = Instant::now();
+        let (second, _) = job(2);
+        assert!(worker.submit(second).is_none());
+        worker.set_bitrate(100);
+        worker.request_keyframe();
+        assert!(
+            started.elapsed() < WAIT,
+            "submit and control requests never wait for the encode"
+        );
+
+        stub.release(1);
+        let _ = completion(&worker);
+        let _ = completion(&worker);
+        drop(worker);
+    }
+}

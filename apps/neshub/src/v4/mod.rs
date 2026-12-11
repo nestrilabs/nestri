@@ -11,6 +11,7 @@ pub mod capture_loop;
 pub mod compositor_import;
 #[cfg(test)]
 mod e2e_tests;
+pub mod encode_worker;
 pub mod encoded;
 pub mod frame_store;
 pub mod host;
