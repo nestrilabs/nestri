@@ -1,6 +1,6 @@
 # v4 async encode acceptance
 
-Date: 2026-12-11 UTC. Worktree `v4-core`, commit `f7579b0` plus this record.
+Date: 2026-12-11 UTC. Worktree `v4-core`, commit `680b9c6` plus this record.
 
 ## Scope accepted
 
@@ -14,8 +14,8 @@ only when its last reader releases it. The layer path remains encoded by
 
 ## Build and suites
 
-- `cargo test --workspace`: **1701 passed, 0 failed, 29 ignored**
-  (`/tmp/async-workspace-final.log`).
+- `cargo test --workspace`: **1705 passed, 0 failed, 29 ignored**
+  (`/tmp/async-workspace-final2.log`).
 - `cargo check --workspace --all-targets`: exit 0.
 - `cargo fmt` clean on the touched crates; the only workspace drift is the
   pre-existing `apps/nesinit/src/services.rs`.
