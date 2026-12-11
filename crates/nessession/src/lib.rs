@@ -6,9 +6,11 @@
 
 pub mod encoder;
 pub mod session;
+pub mod worker;
 
 pub use encoder::{
     CaptureFormat, CapturedFrame, EncodeError, EncodedFrame, EncodedSlot, EncoderFactory,
     FrameEncoder,
 };
 pub use session::{HostError, HostInput, HostOutput, HostSession, SessionInfo, WindowCatalog};
+pub use worker::{EncodeWorkerFactory, EncodeWorkerHandle, WorkerResult, WorkerSubmit};

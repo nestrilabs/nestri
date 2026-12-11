@@ -61,10 +61,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use nessession::{CapturedFrame, EncodeError, EncodedFrame, FrameEncoder};
+use nesprotocol::v4::ids::WindowId;
+use nessession::{
+    CapturedFrame, EncodeError, EncodeWorkerFactory, EncodeWorkerHandle, EncodedFrame,
+    FrameEncoder, WorkerResult, WorkerSubmit,
+};
 
 use super::compositor_import::ImportedWindow;
-use super::frame_store::StoredFrame;
+use super::frame_store::{CompositorFrameStore, StoredFrame};
 
 /// How many completions may wait for the host before the worker blocks.
 ///
@@ -445,6 +449,119 @@ impl<F: StoredFrame> Drop for EncodeWorker<F> {
         // own, and dropping the receiver makes a completion it cannot deliver
         // fail immediately instead of blocking it.
         self.request_stop();
+    }
+}
+
+/// One session's worker as `nessession` sees it: a handle plus this host's
+/// frame store.
+///
+/// [`EncodeWorker::submit`] needs a hold on the imported image of the frame it
+/// is given, and the host loop already imported that image into the store. The
+/// dispatch looks it up by the frame's `(window, seq)` at submission time and
+/// hands the `Arc` to the worker, which keeps it across the encode. When the
+/// image is already gone the frame is refused rather than encoded from the
+/// wrong picture.
+pub struct WorkerDispatch<F: StoredFrame = ImportedWindow> {
+    worker: EncodeWorker<F>,
+    store: Arc<CompositorFrameStore<F>>,
+}
+
+impl<F: StoredFrame> WorkerDispatch<F> {
+    /// Wrap `worker` so it holds frames from `store`.
+    pub fn new(worker: EncodeWorker<F>, store: Arc<CompositorFrameStore<F>>) -> Self {
+        Self { worker, store }
+    }
+}
+
+impl<F: StoredFrame + Send + Sync + 'static> EncodeWorkerHandle for WorkerDispatch<F> {
+    fn submit(&self, frame: CapturedFrame) -> WorkerSubmit {
+        let Some(image) = self.store.get_matching(frame.window, frame.seq) else {
+            tracing::debug!(
+                window = frame.window,
+                seq = frame.seq,
+                "refusing a frame the store no longer holds"
+            );
+            return WorkerSubmit::Refused(frame);
+        };
+        match self.worker.submit(EncodeJob::new(frame, image)) {
+            None => WorkerSubmit::Queued,
+            Some(replaced) => WorkerSubmit::Replaced(replaced.frame),
+        }
+    }
+
+    fn try_result(&self) -> Option<WorkerResult> {
+        match self.worker.try_completion() {
+            Ok(completion) => Some(worker_result(completion)),
+            // Empty is not ready; Disconnected is a worker that has ended.
+            // Either way there is nothing to take now.
+            Err(_) => None,
+        }
+    }
+
+    fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError> {
+        if self.worker.is_finished() {
+            return Err(EncodeError::Failed {
+                reason: "the encode worker has stopped".to_owned(),
+            });
+        }
+        self.worker.set_bitrate(kbps);
+        Ok(())
+    }
+
+    fn request_keyframe(&self) -> Result<(), EncodeError> {
+        if self.worker.is_finished() {
+            return Err(EncodeError::Failed {
+                reason: "the encode worker has stopped".to_owned(),
+            });
+        }
+        self.worker.request_keyframe();
+        Ok(())
+    }
+
+    fn shutdown(&mut self) -> Vec<WorkerResult> {
+        self.worker.stop().into_iter().map(worker_result).collect()
+    }
+}
+
+/// The session-layer completion for one worker completion.
+fn worker_result(completion: EncodeCompletion) -> WorkerResult {
+    match completion {
+        EncodeCompletion::Encoded { frame, encoded } => WorkerResult::Encoded { frame, encoded },
+        EncodeCompletion::Failed { frame, error } => WorkerResult::Failed { frame, error },
+        EncodeCompletion::Released { frame } => WorkerResult::Released { frame },
+    }
+}
+
+/// Creates workers that read one compositor host's frame store.
+///
+/// A compositor host installs one of these with
+/// `HostSession::enable_async_encode`; each session's encoder then runs on its
+/// own thread and the store's imported images are held for exactly as long as
+/// an encode reads them.
+pub struct WorkerDispatchFactory<F: StoredFrame = ImportedWindow> {
+    store: Arc<CompositorFrameStore<F>>,
+}
+
+impl<F: StoredFrame> WorkerDispatchFactory<F> {
+    /// A factory whose workers read `store`.
+    pub fn new(store: Arc<CompositorFrameStore<F>>) -> Self {
+        Self { store }
+    }
+}
+
+impl<F: StoredFrame + Send + Sync + 'static> EncodeWorkerFactory for WorkerDispatchFactory<F> {
+    fn create(
+        &mut self,
+        encoder: Box<dyn FrameEncoder>,
+        window: WindowId,
+    ) -> Result<Box<dyn EncodeWorkerHandle>, EncodeError> {
+        let worker = EncodeWorker::spawn(encoder).map_err(|error| EncodeError::Failed {
+            reason: format!("could not start the encode worker for window {window}: {error}"),
+        })?;
+        Ok(Box::new(WorkerDispatch::new(
+            worker,
+            Arc::clone(&self.store),
+        )))
     }
 }
 
@@ -1197,5 +1314,130 @@ mod tests {
         let _ = completion(&worker);
         let _ = completion(&worker);
         drop(worker);
+    }
+
+    fn wait_for_dispatch(dispatch: &dyn EncodeWorkerHandle) -> WorkerResult {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(result) = dispatch.try_result() {
+                return result;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "a dispatch result arrives before the deadline"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// The session-layer handle holds the imported image for the encode and
+    /// returns the worker's packets, exactly what `HostSession` consumes.
+    #[test]
+    fn the_dispatch_hands_the_stored_image_to_the_worker() {
+        let store: Arc<CompositorFrameStore<TestFrame>> = Arc::new(CompositorFrameStore::new());
+        let (image, alive) = frame(1);
+        store.insert(Arc::clone(&image));
+        drop(image);
+        let mut dispatch = WorkerDispatch::new(worker(&Stub::new()), Arc::clone(&store));
+
+        assert_eq!(
+            dispatch.submit(captured(1)),
+            WorkerSubmit::Queued,
+            "a stored frame is handed to the worker"
+        );
+        let result = wait_for_dispatch(&dispatch);
+        match result {
+            WorkerResult::Encoded { frame, encoded } => {
+                assert_eq!(frame.seq, 1);
+                assert_eq!(encoded[0].data, vec![vec![1u8]]);
+            }
+            other => panic!("expected an encode, got {other:?}"),
+        }
+        assert!(
+            alive.load(Ordering::SeqCst),
+            "the store's own handle still keeps the image"
+        );
+        drop(store.release(WINDOW, 1));
+        assert!(
+            !alive.load(Ordering::SeqCst),
+            "with the worker done and the store entry gone, the image is freed"
+        );
+        assert!(dispatch.shutdown().is_empty());
+    }
+
+    /// A frame whose image is no longer stored is refused, so the host
+    /// acknowledges it instead of encoding another picture.
+    #[test]
+    fn a_frame_without_a_stored_image_is_refused() {
+        let store: Arc<CompositorFrameStore<TestFrame>> = Arc::new(CompositorFrameStore::new());
+        let mut dispatch = WorkerDispatch::new(worker(&Stub::new()), store);
+
+        assert_eq!(
+            dispatch.submit(captured(1)),
+            WorkerSubmit::Refused(captured(1)),
+            "no stored image means no encode"
+        );
+        assert!(dispatch.try_result().is_none(), "nothing was encoded");
+        assert!(dispatch.shutdown().is_empty());
+    }
+
+    /// Stopping a dispatch drains the in-flight result and releases the frame
+    /// that was still waiting, so a session close loses nothing.
+    #[test]
+    fn shutdown_returns_the_frames_the_worker_still_held() {
+        let stub = Stub::blocking(1);
+        let store: Arc<CompositorFrameStore<TestFrame>> = Arc::new(CompositorFrameStore::new());
+        let (first, first_alive) = frame(1);
+        let (second, second_alive) = frame(2);
+        store.insert(Arc::clone(&first));
+        store.insert(Arc::clone(&second));
+        drop((first, second));
+        let mut dispatch = WorkerDispatch::new(worker(&stub), Arc::clone(&store));
+
+        assert_eq!(dispatch.submit(captured(1)), WorkerSubmit::Queued);
+        stub.wait_for(Call::Encode(1));
+        assert_eq!(dispatch.submit(captured(2)), WorkerSubmit::Queued);
+        stub.release(1);
+
+        let drained = dispatch.shutdown();
+        assert_eq!(
+            drained,
+            vec![
+                WorkerResult::Encoded {
+                    frame: captured(1),
+                    encoded: vec![EncodedFrame {
+                        data: vec![vec![1]],
+                        keyframe: true,
+                    }],
+                },
+                WorkerResult::Released { frame: captured(2) },
+            ],
+            "the in-flight frame is reported, then the waiting frame is released"
+        );
+
+        drop(store.release(WINDOW, 1));
+        drop(store.release(WINDOW, 2));
+        assert!(!first_alive.load(Ordering::SeqCst));
+        assert!(
+            !second_alive.load(Ordering::SeqCst),
+            "the replaced frame's image is freed with its release"
+        );
+    }
+
+    /// The factory is what a compositor host installs; the handle it returns
+    /// is driven exactly like a directly built dispatch.
+    #[test]
+    fn the_dispatch_factory_starts_a_worker_the_host_can_drive() {
+        let store: Arc<CompositorFrameStore<TestFrame>> = Arc::new(CompositorFrameStore::new());
+        store.insert(frame(1).0);
+        let mut factory = WorkerDispatchFactory::new(Arc::clone(&store));
+        let mut dispatch: Box<dyn EncodeWorkerHandle> = factory
+            .create(Box::new(Stub::new()), WINDOW)
+            .expect("the factory starts a worker");
+
+        assert_eq!(dispatch.submit(captured(1)), WorkerSubmit::Queued);
+        let result = wait_for_dispatch(dispatch.as_ref());
+        assert!(matches!(result, WorkerResult::Encoded { frame, .. } if frame.seq == 1));
+        assert!(dispatch.shutdown().is_empty());
     }
 }

@@ -466,6 +466,9 @@ impl Loopback {
                 HostOutput::Video { .. } | HostOutput::Audio { .. } => {
                     panic!("media was produced on a control-only step")
                 }
+                HostOutput::EncodeQueued { .. } | HostOutput::EncodeReleased { .. } => {
+                    panic!("encode bookkeeping is not a wire output")
+                }
             }
         }
         by_client
@@ -499,6 +502,9 @@ impl Loopback {
                 }
                 HostOutput::Control { .. } | HostOutput::Audio { .. } => {
                     panic!("only video datagrams are expected on the media step")
+                }
+                HostOutput::EncodeQueued { .. } | HostOutput::EncodeReleased { .. } => {
+                    panic!("encode bookkeeping is not a media datagram")
                 }
             }
         }

@@ -3352,6 +3352,10 @@ fn encode_output(output: HostOutput) -> Option<V4Output> {
         }
         HostOutput::Video { client, datagram } => Some(V4Output::Video { client, datagram }),
         HostOutput::Audio { client, datagram } => Some(V4Output::Audio { client, datagram }),
+        // Encode bookkeeping is not a wire message: the compositor host uses
+        // it to acknowledge its buffers. A host that has not enabled async
+        // encode never produces these; Task 4B wires the accounting here.
+        HostOutput::EncodeQueued { .. } | HostOutput::EncodeReleased { .. } => None,
     }
 }
 

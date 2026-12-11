@@ -25,6 +25,7 @@ use crate::encoder::{
     CaptureFormat, CapturedFrame, EncodeError, EncodedFrame, EncodedSlot, EncoderFactory,
     FrameEncoder,
 };
+use crate::worker::{EncodeWorkerFactory, EncodeWorkerHandle, WorkerResult, WorkerSubmit};
 
 /// Why the host refused one client's request.
 ///
@@ -254,7 +255,7 @@ struct ClientSession {
     stream_id: StreamId,
     profile: ClientProfile,
     bitrate_kbps: u32,
-    encoder: Box<dyn FrameEncoder>,
+    encoder: SessionEncoder,
     /// The next `frame_seq` this session puts on the wire.
     ///
     /// Per session, not per capture: one capture may yield several encoded
@@ -296,6 +297,90 @@ struct ClientSession {
     /// Repair packet bytes emitted since the last accepted report, charged
     /// against the same window's 25% allowance.
     window_repair_bytes: u64,
+    /// The frame this session is re-encoding after an encoder replacement.
+    ///
+    /// The direct path replaces a failed encoder and retries the same frame
+    /// once; a second failure retires the session. An async session cannot
+    /// re-run the encode on the host loop, so it resubmits the frame to the
+    /// replacement worker and remembers the sequence. The next failure of that
+    /// same frame is the retry failing and retires the session instead of
+    /// replacing the encoder again.
+    retrying: Option<u32>,
+}
+
+/// What runs a session's encoder.
+///
+/// A layer session owns its encoder directly, exactly as before: the host
+/// loop calls it and packetises what it returns. A compositor session can
+/// instead hand frames to a worker and collect results later; packetisation
+/// and FEC stay here in either case.
+enum SessionEncoder {
+    /// The concrete encoder, called on the host loop.
+    Direct(Box<dyn FrameEncoder>),
+    /// The session's encode worker, submitted to and drained from the host
+    /// loop. The worker owns the encoder.
+    Worker(Box<dyn EncodeWorkerHandle>),
+}
+
+impl SessionEncoder {
+    /// Whether this session's encodes run on a worker.
+    fn is_worker(&self) -> bool {
+        matches!(self, Self::Worker(_))
+    }
+
+    /// Encode on the host loop. Only a direct session may be encoded this way;
+    /// a worker session's frame must go through [`Self::submit`].
+    fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError> {
+        match self {
+            Self::Direct(encoder) => encoder.encode(frame),
+            Self::Worker(_) => Err(EncodeError::Failed {
+                reason: "an encode-worker session was encoded on the host loop".to_owned(),
+            }),
+        }
+    }
+
+    /// Hand one frame to a worker. A direct session has no worker to take it.
+    fn submit(&self, frame: CapturedFrame) -> WorkerSubmit {
+        match self {
+            Self::Worker(worker) => worker.submit(frame),
+            Self::Direct(_) => WorkerSubmit::Refused(frame),
+        }
+    }
+
+    /// The next worker completion, if the session runs asynchronously.
+    fn try_result(&self) -> Option<WorkerResult> {
+        match self {
+            Self::Worker(worker) => worker.try_result(),
+            Self::Direct(_) => None,
+        }
+    }
+
+    fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), EncodeError> {
+        match self {
+            Self::Direct(encoder) => encoder.set_bitrate_kbps(kbps),
+            Self::Worker(worker) => worker.set_bitrate_kbps(kbps),
+        }
+    }
+
+    fn request_keyframe(&mut self) -> Result<(), EncodeError> {
+        match self {
+            Self::Direct(encoder) => encoder.request_keyframe(),
+            Self::Worker(worker) => worker.request_keyframe(),
+        }
+    }
+
+    /// Stop and drop the encoder, returning every frame it still held.
+    ///
+    /// A direct encoder holds no frame, so it yields nothing. A worker is
+    /// stopped and joined here: every completion it had not delivered names a
+    /// frame the session no longer reads, which the caller must release and
+    /// acknowledge.
+    fn take_releases(&mut self) -> Vec<WorkerResult> {
+        match self {
+            Self::Direct(_) => Vec::new(),
+            Self::Worker(worker) => worker.shutdown(),
+        }
+    }
 }
 
 impl ClientSession {
@@ -471,6 +556,34 @@ pub enum HostOutput {
         /// The complete media datagram, header included.
         datagram: Vec<u8>,
     },
+    /// One session handed a frame to its encode worker.
+    ///
+    /// Not a wire message. A compositor host consumes this for its buffer
+    /// acknowledgement accounting: the session now holds the frame and its
+    /// `EncodeReleased` will come later. The layer path never emits it.
+    EncodeQueued {
+        /// The session's client.
+        client: ClientId,
+        /// The window the frame shows.
+        window: WindowId,
+        /// The frame's capture sequence.
+        seq: u32,
+    },
+    /// One session no longer reads a frame.
+    ///
+    /// Not a wire message. Emitted when a worker replaces a still-waiting
+    /// frame, when a frame was never encoded, and when an encoded or failed
+    /// frame's result comes back: in every case the session's hold is gone and
+    /// the compositor buffer can be acknowledged once every target session has
+    /// released it.
+    EncodeReleased {
+        /// The session's client.
+        client: ClientId,
+        /// The window the frame shows.
+        window: WindowId,
+        /// The frame's capture sequence.
+        seq: u32,
+    },
 }
 
 /// The FEC a stream descriptor announces before any frame is sent.
@@ -496,12 +609,28 @@ const DESCRIPTOR_FEC: FecParams = FecParams {
 /// that window; a lookup for a control message is always by client and window.
 pub struct HostSession {
     factory: Box<dyn EncoderFactory>,
+    /// How a new session's encoder becomes a worker, when this host runs
+    /// compositor encodes off its own loop.
+    ///
+    /// `None` is the layer path and the default: `handle` encodes inline and
+    /// returns the media datagrams. A compositor host installs one with
+    /// [`HostSession::enable_async_encode`]; sessions created afterwards own a
+    /// worker instead, and results are taken from
+    /// [`HostSession::drain_encode_results`]. Sessions that already exist keep
+    /// the encoder they were born with.
+    worker_factory: Option<Box<dyn EncodeWorkerFactory>>,
     catalog: WindowCatalog,
     clients: BTreeMap<ClientId, ClientState>,
     sessions: HashMap<SessionId, ClientSession>,
     keyed: HashMap<SessionKey, SessionId>,
     next_session: SessionId,
     next_stream: u16,
+    /// Frames released by a session that ended outside a call that returns
+    /// outputs — a client leaving, a window retiring, a replacement shutting
+    /// its worker down. [`HostSession::drain_encode_results`] returns them with
+    /// the next batch of results; a caller that never drains still loses no
+    /// frame, because the worker's own hold was dropped when it was shut down.
+    pending_releases: Vec<HostOutput>,
     /// The session audio mix, once the encoder has described one.
     ///
     /// Separate from `sessions` on purpose: audio is one route for the whole
@@ -519,14 +648,33 @@ impl HostSession {
     pub fn with_factory(factory: Box<dyn EncoderFactory>) -> Self {
         Self {
             factory,
+            worker_factory: None,
             catalog: WindowCatalog::new(),
             clients: BTreeMap::new(),
             sessions: HashMap::new(),
             keyed: HashMap::new(),
             next_session: 1,
             next_stream: 1,
+            pending_releases: Vec::new(),
             audio: None,
         }
+    }
+
+    /// Make compositor encodes run on per-session workers.
+    ///
+    /// A compositor host calls this once, before clients subscribe: every
+    /// session created afterwards hands its frame to a worker and reports the
+    /// result through [`Self::drain_encode_results`] instead of encoding
+    /// inline. The layer host never calls it, and a session that already
+    /// exists keeps the direct encoder it was created with, so the layer path
+    /// is unchanged.
+    pub fn enable_async_encode(&mut self, factory: impl EncodeWorkerFactory + 'static) {
+        self.worker_factory = Some(Box::new(factory));
+    }
+
+    /// Whether new sessions will encode on workers.
+    pub fn async_encode(&self) -> bool {
+        self.worker_factory.is_some()
     }
 
     /// Register the picture the layer in `window`'s process produces.
@@ -626,7 +774,9 @@ impl HostSession {
         for id in dropped {
             self.remove_session(id);
         }
-        self.broadcast(ControlMessage::WindowClosed(window))
+        let mut outputs = self.broadcast(ControlMessage::WindowClosed(window));
+        outputs.extend(self.take_pending_releases());
+        outputs
     }
 
     /// Remove every session encoding `window`, without closing the window.
@@ -705,7 +855,7 @@ impl HostSession {
 
     /// Apply one input record.
     pub fn handle(&mut self, input: HostInput) -> Vec<HostOutput> {
-        match input {
+        let mut outputs = match input {
             HostInput::Control { client, message } => self.on_control(client, message),
             HostInput::Frame(frame) => self.on_frame(frame),
             HostInput::SetAudio(descriptor) => self.set_audio(descriptor),
@@ -717,7 +867,102 @@ impl HostSession {
                 self.on_report(client, &report);
                 Vec::new()
             }
+        };
+        // A control message or a frame can end a session — a refusal after a
+        // worker failed, an unsubscribe, a source switch — and its worker's
+        // last frames belong in this same batch, not in a later one.
+        outputs.extend(self.take_pending_releases());
+        outputs
+    }
+
+    /// Take everything the encode workers have finished, without waiting.
+    ///
+    /// The host calls this on its own loop, after handling inputs and before
+    /// waiting for the next event. Every ready completion is turned into the
+    /// same output the direct path would have produced:
+    ///
+    /// - `Encoded` is packetised and FEC-protected exactly as
+    ///   [`Self::emit_encoded`] does for an inline encode, then the session's
+    ///   release of the frame is reported;
+    /// - `Failed` replaces that session's encoder once and retries the frame,
+    ///   or retires only that session if the retry fails — never another
+    ///   session;
+    /// - `Released` (a replaced or stopped frame) reports the session's
+    ///   release.
+    ///
+    /// Frames released while a session was being removed are included too.
+    /// The method never blocks and returns every completion that is ready, not
+    /// just one per session, so a busy host cannot lose a result behind a
+    /// later one.
+    pub fn drain_encode_results(&mut self) -> Vec<HostOutput> {
+        let mut outputs = Vec::new();
+        let workers: Vec<SessionId> = self
+            .sessions
+            .values()
+            .filter(|session| session.encoder.is_worker())
+            .map(|session| session.id)
+            .collect();
+        for id in workers {
+            loop {
+                let Some((result, client, window)) = self.sessions.get(&id).and_then(|session| {
+                    session
+                        .encoder
+                        .try_result()
+                        .map(|result| (result, session.client, session.window))
+                }) else {
+                    break;
+                };
+                match result {
+                    WorkerResult::Encoded { frame, encoded } => {
+                        let stream_id = self
+                            .sessions
+                            .get(&id)
+                            .expect("the session that reported a result")
+                            .stream_id;
+                        outputs.extend(self.emit_encoded(
+                            id,
+                            client,
+                            stream_id,
+                            encoded,
+                            frame.sent_us,
+                        ));
+                        outputs.push(Self::encode_released(client, window, frame.seq));
+                        self.clear_retry(id, frame.seq);
+                    }
+                    WorkerResult::Failed { frame, .. } => {
+                        outputs.extend(self.recover_failed_encode(id, client, window, &frame));
+                    }
+                    WorkerResult::Released { frame } => {
+                        outputs.push(Self::encode_released(client, window, frame.seq));
+                        self.clear_retry(id, frame.seq);
+                    }
+                }
+            }
         }
+        outputs.extend(self.take_pending_releases());
+        outputs
+    }
+
+    /// One `EncodeReleased` output: this session no longer reads the frame.
+    fn encode_released(client: ClientId, window: WindowId, seq: u32) -> HostOutput {
+        HostOutput::EncodeReleased {
+            client,
+            window,
+            seq,
+        }
+    }
+
+    /// Forget the retry marker once its frame has a result.
+    fn clear_retry(&mut self, id: SessionId, seq: u32) {
+        if let Some(session) = self.sessions.get_mut(&id)
+            && session.retrying == Some(seq)
+        {
+            session.retrying = None;
+        }
+    }
+
+    fn take_pending_releases(&mut self) -> Vec<HostOutput> {
+        std::mem::take(&mut self.pending_releases)
     }
 
     /// One client's session for one window, if it has one.
@@ -1033,6 +1278,16 @@ impl HostSession {
                 return vec![Self::error_output(client, Self::host_error(&error))];
             }
         };
+        // A compositor host moves the encoder to its own worker here; a layer
+        // host keeps it on the host loop. A worker that cannot start is the
+        // same refusal as a factory that cannot make an encoder: the session
+        // never exists, and the encoder is already dropped.
+        let encoder = match self.session_encoder(encoder, window) {
+            Ok(encoder) => encoder,
+            Err(error) => {
+                return vec![Self::error_output(client, Self::host_error(&error))];
+            }
+        };
 
         let id = self.allocate_session_id();
         let stream_id = self.allocate_stream_id();
@@ -1054,6 +1309,7 @@ impl HostSession {
             sent_packets: 0,
             window_payload_bytes: 0,
             window_repair_bytes: 0,
+            retrying: None,
         };
         let message = session.assigned_message(DESCRIPTOR_FEC);
         let key = session.key();
@@ -1228,7 +1484,46 @@ impl HostSession {
 
         let mut outputs = Vec::new();
         for (id, client, stream_id) in targets {
-            outputs.extend(self.encode_with_recovery(id, client, stream_id, &frame));
+            // A worker session is handed the frame and returns at once; its
+            // packets come later, from `drain_encode_results`. The direct path
+            // keeps encoding inline, so a layer session is unchanged.
+            let submitted = {
+                let session = self.sessions.get(&id).expect("target came from the map");
+                session
+                    .encoder
+                    .is_worker()
+                    .then(|| session.encoder.submit(frame.clone()))
+            };
+            match submitted {
+                Some(WorkerSubmit::Queued) => {
+                    outputs.push(HostOutput::EncodeQueued {
+                        client,
+                        window: frame.window,
+                        seq: frame.seq,
+                    });
+                }
+                Some(WorkerSubmit::Replaced(replaced)) => {
+                    // The newer frame replaces the one that was still
+                    // waiting: that frame is now free, and the new one was
+                    // taken.
+                    outputs.push(Self::encode_released(client, replaced.window, replaced.seq));
+                    outputs.push(HostOutput::EncodeQueued {
+                        client,
+                        window: frame.window,
+                        seq: frame.seq,
+                    });
+                }
+                Some(WorkerSubmit::Refused(refused)) => {
+                    // The worker is gone (stopped or finished) or its image
+                    // was already released, so this session never took the
+                    // frame. Report the hold as released; a worker that died
+                    // leaves its `Failed` completion to retire the session.
+                    outputs.push(Self::encode_released(client, refused.window, refused.seq));
+                }
+                None => {
+                    outputs.extend(self.encode_with_recovery(id, client, stream_id, &frame));
+                }
+            }
         }
         outputs
     }
@@ -1272,6 +1567,74 @@ impl HostSession {
                 }
             }
         }
+    }
+
+    /// Apply the direct path's replace/retire policy to one worker failure.
+    ///
+    /// The failing frame's hold carries over: the session still owns that
+    /// frame while the replacement worker retries it, so no `EncodeReleased`
+    /// is reported for the first failure. The release is reported when the
+    /// retry finishes or when the session is retired — exactly once, whichever
+    /// path it takes. Only this session is ever touched.
+    fn recover_failed_encode(
+        &mut self,
+        id: SessionId,
+        client: ClientId,
+        window: WindowId,
+        frame: &CapturedFrame,
+    ) -> Vec<HostOutput> {
+        let mut outputs = Vec::new();
+        let retrying = self
+            .sessions
+            .get(&id)
+            .is_some_and(|session| session.retrying == Some(frame.seq));
+        if retrying {
+            // The replacement encoder failed the same frame the first one
+            // failed: this is the retry failing, not a new failure.
+            self.remove_session(id);
+            outputs.push(Self::encode_released(client, window, frame.seq));
+            outputs.push(Self::error_output(client, HostError::EncodeFailed));
+            return outputs;
+        }
+        if !self.replace_encoder(id) {
+            outputs.push(Self::encode_released(client, window, frame.seq));
+            outputs.push(Self::error_output(client, HostError::EncodeFailed));
+            return outputs;
+        }
+        // The replacement is a worker too, so the frame is handed back to it
+        // rather than encoded here. It is submitted under its original capture
+        // sequence and timestamp, so the encoder's reference chain and the
+        // stream's timestamps stay contiguous. The session already holds the
+        // frame; the retry does not queue it again.
+        let submitted = self
+            .sessions
+            .get(&id)
+            .expect("a successful replacement reinserts the session")
+            .encoder
+            .submit(frame.clone());
+        match submitted {
+            WorkerSubmit::Queued => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.retrying = Some(frame.seq);
+                }
+            }
+            WorkerSubmit::Replaced(replaced) => {
+                // A different frame was waiting in the replacement worker
+                // (it should not be, but a replacement must never strand
+                // one). It is not the retried frame's hold.
+                outputs.push(Self::encode_released(client, replaced.window, replaced.seq));
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.retrying = Some(frame.seq);
+                }
+            }
+            WorkerSubmit::Refused(refused) => {
+                // The replacement worker would not take the frame — most
+                // likely the imported image has since been released. The
+                // session keeps running for later frames; this one is gone.
+                outputs.push(Self::encode_released(client, refused.window, refused.seq));
+            }
+        }
+        outputs
     }
 
     /// Packetise one encode result, taking the next sequence number per frame.
@@ -1322,6 +1685,22 @@ impl HostSession {
         outputs
     }
 
+    /// Turn a factory's encoder into what this session will run it on.
+    ///
+    /// A host with a worker factory hands the boxed encoder to a new worker,
+    /// so it never runs on this loop. A host without one keeps the direct
+    /// path, byte for byte as before.
+    fn session_encoder(
+        &mut self,
+        encoder: Box<dyn FrameEncoder>,
+        window: WindowId,
+    ) -> Result<SessionEncoder, EncodeError> {
+        match &mut self.worker_factory {
+            None => Ok(SessionEncoder::Direct(encoder)),
+            Some(factory) => factory.create(encoder, window).map(SessionEncoder::Worker),
+        }
+    }
+
     /// Replace one session's encoder with a fresh one at the same profile and
     /// window.
     ///
@@ -1329,6 +1708,10 @@ impl HostSession {
     /// the replacement does not need a second slot. On refusal the session is
     /// retired: its key and the client's window entry are cleared here. Returns
     /// whether a replacement was installed.
+    ///
+    /// A worker-backed session is stopped and joined first; every frame it
+    /// still held is reported as released, so replacing an encoder cannot
+    /// strand a compositor buffer.
     fn replace_encoder(&mut self, id: SessionId) -> bool {
         let Some(old) = self.sessions.remove(&id) else {
             return false;
@@ -1340,7 +1723,7 @@ impl HostSession {
             stream_id,
             profile,
             bitrate_kbps,
-            encoder,
+            mut encoder,
             next_frame_seq,
             last_sample,
             last_sample_seq,
@@ -1351,13 +1734,25 @@ impl HostSession {
             sent_packets,
             window_payload_bytes,
             window_repair_bytes,
+            retrying,
         } = old;
+        for result in encoder.take_releases() {
+            self.pending_releases
+                .push(Self::encode_released(client, window, result.frame().seq));
+        }
         drop(encoder);
         match self.factory.create(&profile, window) {
-            Ok(mut encoder) => {
+            Ok(encoder) => {
                 // The replacement resumes a live session, so its first frame
                 // must be independently decodable too. A keyframe refusal makes
                 // it as unusable as a factory refusal.
+                let mut encoder = match self.session_encoder(encoder, window) {
+                    Ok(encoder) => encoder,
+                    Err(_) => {
+                        self.forget_session(client, window, &profile);
+                        return false;
+                    }
+                };
                 if encoder.request_keyframe().is_err() {
                     drop(encoder);
                     self.forget_session(client, window, &profile);
@@ -1383,6 +1778,7 @@ impl HostSession {
                         sent_packets,
                         window_payload_bytes,
                         window_repair_bytes,
+                        retrying,
                     },
                 );
                 true
@@ -1427,7 +1823,16 @@ impl HostSession {
     }
 
     fn remove_session(&mut self, id: SessionId) -> Option<ClientSession> {
-        let session = self.sessions.remove(&id)?;
+        let mut session = self.sessions.remove(&id)?;
+        // A worker-backed session stops and joins its worker here, so every
+        // frame it still held is released before the session disappears.
+        for result in session.encoder.take_releases() {
+            self.pending_releases.push(Self::encode_released(
+                session.client,
+                session.window,
+                result.frame().seq,
+            ));
+        }
         self.forget_session(session.client, session.window, &session.profile);
         Some(session)
     }
@@ -4193,5 +4598,601 @@ mod tests {
         };
         assert!(packetise_fixed(1, 1, 1, &frame, 0).is_none());
         assert!(packetise_fixed(1, 1, 1, &frame, 1).is_none());
+    }
+
+    /// Worker-backed dispatch and results.
+    ///
+    /// These use a stub worker whose completions the test decides when to
+    /// produce, so "queued", "replaced" and "released" are observed
+    /// deterministically instead of raced against a thread.
+    mod async_encode {
+        use super::*;
+        use crate::worker::{EncodeWorkerFactory, EncodeWorkerHandle, WorkerResult, WorkerSubmit};
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        const CLIENT: ClientId = 1;
+
+        /// An encoder that fails on the windows the test names.
+        struct WindowFactory {
+            log: Arc<Log>,
+            fail_windows: Vec<WindowId>,
+        }
+
+        impl WindowFactory {
+            fn new(fail_windows: Vec<WindowId>) -> (Self, Arc<Log>) {
+                let log = Arc::new(Log::new());
+                (
+                    Self {
+                        log: Arc::clone(&log),
+                        fail_windows,
+                    },
+                    log,
+                )
+            }
+        }
+
+        struct WindowEncoder {
+            log: Arc<Log>,
+            fail: bool,
+            codec_id: u16,
+        }
+
+        impl FrameEncoder for WindowEncoder {
+            fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError> {
+                if self.fail {
+                    return Err(EncodeError::Failed {
+                        reason: format!("window {} cannot encode", frame.window),
+                    });
+                }
+                self.log.borrow_mut().encoded_frames += 1;
+                Ok(vec![EncodedFrame {
+                    data: vec![vec![0xA1, 0xA2]],
+                    keyframe: frame.seq == 1,
+                }])
+            }
+
+            fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), EncodeError> {
+                self.log.borrow_mut().bitrates.push(kbps);
+                Ok(())
+            }
+
+            fn request_keyframe(&mut self) -> Result<(), EncodeError> {
+                self.log.borrow_mut().keyframe_requests.push(self.codec_id);
+                Ok(())
+            }
+        }
+
+        impl EncoderFactory for WindowFactory {
+            fn create(
+                &mut self,
+                profile: &ClientProfile,
+                window: WindowId,
+            ) -> Result<Box<dyn FrameEncoder>, EncodeError> {
+                Ok(Box::new(WindowEncoder {
+                    log: Arc::clone(&self.log),
+                    fail: self.fail_windows.contains(&window),
+                    codec_id: profile.codec_id,
+                }))
+            }
+        }
+
+        /// An encoder that fails its first `failures` encodes, then works.
+        struct FlakyFactory {
+            log: Arc<Log>,
+            failures: Arc<Counter>,
+        }
+
+        struct FlakyEncoder {
+            log: Arc<Log>,
+            failures: Arc<Counter>,
+        }
+
+        impl FrameEncoder for FlakyEncoder {
+            fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedFrame>, EncodeError> {
+                if self.failures.get() > 0 {
+                    self.failures.set(self.failures.get() - 1);
+                    return Err(EncodeError::Failed {
+                        reason: "the first encode failed".to_owned(),
+                    });
+                }
+                self.log.borrow_mut().encoded_frames += 1;
+                Ok(vec![EncodedFrame {
+                    data: vec![vec![0xA1, 0xA2]],
+                    keyframe: frame.seq == 1,
+                }])
+            }
+
+            fn request_keyframe(&mut self) -> Result<(), EncodeError> {
+                self.log.borrow_mut().keyframe_requests.push(1);
+                Ok(())
+            }
+
+            fn set_bitrate_kbps(&mut self, _kbps: u32) -> Result<(), EncodeError> {
+                Ok(())
+            }
+        }
+
+        impl EncoderFactory for FlakyFactory {
+            fn create(
+                &mut self,
+                _profile: &ClientProfile,
+                _window: WindowId,
+            ) -> Result<Box<dyn FrameEncoder>, EncodeError> {
+                Ok(Box::new(FlakyEncoder {
+                    log: Arc::clone(&self.log),
+                    failures: Arc::clone(&self.failures),
+                }))
+            }
+        }
+
+        /// One stub worker's state: the encoder, the waiting frame and the
+        /// completions the host has not taken.
+        struct StubWorkerState {
+            encoder: Box<dyn FrameEncoder>,
+            pending: Option<CapturedFrame>,
+            results: VecDeque<WorkerResult>,
+            hold: bool,
+            stopped: bool,
+        }
+
+        impl StubWorkerState {
+            fn run_pending(&mut self) {
+                if let Some(frame) = self.pending.take() {
+                    self.encode(frame);
+                }
+            }
+
+            fn encode(&mut self, frame: CapturedFrame) {
+                let result = self.encoder.encode(&frame);
+                self.results.push_back(match result {
+                    Ok(encoded) => WorkerResult::Encoded { frame, encoded },
+                    Err(error) => WorkerResult::Failed { frame, error },
+                });
+            }
+        }
+
+        struct StubHandle {
+            state: Arc<Mutex<StubWorkerState>>,
+        }
+
+        impl EncodeWorkerHandle for StubHandle {
+            fn submit(&self, frame: CapturedFrame) -> WorkerSubmit {
+                let mut state = self.state.lock().expect("unpoisoned");
+                if state.stopped {
+                    return WorkerSubmit::Refused(frame);
+                }
+                if state.hold {
+                    return match state.pending.replace(frame) {
+                        Some(replaced) => WorkerSubmit::Replaced(replaced),
+                        None => WorkerSubmit::Queued,
+                    };
+                }
+                state.encode(frame);
+                WorkerSubmit::Queued
+            }
+
+            fn try_result(&self) -> Option<WorkerResult> {
+                self.state.lock().expect("unpoisoned").results.pop_front()
+            }
+
+            fn set_bitrate_kbps(&self, kbps: u32) -> Result<(), EncodeError> {
+                let mut state = self.state.lock().expect("unpoisoned");
+                if state.stopped {
+                    return Err(EncodeError::Failed {
+                        reason: "stub worker stopped".to_owned(),
+                    });
+                }
+                state.encoder.set_bitrate_kbps(kbps)
+            }
+
+            fn request_keyframe(&self) -> Result<(), EncodeError> {
+                let mut state = self.state.lock().expect("unpoisoned");
+                if state.stopped {
+                    return Err(EncodeError::Failed {
+                        reason: "stub worker stopped".to_owned(),
+                    });
+                }
+                state.encoder.request_keyframe()
+            }
+
+            fn shutdown(&mut self) -> Vec<WorkerResult> {
+                let mut state = self.state.lock().expect("unpoisoned");
+                state.stopped = true;
+                let mut drained: Vec<WorkerResult> = state.results.drain(..).collect();
+                if let Some(frame) = state.pending.take() {
+                    drained.push(WorkerResult::Released { frame });
+                }
+                drained
+            }
+        }
+
+        /// Creates stub workers and keeps their state, so a test can run the
+        /// waiting frame or inspect what was stopped.
+        struct StubFactory {
+            hold: bool,
+            workers: Arc<Mutex<Vec<Arc<Mutex<StubWorkerState>>>>>,
+        }
+
+        impl StubFactory {
+            fn new(hold: bool) -> Self {
+                Self {
+                    hold,
+                    workers: Arc::new(Mutex::new(Vec::new())),
+                }
+            }
+
+            fn workers(&self) -> Arc<Mutex<Vec<Arc<Mutex<StubWorkerState>>>>> {
+                Arc::clone(&self.workers)
+            }
+        }
+
+        impl EncodeWorkerFactory for StubFactory {
+            fn create(
+                &mut self,
+                encoder: Box<dyn FrameEncoder>,
+                _window: WindowId,
+            ) -> Result<Box<dyn EncodeWorkerHandle>, EncodeError> {
+                let state = Arc::new(Mutex::new(StubWorkerState {
+                    encoder,
+                    pending: None,
+                    results: VecDeque::new(),
+                    hold: self.hold,
+                    stopped: false,
+                }));
+                self.workers
+                    .lock()
+                    .expect("unpoisoned")
+                    .push(Arc::clone(&state));
+                Ok(Box::new(StubHandle { state }))
+            }
+        }
+
+        fn worker_state(
+            workers: &Arc<Mutex<Vec<Arc<Mutex<StubWorkerState>>>>>,
+            index: usize,
+        ) -> Arc<Mutex<StubWorkerState>> {
+            Arc::clone(&workers.lock().expect("unpoisoned")[index])
+        }
+
+        fn run_worker(workers: &Arc<Mutex<Vec<Arc<Mutex<StubWorkerState>>>>>, index: usize) {
+            worker_state(workers, index)
+                .lock()
+                .expect("unpoisoned")
+                .run_pending();
+        }
+
+        fn releases(outputs: &[HostOutput]) -> Vec<(WindowId, u32)> {
+            outputs
+                .iter()
+                .filter_map(|output| match output {
+                    HostOutput::EncodeReleased { window, seq, .. } => Some((*window, *seq)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn queued(outputs: &[HostOutput]) -> Vec<(WindowId, u32)> {
+            outputs
+                .iter()
+                .filter_map(|output| match output {
+                    HostOutput::EncodeQueued { window, seq, .. } => Some((*window, *seq)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn open(host: &mut HostSession, windows: &[WindowId]) {
+            for id in windows {
+                host.window_opened(window(*id));
+            }
+        }
+
+        fn subscribe_client(host: &mut HostSession, client: ClientId, id: WindowId) {
+            let profile = profile(1, 4_000);
+            host.handle(control(client, hello(&profile)));
+            host.handle(control(client, subscribe(id, &profile)));
+        }
+
+        /// Async handle returns without packets; a second frame replaces the
+        /// waiting one and both the release and the queue are reported.
+        #[test]
+        fn a_queued_frame_reports_and_a_replacement_releases_the_older_one() {
+            let (factory, log) = WindowFactory::new(Vec::new());
+            let workers = StubFactory::new(true);
+            let states = workers.workers();
+            let mut host = HostSession::new(factory);
+            host.enable_async_encode(workers);
+            assert!(host.async_encode());
+            open(&mut host, &[7]);
+            subscribe_client(&mut host, CLIENT, 7);
+
+            let outputs = host.handle(HostInput::Frame(frame(7, 1)));
+            assert_eq!(queued(&outputs), vec![(7, 1)], "the worker took frame 1");
+            assert!(releases(&outputs).is_empty());
+            assert!(
+                video_datagrams(&outputs, CLIENT).is_empty(),
+                "an async dispatch returns no media"
+            );
+
+            let outputs = host.handle(HostInput::Frame(frame(7, 2)));
+            assert_eq!(
+                releases(&outputs),
+                vec![(7, 1)],
+                "the waiting frame is released when it is replaced"
+            );
+            assert_eq!(queued(&outputs), vec![(7, 2)]);
+            assert!(host.drain_encode_results().is_empty(), "nothing ran yet");
+            assert_eq!(
+                log.borrow().encoded_frames,
+                0,
+                "a held frame was never encoded"
+            );
+
+            run_worker(&states, 0);
+            let outputs = host.drain_encode_results();
+            assert_eq!(
+                video_datagrams(&outputs, CLIENT).len(),
+                1,
+                "the encoded result produced a video datagram"
+            );
+            assert_eq!(
+                releases(&outputs),
+                vec![(7, 2)],
+                "the completed frame's hold is released"
+            );
+            assert_eq!(log.borrow().encoded_frames, 1);
+        }
+
+        /// Packetisation and FEC do not depend on where the encode ran: the
+        /// same encoder result yields the same bytes as the direct path.
+        #[test]
+        fn an_encoded_result_produces_the_same_datagrams_as_the_direct_path() {
+            let (direct_factory, _) = WindowFactory::new(Vec::new());
+            let mut direct = HostSession::new(direct_factory);
+            open(&mut direct, &[7]);
+            subscribe_client(&mut direct, CLIENT, 7);
+            let direct_outputs = direct.handle(HostInput::Frame(frame(7, 1)));
+            let direct_datagrams = video_datagrams(&direct_outputs, CLIENT);
+            assert_eq!(direct_datagrams.len(), 1);
+
+            let (async_factory, _) = WindowFactory::new(Vec::new());
+            let workers = StubFactory::new(false);
+            let mut asynchronous = HostSession::new(async_factory);
+            asynchronous.enable_async_encode(workers);
+            open(&mut asynchronous, &[7]);
+            subscribe_client(&mut asynchronous, CLIENT, 7);
+            let queued_outputs = asynchronous.handle(HostInput::Frame(frame(7, 1)));
+            assert!(video_datagrams(&queued_outputs, CLIENT).is_empty());
+            let outputs = asynchronous.drain_encode_results();
+            assert_eq!(
+                video_datagrams(&outputs, CLIENT),
+                direct_datagrams,
+                "the worker path packetises exactly like the inline path"
+            );
+        }
+
+        /// A failure replaces that session's encoder; when the retry fails,
+        /// only that session retires and the other client keeps streaming.
+        #[test]
+        fn a_failed_encode_retires_only_its_own_session() {
+            let (factory, _) = WindowFactory::new(vec![8]);
+            let workers = StubFactory::new(false);
+            let mut host = HostSession::new(factory);
+            host.enable_async_encode(workers);
+            open(&mut host, &[7, 8]);
+            subscribe_client(&mut host, 1, 7);
+            subscribe_client(&mut host, 2, 8);
+            assert_eq!(host.session_count(), 2);
+
+            let queued_outputs = host.handle(HostInput::Frame(frame(7, 1)));
+            let failed_outputs = host.handle(HostInput::Frame(frame(8, 1)));
+            assert_eq!(queued(&queued_outputs), vec![(7, 1)]);
+            assert_eq!(queued(&failed_outputs), vec![(8, 1)]);
+
+            let outputs = host.drain_encode_results();
+            assert_eq!(
+                video_datagrams(&outputs, 1).len(),
+                1,
+                "the healthy client still receives its frame"
+            );
+            assert!(
+                video_datagrams(&outputs, 2).is_empty(),
+                "the failing client gets no media"
+            );
+            assert_eq!(
+                error_codes(&outputs, 2),
+                vec![errors::ENCODE_FAILED],
+                "the failing client is told its session failed"
+            );
+            assert!(
+                error_codes(&outputs, 1).is_empty(),
+                "the other client is untouched"
+            );
+            let mut released = releases(&outputs);
+            released.sort();
+            assert_eq!(
+                released,
+                vec![(7, 1), (8, 1)],
+                "a failed frame is released once, when its retry gives up"
+            );
+            assert_eq!(host.session_count(), 1, "only the failing session retired");
+            assert!(host.session(1, 7).is_some());
+            assert!(host.session(2, 8).is_none());
+
+            // The retired client can subscribe again; the healthy one still
+            // encodes on its own worker.
+            subscribe_client(&mut host, 2, 7);
+            let outputs = host.handle(HostInput::Frame(frame(7, 2)));
+            assert_eq!(
+                queued(&outputs),
+                vec![(7, 2), (7, 2)],
+                "both clients take the next frame"
+            );
+        }
+
+        /// A first failure is retried on the replacement worker; the frame is
+        /// released exactly once, when the retry encodes it.
+        #[test]
+        fn a_failed_frame_is_retried_on_the_replacement_worker() {
+            let log = Arc::new(Log::new());
+            let mut host = HostSession::new(FlakyFactory {
+                log: Arc::clone(&log),
+                failures: Arc::new(Counter::new(1)),
+            });
+            let workers = StubFactory::new(false);
+            host.enable_async_encode(workers);
+            open(&mut host, &[7]);
+            subscribe_client(&mut host, CLIENT, 7);
+
+            assert_eq!(
+                queued(&host.handle(HostInput::Frame(frame(7, 1)))),
+                vec![(7, 1)]
+            );
+            let outputs = host.drain_encode_results();
+            assert_eq!(
+                video_datagrams(&outputs, CLIENT).len(),
+                1,
+                "the retry encodes the frame"
+            );
+            assert_eq!(
+                releases(&outputs),
+                vec![(7, 1)],
+                "the frame is released once, by the successful retry"
+            );
+            assert!(
+                error_codes(&outputs, CLIENT).is_empty(),
+                "a successful retry is not a session failure"
+            );
+            assert_eq!(host.session_count(), 1);
+            assert_eq!(
+                log.borrow().keyframe_requests.len(),
+                2,
+                "the replacement asked for a keyframe before the retry"
+            );
+        }
+
+        /// Every ready completion is returned by one drain, in order, and none
+        /// is lost behind a later one.
+        #[test]
+        fn one_drain_returns_every_ready_result() {
+            let (factory, _) = WindowFactory::new(Vec::new());
+            let workers = StubFactory::new(false);
+            let mut host = HostSession::new(factory);
+            host.enable_async_encode(workers);
+            open(&mut host, &[7]);
+            subscribe_client(&mut host, CLIENT, 7);
+
+            for seq in 1..=3 {
+                let outputs = host.handle(HostInput::Frame(frame(7, seq)));
+                assert_eq!(queued(&outputs), vec![(7, seq)]);
+            }
+            let outputs = host.drain_encode_results();
+            let datagrams = video_datagrams(&outputs, CLIENT);
+            assert_eq!(datagrams.len(), 3, "every completed frame is emitted");
+            let sequences: Vec<u32> = datagrams
+                .iter()
+                .map(|datagram| {
+                    decode_media_header(datagram)
+                        .expect("a media datagram")
+                        .0
+                        .frame_seq
+                })
+                .collect();
+            assert_eq!(
+                sequences,
+                vec![0, 1, 2],
+                "results keep their session sequence order"
+            );
+            assert_eq!(releases(&outputs), vec![(7, 1), (7, 2), (7, 3)]);
+            assert!(
+                host.drain_encode_results().is_empty(),
+                "a drained worker has nothing left"
+            );
+        }
+
+        /// Ending a session stops its worker and reports the frames it still
+        /// held, so no compositor buffer is stranded.
+        #[test]
+        fn closing_a_session_stops_its_worker_and_releases_its_frame() {
+            let (factory, log) = WindowFactory::new(Vec::new());
+            let workers = StubFactory::new(true);
+            let states = workers.workers();
+            let mut host = HostSession::new(factory);
+            host.enable_async_encode(workers);
+            open(&mut host, &[7]);
+            subscribe_client(&mut host, CLIENT, 7);
+
+            host.handle(HostInput::Frame(frame(7, 1)));
+            let outputs = host.handle(control(CLIENT, ControlMessage::Unsubscribe { window: 7 }));
+            assert_eq!(
+                releases(&outputs),
+                vec![(7, 1)],
+                "the waiting frame is released as the session goes"
+            );
+            assert_eq!(host.session_count(), 0);
+            assert!(
+                worker_state(&states, 0).lock().expect("unpoisoned").stopped,
+                "the worker was stopped"
+            );
+            assert_eq!(
+                log.borrow().encoded_frames,
+                0,
+                "a frame released at close is never encoded"
+            );
+            assert!(host.drain_encode_results().is_empty());
+        }
+
+        /// Without async encode the session encodes inline, exactly as the
+        /// layer path does: one handle call in, datagrams out, no bookkeeping.
+        #[test]
+        fn the_direct_path_is_unchanged_without_async_encode() {
+            let (factory, _) = WindowFactory::new(Vec::new());
+            let mut host = HostSession::new(factory);
+            assert!(!host.async_encode());
+            open(&mut host, &[7]);
+            subscribe_client(&mut host, CLIENT, 7);
+
+            let outputs = host.handle(HostInput::Frame(frame(7, 1)));
+            assert_eq!(video_datagrams(&outputs, CLIENT).len(), 1);
+            assert!(queued(&outputs).is_empty());
+            assert!(releases(&outputs).is_empty());
+            assert!(host.drain_encode_results().is_empty());
+        }
+
+        /// Bitrate and keyframe control reaches the worker's encoder, ordered
+        /// through the same handle as the frames.
+        #[test]
+        fn control_requests_reach_the_worker_encoder() {
+            let (factory, log) = WindowFactory::new(Vec::new());
+            let workers = StubFactory::new(true);
+            let mut host = HostSession::new(factory);
+            host.enable_async_encode(workers);
+            open(&mut host, &[7]);
+            subscribe_client(&mut host, CLIENT, 7);
+
+            host.handle(control(CLIENT, bitrate(7, 5_000)));
+            let outputs = host.handle(control(
+                CLIENT,
+                ControlMessage::RequestKeyframe {
+                    window: 7,
+                    stream: host.session(CLIENT, 7).expect("a session exists").stream_id,
+                },
+            ));
+            assert_eq!(
+                log.borrow().bitrates,
+                vec![5_000],
+                "the bitrate reached the encoder"
+            );
+            assert_eq!(
+                log.borrow().keyframe_requests,
+                vec![1, 1],
+                "the new session asked for a key, and so did the client"
+            );
+            assert!(
+                error_codes(&outputs, CLIENT).is_empty(),
+                "a worker command that is applied is not an error"
+            );
+        }
     }
 }
